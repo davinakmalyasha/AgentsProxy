@@ -203,9 +203,14 @@ func adminAuditBodyFields(r *http.Request) map[string]string {
 }
 
 func adminAuditDetail(r *http.Request) map[string]any {
+	// Whitelist, exactly like adminAuditTarget. Copying every query
+	// parameter persisted whatever a future admin route accepted —
+	// including a capability token passed in the query string. The
+	// target already records the operational identifiers; detail keeps
+	// only the same safe set plus a truncated user agent.
 	safe := map[string]string{}
 	for key, values := range r.URL.Query() {
-		if len(values) == 0 {
+		if len(values) == 0 || !safeAdminTargetField(key) {
 			continue
 		}
 		safe[key] = truncateAudit(values[0], 256)

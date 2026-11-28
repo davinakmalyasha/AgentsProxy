@@ -65,6 +65,14 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "tenant_id required")
 			return
 		}
+		// The slug drives a filesystem lookup (projects/<slug>). The
+		// directory is enumerated, but validating the grammar here keeps
+		// "..", separators, and absolute paths out of the request path
+		// entirely rather than relying on that lookup.
+		if !features.ValidProjectSlug(slug) {
+			writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+			return
+		}
 		dir, err := agentconfig.DirForSlug(slug)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "unknown tenant")
@@ -74,7 +82,7 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 		if err != nil {
 			fenceTenant(r.Context(), deps.Pool, slug, "reload: "+err.Error())
 			slog.Warn("tenant reload failed at load", "tenant", slug, "err", err)
-			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid project configuration")
 			return
 		}
 		if p.Slug != slug {
@@ -85,7 +93,9 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 		if err := agentconfig.Validate(p, agentconfig.DefaultBudget()); err != nil {
 			fenceTenant(r.Context(), deps.Pool, slug, "reload: "+err.Error())
 			slog.Warn("tenant reload failed at validate", "tenant", slug, "err", err)
-			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+			// The detailed reason stays in the quarantine record and the
+			// server log; returning it would expose project config internals.
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid project configuration")
 			return
 		}
 

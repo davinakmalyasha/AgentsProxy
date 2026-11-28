@@ -28,6 +28,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
@@ -69,13 +71,13 @@ func (s *Scheduler) Stop() {
 func (s *Scheduler) loop() {
 	ticker := time.NewTicker(s.Every)
 	defer ticker.Stop()
-	s.Tick() // fire once immediately
+	safe.Run("reminder.tick", s.Tick) // fire once immediately
 	for {
 		select {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			s.Tick()
+			safe.Run("reminder.tick", s.Tick)
 		}
 	}
 }
@@ -167,7 +169,15 @@ func (s *Scheduler) Tick() {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
-				defer func() { <-sem }()
+				// Release the slot even if sendOne panics. Without this
+				// defer, one poison row permanently consumes a slot; eight
+				// of them stall reminders for every tenant.
+				defer func() {
+					<-sem
+					if p := recover(); p != nil {
+						slog.Error("reminder send panic recovered", "id", d.id, "tenant", d.tenant, "panic", p)
+					}
+				}()
 			case <-ctx.Done():
 				return
 			}

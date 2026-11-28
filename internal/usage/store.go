@@ -36,6 +36,49 @@ var (
 // repopulated key silently became a 30-second key, forcing a full
 // month SUM on the next request.
 func Record(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID, model, kind string, tokensIn, tokensOut int) error {
+	// Last line of defense: provider counts are untrusted input. A
+	// negative value here would decrement the monthly quota counter and
+	// issue a negative cost. The DB CHECK constraint added in migration
+	// 099 enforces the same invariant server-side.
+	tokensIn, tokensOut = clampTokens(tokensIn, tokensOut)
+	if err := recordDB(ctx, db, clientID, model, kind, tokensIn, tokensOut); err != nil {
+		return err
+	}
+	if rdb != nil {
+		if _, err := redisx.IncrByExpireAtRun(ctx, rdb,
+			quota.MonthKey(clientID), int64(tokensIn+tokensOut), quota.MonthExpiry()); err != nil {
+			// INCRBY creates the key if it is absent. After a Redis
+			// restart that would freeze the counter at this one row and
+			// hide all earlier usage until month end. Delete it so the
+			// next Check rebuilds from PostgreSQL.
+			slog.Warn("quota cache incr failed; invalidating cache key", "err", err, "client_id", clientID)
+			_ = rdb.Del(ctx, quota.MonthKey(clientID)).Err()
+		}
+	}
+	return nil
+}
+
+// RecordWithReservation records the authoritative usage row and atomically
+// replaces this call's reservation with the actual token count. If either
+// step fails the caller MUST leave the reservation in place; over-counting
+// is recoverable, under-counting is not.
+func RecordWithReservation(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID, model, kind string, tokensIn, tokensOut, reserved int) error {
+	tokensIn, tokensOut = clampTokens(tokensIn, tokensOut)
+	if err := recordDB(ctx, db, clientID, model, kind, tokensIn, tokensOut); err != nil {
+		return err
+	}
+	if rdb == nil {
+		return nil
+	}
+	if err := quota.CommitUsage(ctx, rdb, clientID, tokensIn+tokensOut, reserved); err != nil {
+		slog.Warn("quota commit failed; invalidating cache key", "err", err, "client_id", clientID)
+		_ = rdb.Del(ctx, quota.MonthKey(clientID)).Err()
+		return err
+	}
+	return nil
+}
+
+func recordDB(ctx context.Context, db *pgxpool.Pool, clientID, model, kind string, tokensIn, tokensOut int) error {
 	costUSD := EstimateCost(tokensIn, tokensOut)
 	if _, err := db.Exec(ctx,
 		`SELECT private.record_usage($1::uuid, $2, $3, $4, $5, $6)`,
@@ -43,13 +86,17 @@ func Record(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID, 
 	); err != nil {
 		return fmt.Errorf("insert usage: %w", err)
 	}
-	if rdb != nil {
-		if _, err := redisx.IncrByExpireAtRun(ctx, rdb,
-			quota.MonthKey(clientID), int64(tokensIn+tokensOut), quota.MonthExpiry()); err != nil {
-			slog.Warn("quota cache incr failed", "err", err, "client_id", clientID)
-		}
-	}
 	return nil
+}
+
+func clampTokens(in, out int) (int, int) {
+	if in < 0 {
+		in = 0
+	}
+	if out < 0 {
+		out = 0
+	}
+	return in, out
 }
 
 // EstimateCost applies the configured per-million-token price.

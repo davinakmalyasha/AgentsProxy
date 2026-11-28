@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,12 +56,21 @@ func InstanceID() string {
 	return reqPrefix()
 }
 
+// requestIDRe bounds an inbound correlation id. The value is reflected
+// into a response header and every log line; without a charset/length
+// gate it is attacker-chosen log material (and a way to collide with a
+// victim's audit trail).
+var requestIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
 // DONE: PRD §7 (request_id + slog) / STANDARDS §A, §B, §H
 func RequestID() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			id := r.Header.Get(HeaderRequestID)
-			if id == "" {
+			if !requestIDRe.MatchString(id) {
+				// Ignore an unusable inbound id instead of echoing it.
+				// An attacker can still choose a valid-shaped id; logs
+				// keep request_id as correlation, not as proof of origin.
 				id = fmt.Sprintf("%s-%d", reqPrefix(), reqIDCounter.Add(1))
 			}
 			w.Header().Set(HeaderRequestID, id)

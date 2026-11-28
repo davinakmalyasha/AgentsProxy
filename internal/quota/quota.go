@@ -68,7 +68,13 @@ func Check(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID st
 
 	var used int
 	fromCache := false
-	v, gerr := rdb.Get(ctx, rkey).Result()
+	var v string
+	var gerr error
+	if rdb != nil {
+		v, gerr = rdb.Get(ctx, rkey).Result()
+	} else {
+		gerr = redis.Nil
+	}
 	switch {
 	case gerr == nil:
 		n, convErr := strconv.Atoi(strings.TrimSpace(v))
@@ -107,8 +113,10 @@ func Check(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID st
 			if ttl < time.Minute {
 				ttl = time.Minute
 			}
-			if err := rdb.Set(dctx, rkey, used, ttl).Err(); err != nil {
-				slog.Warn("quota cache repopulate", "client_id", clientID, "err", err)
+			if rdb != nil {
+				if err := rdb.Set(dctx, rkey, used, ttl).Err(); err != nil {
+					slog.Warn("quota cache repopulate", "client_id", clientID, "err", err)
+				}
 			}
 			return used, nil
 		})
@@ -149,4 +157,149 @@ func nextMonthStart(now time.Time) time.Time {
 func IsExceeded(err error) bool {
 	var qe *QuotaExceededError
 	return errors.As(err, &qe)
+}
+
+// reserveScript atomically adds an estimate only when the result stays
+// inside the limit. Returning -1 means the counter is absent or corrupt
+// and the caller must repopulate it from the database.
+var reserveScript = redis.NewScript(`
+local v = redis.call('GET', KEYS[1])
+if not v then return {-1, 0} end
+local n = tonumber(v)
+if not n or n < 0 then return {-1, 0} end
+local est = tonumber(ARGV[1])
+local lim = tonumber(ARGV[2])
+if n + est > lim then return {-2, n} end
+return {0, redis.call('INCRBY', KEYS[1], est)}
+`)
+
+// adjustScript adds delta (which may be negative) to an existing counter
+// and rewrites its month-anchored expiry. It never creates a key and
+// never lets the counter go below zero.
+var adjustScript = redis.NewScript(`
+local v = redis.call('GET', KEYS[1])
+if not v then return 0 end
+local n = tonumber(v)
+if not n then return 0 end
+n = n + tonumber(ARGV[1])
+if n < 0 then n = 0 end
+redis.call('SET', KEYS[1], n, 'EX', tonumber(ARGV[2]))
+return n
+`)
+
+// commitScript replaces the two-step "refund reservation, then record actual"
+// sequence. A missing or corrupt key is initialized to the actual usage; an
+// existing key moves from the reservation to the actual amount atomically.
+// That makes an eviction/restart between Reserve and completion safe.
+var commitScript = redis.NewScript(`
+local v = redis.call('GET', KEYS[1])
+local actual = tonumber(ARGV[1])
+local reserved = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+if actual < 0 then actual = 0 end
+if reserved < 0 then reserved = 0 end
+if not v then
+  redis.call('SET', KEYS[1], actual, 'EX', ttl)
+  return actual
+end
+local n = tonumber(v)
+if not n or n < 0 then
+  redis.call('SET', KEYS[1], actual, 'EX', ttl)
+  return actual
+end
+n = n + actual - reserved
+if n < 0 then n = 0 end
+redis.call('SET', KEYS[1], n, 'EX', ttl)
+return n
+`)
+
+// CommitUsage finalizes one reserved call. It is deliberately the only
+// reservation-to-actual transition used by the chat path.
+func CommitUsage(ctx context.Context, rdb *redis.Client, clientID string, actual, reserved int) error {
+	if rdb == nil {
+		return nil
+	}
+	if actual < 0 {
+		actual = 0
+	}
+	if reserved < 0 {
+		reserved = 0
+	}
+	ttl := time.Until(nextMonthStart(time.Now().UTC()).Add(24 * time.Hour))
+	if ttl < time.Minute {
+		ttl = time.Minute
+	}
+	return commitScript.Run(ctx, rdb, []string{MonthKey(clientID)},
+		actual, reserved, int64(ttl.Seconds())).Err()
+}
+
+// Reserve atomically checks the monthly token budget and adds an estimate
+// for the call that is about to run. Check-then-Record allowed N
+// concurrent requests to all observe the same "used" value and spend N
+// times the remaining budget; the reservation closes that window. The
+// estimate is trued-up in Adjust once the provider reports actual usage.
+//
+// Returns the amount reserved. A *QuotaExceededError means the estimate
+// does not fit. A Redis failure degrades to the existing DB-backed Check
+// (still fail-closed on a database error) and reserves nothing.
+func Reserve(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID string, limit, estimate int) (int, error) {
+	if limit <= 0 {
+		return 0, &QuotaExceededError{ResetAt: nextMonthStart(time.Now().UTC()), Used: 0, Limit: limit}
+	}
+	if estimate < 1 {
+		estimate = 1
+	}
+	rkey := MonthKey(clientID)
+	if rdb == nil {
+		// Test/local wiring only. Production always has Redis; without it
+		// there is no atomic reservation, but still deny at/over the DB sum.
+		if _, _, cerr := Check(ctx, db, nil, clientID, limit); cerr != nil {
+			return 0, cerr
+		}
+		return 0, nil
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		res, err := reserveScript.Run(ctx, rdb, []string{rkey}, estimate, limit).Int64Slice()
+		if err == nil && len(res) == 2 {
+			switch res[0] {
+			case 0:
+				return estimate, nil
+			case -2:
+				return 0, &QuotaExceededError{
+					ResetAt: nextMonthStart(time.Now().UTC()),
+					Used:    int(res[1]),
+					Limit:   limit,
+				}
+			}
+		}
+		if err != nil {
+			// Money paths fail closed. The old non-atomic DB fallback let
+			// every concurrent request observe the same total and overspend
+			// during a Redis outage.
+			return 0, fmt.Errorf("quota reservation unavailable: %w", err)
+		}
+		// Counter absent/corrupt: repopulate via Check, then retry the
+		// atomic reservation once.
+		if _, _, cerr := Check(ctx, db, rdb, clientID, limit); cerr != nil {
+			return 0, cerr
+		}
+	}
+	return 0, fmt.Errorf("quota reservation unavailable: counter could not be initialized")
+}
+
+// Adjust trues the reservation up or down after actual usage is known.
+// A negative delta refunds over-reserved tokens; the counter is floored
+// at zero. Best-effort: a failed adjustment is corrected by the next
+// month's reset and never grants spend.
+func Adjust(ctx context.Context, rdb *redis.Client, clientID string, delta int) {
+	if rdb == nil || delta == 0 {
+		return
+	}
+	ttl := time.Until(time.Unix(MonthExpiry(), 0))
+	if ttl < time.Minute {
+		ttl = time.Minute
+	}
+	if err := adjustScript.Run(ctx, rdb, []string{MonthKey(clientID)}, delta, int64(ttl.Seconds())).Err(); err != nil {
+		slog.Warn("quota adjust failed", "client_id", clientID, "err", err)
+	}
 }

@@ -37,13 +37,24 @@ func SharedTransport() *http.Transport {
 		t.TLSHandshakeTimeout = 5 * time.Second
 		t.ResponseHeaderTimeout = 30 * time.Second
 		t.ForceAttemptHTTP2 = true
+		// Provider/storage clients must talk to the configured host, not an
+		// environment proxy that can be injected by a compromised runner.
+		t.Proxy = nil
 		transport = t
 	})
 	return transport
 }
 
-// NewClient returns an HTTP client on the shared transport with the
-// given total timeout.
+// NewClient returns an HTTP client on the shared transport with the given
+// total timeout. Redirects are never followed: Go strips Authorization on a
+// cross-host redirect but does not strip custom secrets such as Supabase's
+// apikey header, and a 307/308 would replay an LLM prompt to another host.
 func NewClient(timeout time.Duration) *http.Client {
-	return &http.Client{Transport: SharedTransport(), Timeout: timeout}
+	return &http.Client{
+		Transport: SharedTransport(),
+		Timeout:   timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }

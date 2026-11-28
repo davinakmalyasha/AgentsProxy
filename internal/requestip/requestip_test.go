@@ -50,3 +50,31 @@ func TestClientIPSpoofIgnored(t *testing.T) {
 		t.Fatalf("ClientIP = %q, spoofed headers won", got)
 	}
 }
+
+func TestRateKeyCanonicalizesIPv6(t *testing.T) {
+	cases := map[string]string{
+		"2001:db8::1":        "2001:db8::/64",
+		"2001:db8::ffff":     "2001:db8::/64",
+		"::ffff:203.0.113.7": "203.0.113.7",
+		"203.0.113.7":        "203.0.113.7",
+		"2001:db8::1%eth0":   "2001:db8::/64",
+	}
+	for in, want := range cases {
+		if got := RateKey(in); got != want {
+			t.Errorf("RateKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestParseTrustedBareIPv6UsesHostWidth(t *testing.T) {
+	nets := parseTrustedCIDRs([]string{"2001:db8::1"})
+	found := false
+	for _, n := range nets {
+		if n.Addr().String() == "2001:db8::1" && n.Bits() == 128 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("bare IPv6 proxy was not stored as /128: %+v", nets)
+	}
+}

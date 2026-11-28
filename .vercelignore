@@ -20,4 +20,10 @@ data/
 *.png
 *.log
 *.rdb
-.env
+*.exe
+.tmp/
+.vercel/
+backups/
+.env*
+!.env.example
+!.env.*.example

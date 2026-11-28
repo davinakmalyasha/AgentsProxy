@@ -14,12 +14,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ -f .env.test ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . ./.env.test
-    set +a
-fi
+# shellcheck source=load-env.sh
+. ./scripts/load-env.sh
+load_env .env.test
 
 : "${TEST_DATABASE_URL:?set TEST_DATABASE_URL (copy .env.test.example to .env.test)}"
 : "${TEST_DATABASE_ADMIN_URL:?set TEST_DATABASE_ADMIN_URL (the admin DSN for the same throwaway database)}"

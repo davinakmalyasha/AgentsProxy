@@ -31,6 +31,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 )
 
 // Bucket bounds in milliseconds. Resolution is finer where server time lives
@@ -139,7 +141,9 @@ func Observe(class string, dur time.Duration, status int) {
 		// Detached and bounded: the client response is already written, and a
 		// Redis stall must not hold the request goroutine. A lost window on
 		// process freeze is acceptable for statistics; it is never user data.
-		go flushSnapshot(snap)
+		// The panic boundary keeps a nil map or bad Redis reply from killing
+		// the process in a goroutine that Recovery() cannot see.
+		go safe.Run("slo.flush", func() { flushSnapshot(snap) })
 	}
 }
 
@@ -478,6 +482,6 @@ func MaybeFlush() {
 	}
 	mu.Unlock()
 	if snap != nil {
-		go flushSnapshot(snap)
+		go safe.Run("slo.flush", func() { flushSnapshot(snap) })
 	}
 }

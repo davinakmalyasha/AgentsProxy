@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -114,6 +115,11 @@ type Config struct {
 	// outright so a leftover production DSN can never be used by a
 	// laptop boot.
 	AllowRemoteDB bool
+	// AllowInsecureRedis is the docker-compose escape hatch for the
+	// loopback-only local stack (plain redis:// on a private network).
+	// It never applies to a remote cache by default; production uses
+	// rediss:// with a password.
+	AllowInsecureRedis bool
 	// Agency plane (DFD ops: catalog, intake, portal, admin, agent API).
 	// JWT_SECRET enables /api/v1/* + /api/agent/* + /mcp; empty disables
 	// the plane (those routes answer 503) so existing proxy-only deploys
@@ -160,53 +166,86 @@ func Load() (*Config, error) {
 		LLMModel:           getenv("LLM_MODEL", "deepseek-chat"),
 		AdminAPIKey:        os.Getenv("ADMIN_API_KEY"),
 		ReportWorkerToken:  os.Getenv("REPORT_WORKER_TOKEN"),
-		MaxTokensPerReq:    getenvPositiveInt("MAX_TOKENS_PER_REQUEST", 2048),
-		RateLimitPerMinute: getenvInt("RATE_LIMIT_PER_MINUTE", 60),
 		AllowOrigins:       splitCSV(getenv("ALLOW_ORIGINS", "*")),
 		TrustedProxyCIDRs:  splitCSV(getenv("TRUSTED_PROXY_CIDRS", "")),
 		CostInPerMtok:      getenvFloatUnbounded("LLM_COST_IN_PER_MTOK", 0.14),
 		CostOutPerMtok:     getenvFloatUnbounded("LLM_COST_OUT_PER_MTOK", 0.28),
-		CapCallsClient:     getenvInt("CAP_CALLS_CLIENT", 20),
-		CapCallsStaff:      getenvInt("CAP_CALLS_PEGAWAI", 80),
-		CapCallsOwner:      getenvInt("CAP_CALLS_OWNER", 150),
-		RPDCallsClient:     getenvInt("RPD_CALLS_CLIENT", 30),
-		RPDCallsStaff:      getenvInt("RPD_CALLS_PEGAWAI", 80),
-		RPDCallsOwner:      getenvInt("RPD_CALLS_OWNER", 150),
 		SentryDSN:          os.Getenv("SENTRY_DSN"),
 		SentryEnv:          getenv("SENTRY_ENV", ""),
 		SentryRelease:      getenv("SENTRY_RELEASE", ""),
 		TracesSampleRate:   getenvFloat("TRACES_SAMPLE_RATE", 0.1),
-		// Min may be zero: a serverless lambda must park no idle sessions.
-		DBPoolMin:               getenvInt("DB_POOL_MIN", 2),
-		DBPoolMax:               getenvPositiveInt("DB_POOL_MAX", 20),
-		DBSimpleProtocol:        false, // set below (strict parse, may error)
-		DBAdminPoolMin:          getenvPositiveInt("DB_ADMIN_POOL_MIN", 0),
-		DBAdminPoolMax:          getenvPositiveInt("DB_ADMIN_POOL_MAX", 3),
-		AgentRateLimitPerMinute: getenvInt("AGENT_RATE_LIMIT_PER_MINUTE", 20),
-		LoginRateLimitPerMinute: getenvPositiveInt("LOGIN_RATE_LIMIT_PER_MINUTE", 10),
-		LoginLockoutFailures:    getenvPositiveInt("LOGIN_LOCKOUT_FAILURES", 5),
-		LoginLockoutMinutes:     getenvPositiveInt("LOGIN_LOCKOUT_MINUTES", 15),
-		SupabaseURL:             strings.TrimRight(getenv("SUPABASE_URL", ""), "/"),
-		SupabaseStorageKey:      os.Getenv("SUPABASE_STORAGE_KEY"),
-		ReportBucket:            getenv("REPORT_BUCKET", "reports"),
-		ReportMaxBytes:          getenvPositiveInt("REPORT_MAX_BYTES", 15000000),
-		AgencyJWTSecret:         os.Getenv("JWT_SECRET"),
-		AgencyJWTTTL:            time.Duration(getenvPositiveInt("JWT_TTL_HOURS", 720)) * time.Hour,
-		AgencyFrontend:          frontendURL(env, frontendDefault),
-		AgencyWhatsapp:          os.Getenv("AGENCY_WHATSAPP"),
-		GoogleClientID:          strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
-		ResendAPIKey:            os.Getenv("RESEND_API_KEY"),
-		EmailFrom:               getenv("EMAIL_FROM", "DFD Agency <hello@dfdagency.com>"),
-		VAPIDPublicKey:          os.Getenv("VAPID_PUBLIC_KEY"),
-		VAPIDPrivateKey:         os.Getenv("VAPID_PRIVATE_KEY"),
-		VAPIDSubject:            getenv("VAPID_SUBJECT", "mailto:admin@localhost"),
-		BackgroundTickers:       true, // set below (strict parse, may error)
+		SupabaseURL:        strings.TrimRight(getenv("SUPABASE_URL", ""), "/"),
+		SupabaseStorageKey: os.Getenv("SUPABASE_STORAGE_KEY"),
+		ReportBucket:       getenv("REPORT_BUCKET", "reports"),
+		AgencyJWTSecret:    os.Getenv("JWT_SECRET"),
+		AgencyFrontend:     frontendURL(env, frontendDefault),
+		AgencyWhatsapp:     os.Getenv("AGENCY_WHATSAPP"),
+		GoogleClientID:     strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
+		ResendAPIKey:       os.Getenv("RESEND_API_KEY"),
+		EmailFrom:          getenv("EMAIL_FROM", "DFD Agency <hello@dfdagency.com>"),
+		VAPIDPublicKey:     os.Getenv("VAPID_PUBLIC_KEY"),
+		VAPIDPrivateKey:    os.Getenv("VAPID_PRIVATE_KEY"),
+		VAPIDSubject:       getenv("VAPID_SUBJECT", "mailto:admin@localhost"),
 	}
+	// Numeric knobs are strict: a typo or a negative value is a boot
+	// error, never a silent fallback to a different limit. A silent
+	// fallback made RATE_LIMIT_PER_MINUTE=-1 behave as 60 and made an
+	// intended kill switch impossible to express.
+	ints := []struct {
+		name string
+		dst  *int
+		def  int
+		zero bool // true when 0 is a valid value
+	}{
+		{"MAX_TOKENS_PER_REQUEST", &c.MaxTokensPerReq, 2048, false},
+		{"RATE_LIMIT_PER_MINUTE", &c.RateLimitPerMinute, 60, true},
+		{"CAP_CALLS_CLIENT", &c.CapCallsClient, 20, false},
+		{"CAP_CALLS_PEGAWAI", &c.CapCallsStaff, 80, false},
+		{"CAP_CALLS_OWNER", &c.CapCallsOwner, 150, false},
+		{"RPD_CALLS_CLIENT", &c.RPDCallsClient, 30, false},
+		{"RPD_CALLS_PEGAWAI", &c.RPDCallsStaff, 80, false},
+		{"RPD_CALLS_OWNER", &c.RPDCallsOwner, 150, false},
+		{"DB_POOL_MIN", &c.DBPoolMin, 2, true},
+		{"DB_POOL_MAX", &c.DBPoolMax, 20, false},
+		{"DB_ADMIN_POOL_MIN", &c.DBAdminPoolMin, 0, true},
+		{"DB_ADMIN_POOL_MAX", &c.DBAdminPoolMax, 3, false},
+		{"AGENT_RATE_LIMIT_PER_MINUTE", &c.AgentRateLimitPerMinute, 20, true},
+		{"LOGIN_RATE_LIMIT_PER_MINUTE", &c.LoginRateLimitPerMinute, 10, false},
+		{"LOGIN_LOCKOUT_FAILURES", &c.LoginLockoutFailures, 5, false},
+		{"LOGIN_LOCKOUT_MINUTES", &c.LoginLockoutMinutes, 15, false},
+		{"REPORT_MAX_BYTES", &c.ReportMaxBytes, 15000000, false},
+	}
+	for _, f := range ints {
+		n, err := getenvIntStrict(f.name, f.def, f.zero)
+		if err != nil {
+			return nil, err
+		}
+		*f.dst = n
+	}
+	if c.DBPoolMin > c.DBPoolMax {
+		return nil, fmt.Errorf("DB_POOL_MIN (%d) must not exceed DB_POOL_MAX (%d)", c.DBPoolMin, c.DBPoolMax)
+	}
+	if c.DBPoolMax > 100 {
+		return nil, fmt.Errorf("DB_POOL_MAX must be <= 100; got %d", c.DBPoolMax)
+	}
+	if c.DBAdminPoolMax > 20 {
+		return nil, fmt.Errorf("DB_ADMIN_POOL_MAX must be <= 20; got %d", c.DBAdminPoolMax)
+	}
+	if c.MaxTokensPerReq > 32768 {
+		return nil, fmt.Errorf("MAX_TOKENS_PER_REQUEST must be <= 32768; got %d", c.MaxTokensPerReq)
+	}
+	if c.ReportMaxBytes > 100<<20 {
+		return nil, fmt.Errorf("REPORT_MAX_BYTES must be <= 100 MiB; got %d", c.ReportMaxBytes)
+	}
+	jwtHours, err := getenvIntStrict("JWT_TTL_HOURS", 24, false)
+	if err != nil {
+		return nil, err
+	}
+	c.AgencyJWTTTL = time.Duration(jwtHours) * time.Hour
 	// Strict booleans: an unrecognised value is a boot error, not a
 	// silent default. BACKGROUND_TICKERS=off used to leave the loops ON
 	// (only the literal "false" disabled them), burning Active CPU on
 	// serverless while the operator believed they were off.
-	var err error
 	if c.BackgroundTickers, err = getenvBool("BACKGROUND_TICKERS", true); err != nil {
 		return nil, err
 	}
@@ -222,6 +261,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if c.AllowRemoteDB, err = getenvBool("ALLOW_REMOTE_DB", false); err != nil {
+		return nil, err
+	}
+	if c.AllowInsecureRedis, err = getenvBool("ALLOW_INSECURE_REDIS", false); err != nil {
 		return nil, err
 	}
 	if c.SignupEnabled, err = getenvBool("SIGNUP_ENABLED", !strings.EqualFold(c.Env, "production")); err != nil {
@@ -241,6 +283,18 @@ func Load() (*Config, error) {
 	}
 	if err := validateDatabaseTargets(c); err != nil {
 		return nil, err
+	}
+	if err := validateRuntimeRole(c); err != nil {
+		return nil, err
+	}
+	if err := validateRedisTarget(c); err != nil {
+		return nil, err
+	}
+	if err := validateTrustedProxies(c.TrustedProxyCIDRs); err != nil {
+		return nil, err
+	}
+	if c.Env != "development" && len(strings.TrimSpace(c.LLMAPIKey)) < 20 {
+		return nil, errors.New("LLM_API_KEY must be at least 20 characters outside development")
 	}
 	if c.AgencyJWTSecret != "" && len(c.AgencyJWTSecret) < 32 {
 		return nil, errors.New("JWT_SECRET must be at least 32 characters when set")
@@ -452,35 +506,114 @@ func getenv(k, def string) string {
 	return def
 }
 
-// getenvInt parses an integer knob where 0 is meaningful (e.g. a rate
-// limit where 0 disables the check). Negative or unparsable values fall
-// back to def.
-func getenvInt(k string, def int) int {
+// getenvIntStrict parses an integer knob. Empty means def. Anything
+// unparsable, negative, or (when zeroAllowed is false) zero is a boot
+// error: a typo must never silently become a different limit, and a
+// negative rate limit must never disable a money guard by accident.
+func getenvIntStrict(k string, def int, zeroAllowed bool) (int, error) {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 {
-		return def
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer for %s: %q", k, v)
 	}
-	return n
+	if n < 0 || (!zeroAllowed && n == 0) {
+		if zeroAllowed {
+			return 0, fmt.Errorf("%s must be >= 0; got %d", k, n)
+		}
+		return 0, fmt.Errorf("%s must be > 0; got %d", k, n)
+	}
+	return n, nil
 }
 
-// getenvPositiveInt parses an integer knob where 0 is not a valid value
-// (pool sizes, byte caps). Zero, negative, or unparsable values fall back
-// to def, so a kill switch can never be expressed — and can never be
-// thrown by accident — through these knobs.
-func getenvPositiveInt(k string, def int) int {
-	v := strings.TrimSpace(os.Getenv(k))
-	if v == "" {
-		return def
+// validateRuntimeRole rejects a runtime DSN whose role can bypass RLS.
+// The runtime pool is the RLS boundary: if DATABASE_URL is the superuser
+// (or a role Supabase treats as one), every tenant policy is decorative.
+// The admin pool is the only place a superuser DSN is legal.
+func validateRuntimeRole(c *Config) error {
+	if c.Env == "development" {
+		return nil
 	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
-		return def
+	u, err := url.Parse(strings.TrimSpace(c.DatabaseURL))
+	if err != nil || u.User == nil {
+		return nil // pgx reports malformed DSNs at connect time
 	}
-	return n
+	user := strings.ToLower(strings.TrimSpace(u.User.Username()))
+	// Supabase pooler usernames are "role.<project-ref>"; the role is
+	// the part before the first dot.
+	if i := strings.IndexByte(user, '.'); i > 0 {
+		user = user[:i]
+	}
+	switch user {
+	case "postgres", "supabase_admin", "service_role", "supabase_auth_admin",
+		"authenticator", "pgbouncer", "dashboard_user":
+		return fmt.Errorf("DATABASE_URL must use the RLS-bound runtime role, not %q; DATABASE_ADMIN_URL is the only superuser DSN", user)
+	}
+	return nil
+}
+
+// validateRedisTarget keeps cache traffic (token hashes, entitlements,
+// quota counters) off plaintext links outside development. Upstash and
+// every managed Redis offer TLS; a copied redis:// URL is a silent
+// downgrade, not a convenience.
+// validateTrustedProxies rejects malformed or dangerously broad proxy
+// ranges. A bare address is a single host; a /0 trust would let every caller
+// choose its own rate-limit bucket.
+func validateTrustedProxies(cidrs []string) error {
+	for _, raw := range cidrs {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		if !strings.Contains(part, "/") {
+			if _, err := netip.ParseAddr(part); err != nil {
+				return fmt.Errorf("invalid TRUSTED_PROXY_CIDRS entry %q", part)
+			}
+			continue
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			return fmt.Errorf("invalid TRUSTED_PROXY_CIDRS entry %q: %w", part, err)
+		}
+		if p.Bits() == 0 {
+			return fmt.Errorf("TRUSTED_PROXY_CIDRS entry %q trusts every address", part)
+		}
+	}
+	return nil
+}
+
+func validateRedisTarget(c *Config) error {
+	raw := strings.TrimSpace(c.RedisURL)
+	if raw == "" {
+		return nil
+	}
+	addr := raw
+	if !strings.Contains(addr, "://") {
+		addr = "redis://" + addr
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		// Let the Redis client report malformed URLs consistently.
+		return nil
+	}
+	if c.Env == "development" || c.AllowInsecureRedis {
+		return nil
+	}
+	if u.Scheme != "rediss" {
+		return fmt.Errorf("REDIS_URL must use rediss:// outside development; got scheme %q", u.Scheme)
+	}
+	if u.User == nil {
+		return errors.New("REDIS_URL must carry a password outside development")
+	}
+	if pw, ok := u.User.Password(); !ok || pw == "" {
+		return errors.New("REDIS_URL must carry a password outside development")
+	}
+	if isLoopbackHost(strings.ToLower(u.Hostname())) {
+		return errors.New("REDIS_URL must not point at localhost outside development")
+	}
+	return nil
 }
 
 // getenvBool parses a boolean knob strictly. Empty means def; recognised
@@ -548,8 +681,8 @@ func splitCSV(s string) []string {
 func (c *Config) String() string {
 	return fmt.Sprintf(
 		"Config{port=%s env=%s db=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm origins=%v proxies=%v sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t agency=%t frontend=%s}",
-		c.Port, c.Env, redactDSN(c.DatabaseURL), redactDSN(c.DatabaseAdminURL), redactDSN(c.RedisURL), c.LLMBaseURL, c.LLMModel,
-		redact(c.AdminAPIKey, 4), redact(c.ReportWorkerToken, 4), c.MaxTokensPerReq, c.RateLimitPerMinute,
+		c.Port, c.Env, redactDSN(c.DatabaseURL), redactDSN(c.DatabaseAdminURL), redactDSN(c.RedisURL), redactDSN(c.LLMBaseURL), c.LLMModel,
+		redact(c.AdminAPIKey), redact(c.ReportWorkerToken), c.MaxTokensPerReq, c.RateLimitPerMinute,
 		c.LoginRateLimitPerMinute, c.LoginLockoutFailures, c.LoginLockoutMinutes, c.AllowOrigins, c.TrustedProxyCIDRs,
 		redactDSN(c.SentryDSN), c.SentryEnv, c.SentryRelease, c.TracesSampleRate,
 		c.DBPoolMin, c.DBPoolMax, c.DBSimpleProtocol, reportBackend(c), c.ReportBucket, c.ReportMaxBytes, c.VAPIDPrivateKey != "", c.BackgroundTickers, c.RunMigrations,
@@ -565,21 +698,41 @@ func reportBackend(c *Config) string {
 	return "local"
 }
 
-func redact(s string, n int) string {
-	if len(s) <= n {
-		return "***"
+// redact never reveals any part of a secret. A 4-character prefix is
+// still 4 characters of a high-value key, and it is enough to confirm a
+// guess during an offline search.
+func redact(s string) string {
+	if s == "" {
+		return ""
 	}
-	return s[:n] + "***"
+	return "***"
 }
 
 func redactDSN(dsn string) string {
-	at := strings.LastIndex(dsn, "@")
-	if at < 0 {
-		return dsn
+	if dsn == "" {
+		return ""
 	}
-	scheme := strings.Index(dsn, "://")
-	if scheme < 0 || scheme+3 > at {
-		return dsn
+	if !strings.Contains(dsn, "://") {
+		// pgx keyword/value DSNs (host=... user=... password=...)
+		// contain the password as a plain field, not URL userinfo.
+		fields := strings.Fields(dsn)
+		for i, f := range fields {
+			lower := strings.ToLower(f)
+			if strings.HasPrefix(lower, "password=") || strings.HasPrefix(lower, "pass=") ||
+				strings.HasPrefix(lower, "pwd=") {
+				key := f[:strings.IndexByte(f, '=')+1]
+				fields[i] = key + "***"
+			}
+		}
+		return strings.Join(fields, " ")
 	}
-	return dsn[:scheme+3] + "***@" + dsn[at+1:]
+	u, err := url.Parse(dsn)
+	if err == nil {
+		if u.User == nil {
+			return dsn
+		}
+		// Drop the username too: Sentry DSNs put the public key in userinfo.
+		return u.Scheme + "://***@" + u.Host + u.EscapedPath()
+	}
+	return "***"
 }

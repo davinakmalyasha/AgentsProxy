@@ -25,6 +25,11 @@ concurrency:
 
 jobs:
   check:
+    # The production admin key is an environment-scoped secret with
+    # required reviewers; a repository-level secret let any collaborator
+    # branch print it. Scheduled runs are on the default branch only.
+    if: github.ref == 'refs/heads/main'
+    environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

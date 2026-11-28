@@ -688,9 +688,15 @@ func (s *pgxSessionService) Get(ctx context.Context, req *session.GetRequest) (*
 			args = append(args, req.After)
 		}
 		q += ` ORDER BY "timestamp" DESC, id DESC`
-		if req.NumRecentEvents > 0 {
-			q += fmt.Sprintf(` LIMIT %d`, req.NumRecentEvents)
+		// Bound the transcript sent to the model on every turn. A long-lived
+		// session must not resend an unbounded history against the shared
+		// provider key. 200 events is comfortably larger than a normal
+		// support conversation and still bounds prompt cost.
+		limit := req.NumRecentEvents
+		if limit <= 0 || limit > 200 {
+			limit = 200
 		}
+		q += fmt.Sprintf(` LIMIT %d`, limit)
 
 		var appSrc []byte
 		var appFound bool

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -39,7 +40,14 @@ func parseTrustedCIDRs(cidrs []string) []netip.Prefix {
 			continue
 		}
 		if !strings.Contains(part, "/") {
-			part += "/32"
+			// A bare IPv6 proxy address used to become an IPv6 /32,
+			// trusting an enormous range. Use the address's full width.
+			ip, err := netip.ParseAddr(part)
+			if err != nil {
+				continue
+			}
+			bits := ip.Unmap().BitLen()
+			part = ip.String() + "/" + strconv.Itoa(bits)
 		}
 		if p, err := netip.ParsePrefix(part); err == nil {
 			nets = append(nets, p)
@@ -88,6 +96,7 @@ func trustedPeerAddr(remoteAddr string) bool {
 	if err != nil {
 		return false
 	}
+	ip = ip.Unmap()
 	for _, p := range currentTrusted() {
 		if p.Contains(ip) {
 			return true
@@ -101,7 +110,33 @@ func cleanIP(s string) string {
 	if err != nil || !ip.IsValid() {
 		return ""
 	}
+	// Unmap ::ffff:1.2.3.4 and strip IPv6 zones so all spellings of the
+	// same caller share one limiter/audit identity.
+	ip = ip.Unmap()
+	if ip.Is6() {
+		ip = ip.WithZone("")
+	}
 	return ip.String()
+}
+
+// RateKey canonicalizes an address for rate-limit buckets. IPv6 clients
+// routinely control an entire /64, so keying on the full address hands them
+// unlimited fresh buckets. IPv4 keeps /32.
+func RateKey(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return strings.TrimSpace(ip)
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	addr = addr.WithZone("")
+	p, err := addr.Prefix(64)
+	if err != nil {
+		return addr.String()
+	}
+	return p.Masked().String()
 }
 
 // ClientIP returns the caller IP: forwarding headers only from trusted
@@ -110,17 +145,27 @@ func cleanIP(s string) string {
 func ClientIP(r *http.Request) string {
 	// Single VERCEL lookup per request (was two: TrustedPeer + below).
 	isVercel := onVercel()
-	if isVercel || trustedPeerAddr(r.RemoteAddr) {
-		// Vercel documents X-Forwarded-For as overwritten and identical
-		// to X-Real-IP. Prefer it so a client-supplied X-Real-IP cannot
-		// win there.
-		if isVercel {
-			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-				if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
-					return ip
-				}
+	if isVercel {
+		// Vercel controls X-Vercel-Forwarded-For and X-Forwarded-For at
+		// its edge. Prefer the platform-specific header when present.
+		if xff := r.Header.Get("X-Vercel-Forwarded-For"); xff != "" {
+			if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+				return ip
 			}
 		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+				return ip
+			}
+		}
+		if ip := cleanIP(r.Header.Get("X-Real-IP")); ip != "" {
+			return ip
+		}
+	} else if trustedPeerAddr(r.RemoteAddr) {
+		// The proxy is configured to overwrite/own the left entry (Vercel
+		// does this at its edge; a self-hosted proxy must do the same).
+		// XFF is preferred over X-Real-IP so a client-controlled X-Real-IP
+		// cannot win when both are present.
 		if ip := cleanIP(r.Header.Get("X-Real-IP")); ip != "" {
 			return ip
 		}

@@ -3,10 +3,10 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
@@ -66,26 +66,30 @@ type Handler struct {
 	googleClientID string
 	notifier       Notifier
 	signupEnabled  bool
+	frontendURL    string
 }
 
 // NewHandler builds an auth handler.
-func NewHandler(store *Store, pool *pgxpool.Pool, logger *slog.Logger, jwtSecret string, jwtTTL time.Duration, secure bool, env, googleClientID string, notifier Notifier, signupEnabled bool) *Handler {
-	return &Handler{store: store, pool: pool, logger: logger, jwtSecret: jwtSecret, jwtTTL: jwtTTL, secure: secure, env: env, googleClientID: googleClientID, notifier: notifier, signupEnabled: signupEnabled}
+func NewHandler(store *Store, pool *pgxpool.Pool, logger *slog.Logger, jwtSecret string, jwtTTL time.Duration, secure bool, env, googleClientID, frontendURL string, notifier Notifier, signupEnabled bool) *Handler {
+	return &Handler{store: store, pool: pool, logger: logger, jwtSecret: jwtSecret, jwtTTL: jwtTTL, secure: secure, env: env, googleClientID: googleClientID, frontendURL: frontendURL, notifier: notifier, signupEnabled: signupEnabled}
 }
 
 // RegisterRoutes mounts auth chi routes (mounted under /api/v1/auth).
 func (h *Handler) RegisterRoutes(r chi.Router, loginLimiter *ratelimit.RateLimiter) {
 	cookieGuard := platformauth.CookieAuth(h.jwtSecret, h.pool, h.jwtTTL, h.secure)
+	sameOrigin := platformauth.SameOrigin(h.frontendURL)
 	r.Get("/config", h.config)
-	r.With(loginLimiter.Limit).Post("/login", h.login)
-	r.With(loginLimiter.Limit).Post("/login/verify", h.loginVerify)
-	r.With(loginLimiter.Limit).Post("/google", h.google)
-	r.With(loginLimiter.Limit).Post("/register", h.register)
-	r.With(loginLimiter.Limit).Post("/register/verify", h.registerVerify)
-	r.With(loginLimiter.Limit).Post("/register/resend", h.registerResend)
-	r.With(cookieGuard).Post("/logout", h.logout)
+	// Login/register set cookies and must not be triggerable from a
+	// same-site attacker form. Non-browser clients send no Origin.
+	r.With(loginLimiter.Limit, sameOrigin).Post("/login", h.login)
+	r.With(loginLimiter.Limit, sameOrigin).Post("/login/verify", h.loginVerify)
+	r.With(loginLimiter.Limit, sameOrigin).Post("/google", h.google)
+	r.With(loginLimiter.Limit, sameOrigin).Post("/register", h.register)
+	r.With(loginLimiter.Limit, sameOrigin).Post("/register/verify", h.registerVerify)
+	r.With(loginLimiter.Limit, sameOrigin).Post("/register/resend", h.registerResend)
+	r.With(cookieGuard, sameOrigin).Post("/logout", h.logout)
 	r.With(cookieGuard).Get("/me", h.me)
-	r.With(cookieGuard).Post("/change-password", h.changePassword)
+	r.With(cookieGuard, sameOrigin).Post("/change-password", h.changePassword)
 }
 
 // config is the public auth capabilities probe used by the login UI.
@@ -114,11 +118,14 @@ func (h *Handler) signupAvailable() bool {
 func (h *Handler) deliverCode(ctx context.Context, to, subject, code, purpose string) error {
 	html := "<p>Your DFD verification code is:</p><h1>" + code + "</h1><p>It expires in 10 minutes. If you didn't request this, ignore this email.</p>"
 	if h.notifier == nil || !h.notifier.ResendConfigured() {
-		if strings.EqualFold(h.env, "production") {
+		// Never print a live OTP outside development: staging logs are
+		// shipped to the same drain as production, and a verification
+		// code is a login credential.
+		if !strings.EqualFold(h.env, "development") {
 			return errors.New("email provider not configured")
 		}
 		if h.logger != nil {
-			h.logger.InfoContext(ctx, "dev verification code", "email", to, "purpose", purpose, "code", code)
+			h.logger.InfoContext(ctx, "dev verification code", "purpose", purpose, "code", code)
 		}
 		return nil
 	}
@@ -172,14 +179,26 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 		response.Internal(w)
 		return
 	}
-	signupID, err := h.store.CreateSignup(r.Context(), username, email, passwordHash, HashOTPCode(code), OTPTTL)
+	secret, err := generateOpaqueToken()
 	if err != nil {
-		if errors.Is(err, errEmailTaken) {
-			response.Fail(w, http.StatusConflict, "Email already registered — sign in instead", "EMAIL_TAKEN")
-			return
-		}
-		h.logger.ErrorContext(r.Context(), "signup store failed", "error", err)
+		h.logger.ErrorContext(r.Context(), "signup secret failed", "error", err)
 		response.Internal(w)
+		return
+	}
+	signupID, err := h.store.CreateSignup(r.Context(), username, email, passwordHash,
+		HashOTPCode(code), HashSignupSecret(secret), OTPTTL)
+	if err != nil {
+		switch {
+		case errors.Is(err, errEmailTaken):
+			response.Fail(w, http.StatusConflict, "Email already registered — sign in instead", "EMAIL_TAKEN")
+		case errors.Is(err, errSignupPending):
+			response.Fail(w, http.StatusConflict,
+				"A signup is already pending for this email — use the code already sent or wait for it to expire",
+				"SIGNUP_PENDING")
+		default:
+			h.logger.ErrorContext(r.Context(), "signup store failed", "error", err)
+			response.Internal(w)
+		}
 		return
 	}
 	if err := h.deliverCode(r.Context(), email, "Your DFD verification code", code, "signup"); err != nil {
@@ -188,26 +207,28 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.Created(w, map[string]any{
-		"signupId":    signupID,
-		"email":       maskEmail(email),
-		"otpRequired": true,
+		"signupId":     signupID,
+		"signupSecret": secret,
+		"email":        maskEmail(email),
+		"otpRequired":  true,
 	}, "Verification code sent")
 }
 
 func (h *Handler) registerVerify(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		SignupID int64  `json:"signupId"`
-		Code     string `json:"code"`
+		SignupID     int64  `json:"signupId"`
+		SignupSecret string `json:"signupSecret"`
+		Code         string `json:"code"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
 	code := strings.TrimSpace(body.Code)
-	if body.SignupID == 0 || code == "" {
-		response.BadRequest(w, "signupId and code are required")
+	if body.SignupID == 0 || strings.TrimSpace(body.SignupSecret) == "" || code == "" {
+		response.BadRequest(w, "signupId, signupSecret and code are required")
 		return
 	}
-	user, version, ok, locked, err := h.store.VerifySignup(r.Context(), body.SignupID, code)
+	user, version, ok, locked, err := h.store.VerifySignup(r.Context(), body.SignupID, body.SignupSecret, code)
 	if err != nil {
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -244,13 +265,14 @@ func (h *Handler) registerResend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		SignupID int64 `json:"signupId"`
+		SignupID     int64  `json:"signupId"`
+		SignupSecret string `json:"signupSecret"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if body.SignupID == 0 {
-		response.BadRequest(w, "signupId is required")
+	if body.SignupID == 0 || strings.TrimSpace(body.SignupSecret) == "" {
+		response.BadRequest(w, "signupId and signupSecret are required")
 		return
 	}
 	code, err := generateOTPCode()
@@ -259,7 +281,7 @@ func (h *Handler) registerResend(w http.ResponseWriter, r *http.Request) {
 		response.Internal(w)
 		return
 	}
-	email, err := h.store.ResendSignup(r.Context(), body.SignupID, HashOTPCode(code), OTPTTL)
+	email, err := h.store.ResendSignup(r.Context(), body.SignupID, body.SignupSecret, HashOTPCode(code), OTPTTL)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.NotFound(w, "Signup not found or already completed")
@@ -290,7 +312,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	if identity == "" {
 		identity = strings.TrimSpace(body.Email)
 	}
-	if identity == "" || body.Password == "" {
+	if identity == "" || body.Password == "" || len(identity) > 254 || len(body.Password) > 72 {
 		// Same generic message as a real failure — no enumeration.
 		response.Unauthorized(w, "Invalid credentials")
 		return
@@ -302,7 +324,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	active := err == nil && deletedAt == nil
-	if !SecureCompare(body.Password, hash) || !active {
+	// Always run the bcrypt comparison, including for inactive or
+	// Google-only accounts, so lockout/timing behavior stays uniform.
+	passwordOK := SecureCompare(body.Password, hash)
+	if !active || !passwordOK || !user.PasswordLoginEnabled {
 		response.Unauthorized(w, "Invalid credentials")
 		return
 	}
@@ -336,7 +361,14 @@ func (h *Handler) startOTP(w http.ResponseWriter, r *http.Request, user User) {
 		response.Internal(w)
 		return
 	}
-	if err := h.store.CreateLoginOTP(r.Context(), user.ID, HashOTPCode(code), OTPTTL); err != nil {
+	challenge, err := generateOpaqueToken()
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "otp challenge failed", "error", err)
+		response.Internal(w)
+		return
+	}
+	if err := h.store.CreateLoginOTP(r.Context(), user.ID, HashOTPCode(code),
+		HashSignupSecret(challenge), OTPTTL); err != nil {
 		h.logger.ErrorContext(r.Context(), "otp store failed", "error", err)
 		response.Internal(w)
 		return
@@ -346,23 +378,30 @@ func (h *Handler) startOTP(w http.ResponseWriter, r *http.Request, user User) {
 		response.Fail(w, http.StatusBadGateway, "Could not send verification email", "OTP_SEND_FAILED")
 		return
 	}
-	response.OK(w, map[string]any{"otpRequired": true, "userId": user.ID, "email": maskEmail(user.Email)}, "Verification code sent")
+	// The browser must echo the opaque challenge; never accept a raw userId
+	// here. A sequential user ID let anyone burn a victim's OTP attempts.
+	response.OK(w, map[string]any{
+		"otpRequired": true,
+		"otpToken":    challenge,
+		"email":       maskEmail(user.Email),
+	}, "Verification code sent")
 }
 
 func (h *Handler) loginVerify(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		UserID int64  `json:"userId"`
-		Code   string `json:"code"`
+		OTPToken string `json:"otpToken"`
+		Code     string `json:"code"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
 	}
 	code := strings.TrimSpace(body.Code)
-	if body.UserID == 0 || code == "" {
-		response.BadRequest(w, "userId and code are required")
+	if strings.TrimSpace(body.OTPToken) == "" || code == "" {
+		response.BadRequest(w, "otpToken and code are required")
 		return
 	}
-	ok, locked, err := h.store.VerifyLoginOTP(r.Context(), body.UserID, code)
+	userID, ok, locked, err := h.store.VerifyLoginOTPByChallenge(r.Context(),
+		HashSignupSecret(strings.TrimSpace(body.OTPToken)), code)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.Unauthorized(w, "Invalid or expired code")
@@ -380,7 +419,7 @@ func (h *Handler) loginVerify(w http.ResponseWriter, r *http.Request) {
 		response.Unauthorized(w, "Invalid or expired code")
 		return
 	}
-	user, err := h.store.GetProfile(r.Context(), body.UserID)
+	user, err := h.store.GetProfile(r.Context(), userID)
 	if err != nil {
 		h.clearCookie(w)
 		response.Unauthorized(w, "Not authenticated")
@@ -441,6 +480,14 @@ func (h *Handler) google(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
+		// The password door honours SIGNUP_ENABLED; the Google door used
+		// to JIT-provision regardless, which made self-registration
+		// possible while operators believed it was off.
+		if !h.signupAvailable() {
+			response.Fail(w, http.StatusForbidden,
+				"Self-service signup is disabled", "SIGNUP_DISABLED")
+			return
+		}
 		user, version, err = h.linkOrProvision(r.Context(), claims)
 		if err != nil {
 			if errors.Is(err, errGoogleStaff) {
@@ -531,7 +578,11 @@ func (h *Handler) freeUsername(ctx context.Context, name, email string) (string,
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	if actor, ok := platformauth.ActorFrom(r.Context()); ok && actor.Type == "user" {
-		_ = h.store.BumpTokenVersion(r.Context(), actor.UserID)
+		if err := h.store.BumpTokenVersion(r.Context(), actor.UserID); err != nil {
+			h.logger.ErrorContext(r.Context(), "logout token bump failed", "error", err)
+			response.Internal(w)
+			return
+		}
 	}
 	h.clearCookie(w)
 	response.OK(w, nil, "Logged out and tokens invalidated")
@@ -622,6 +673,17 @@ func generateOTPCode() (string, error) {
 	return fmt.Sprintf("%06d", n.Int64()), nil
 }
 
+// generateOpaqueToken returns 32 random bytes as hex. It is used for the
+// signup capability and the post-password OTP challenge; only its SHA-256
+// hash is persisted.
+func generateOpaqueToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 // maskEmail hides most of the local part (otp step response only).
 func maskEmail(email string) string {
 	at := strings.Index(email, "@")
@@ -656,12 +718,8 @@ func (h *Handler) clearCookie(w http.ResponseWriter) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil || len(raw) == 0 {
-		response.BadRequest(w, "Request body is required")
-		return false
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		response.BadRequest(w, "Invalid JSON body")
 		return false
 	}

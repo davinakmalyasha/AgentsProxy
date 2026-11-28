@@ -16,6 +16,7 @@ import (
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/pdf"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/safefile"
 )
 
 // Store fetches document data.
@@ -90,6 +91,9 @@ func Serve(w http.ResponseWriter, r *http.Request, store *Store, orderID string,
 		data     []byte
 		filename string
 	)
+	// first8 used to keep quotes, CR/LF and non-ASCII from the route
+	// parameter; the Content-Disposition builder below now sanitises the
+	// whole value as well (defense in depth).
 	switch kind {
 	case KindInvoice:
 		data, err = pdf.Invoice(doc)
@@ -107,7 +111,8 @@ func Serve(w http.ResponseWriter, r *http.Request, store *Store, orderID string,
 		return
 	}
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Disposition", safefile.Attachment(filename))
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	// Do not set Content-Length here: the global gzip middleware owns
 	// transfer encoding. A handler-set length after that middleware would
 	// describe the uncompressed bytes and truncate the wire response.

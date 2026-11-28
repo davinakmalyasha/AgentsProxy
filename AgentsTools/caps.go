@@ -2,7 +2,10 @@ package agentstools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -65,17 +68,26 @@ func CostCapAllowedForRole(ctx context.Context, tenantID, role string) bool {
 	return n <= int64(cap)
 }
 
-// CapKeyForRole is the per-role key: agcap:{tenant}:{role}:{date} (WIB day).
-func CapKeyForRole(tenantID, role string) string {
-	return "agcap:" + tenantID + ":" + role + ":" + WibNow().Format("2006-01-02")
+// capSubject hashes the tenant/role/user tuple. Redis keys are
+// operationally visible (MONITOR, the Upstash console, backups); the
+// raw user id can be an email or staff name, so it must not be printed
+// into the keyspace. The hash preserves exact scoping.
+func capSubject(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:12])
 }
 
-// Per-person RPD: agcap:{tenant}:{role}:{user}:{date} (WIB day).
+// CapKeyForRole is the per-role key: agcap:{subject}:{date} (WIB day).
+func CapKeyForRole(tenantID, role string) string {
+	return "agcap:" + capSubject(tenantID, role) + ":" + WibNow().Format("2006-01-02")
+}
+
+// Per-person RPD: rpd:{subject}:{date} (WIB day).
 func RPDKeyForUser(tenantID, role, userID string) string {
 	if userID == "" {
 		userID = "anon"
 	}
-	return "rpd:" + tenantID + ":" + role + ":" + userID + ":" + WibNow().Format("2006-01-02")
+	return "rpd:" + capSubject(tenantID, role, userID) + ":" + WibNow().Format("2006-01-02")
 }
 
 // RPDCapAllowedForUser checks per-person daily cap (client 30, pegawai 80, owner 150)
@@ -123,8 +135,8 @@ func CapsAllowed(ctx context.Context, tenantID, role, userID string) (rpdOK, cos
 	}
 	ttl := capTTL()
 	day := WibNow().Format("2006-01-02")
-	rpdKey := "rpd:" + tenantID + ":" + role + ":" + firstNonEmpty(userID, "anon") + ":" + day
-	costKey := "agcap:" + tenantID + ":" + role + ":" + day
+	rpdKey := "rpd:" + capSubject(tenantID, role, firstNonEmpty(userID, "anon")) + ":" + day
+	costKey := "agcap:" + capSubject(tenantID, role) + ":" + day
 	nRPD, nCost, err := redisx.IncrExpireTwo(ctx, CapRDB, rpdKey, ttl, costKey, ttl)
 	if err != nil {
 		slog.Error("caps redis unavailable, denying", "tenant", tenantID, "role", role, "err", err)

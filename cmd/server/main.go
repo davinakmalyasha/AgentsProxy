@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
 	"github.com/davinakmalyasha/agents-proxy/internal/reminder"
 	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 	"github.com/davinakmalyasha/agents-proxy/internal/sentry"
 	"github.com/davinakmalyasha/agents-proxy/internal/slo"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
@@ -370,7 +372,7 @@ func main() {
 		defer cancel()
 		// Never let a queue hiccup fail the booking.
 		if err := notifyQ.Enqueue(dctx, tenantID, to, text); err != nil {
-			slog.Warn("notify enqueue", "tenant", tenantID, "to", to, "err", err)
+			slog.Warn("notify enqueue", "tenant", tenantID, "to", notify.MaskRecipient(to), "err", err)
 		}
 	}
 
@@ -471,14 +473,37 @@ func main() {
 				if _, err := adminPool.Exec(cctx, `DELETE FROM agent_reminders WHERE status='dead' AND created_at < now() - interval '30 days'`); err != nil {
 					slog.Warn("janitor dead reminders", "err", err)
 				}
+				// Audit ledgers: 365 days. The admin trigger permits
+				// DELETE only for the postgres owner (this pool).
+				if _, err := adminPool.Exec(cctx, `DELETE FROM public.admin_audit_log WHERE occurred_at < now() - interval '365 days'`); err != nil {
+					slog.Warn("janitor admin audit", "err", err)
+				}
+				if _, err := adminPool.Exec(cctx, `DELETE FROM public.auth_audit_log WHERE occurred_at < now() - interval '365 days'`); err != nil {
+					slog.Warn("janitor auth audit", "err", err)
+				}
+				if _, err := adminPool.Exec(cctx, `DELETE FROM public.login_otps WHERE expires_at < now() - interval '1 day'`); err != nil {
+					slog.Warn("janitor login otps", "err", err)
+				}
+				if _, err := adminPool.Exec(cctx, `DELETE FROM public.signup_requests WHERE (consumed_at IS NOT NULL OR expires_at < now()) AND created_at < now() - interval '1 day'`); err != nil {
+					slog.Warn("janitor signup requests", "err", err)
+				}
+				if _, err := adminPool.Exec(cctx, `DELETE FROM public.webhook_deliveries WHERE created_at < now() - interval '90 days'`); err != nil {
+					slog.Warn("janitor webhook deliveries", "err", err)
+				}
+				if _, err := adminPool.Exec(cctx, `DELETE FROM public.agent_events WHERE processed_at IS NOT NULL AND processed_at < now() - interval '90 days'`); err != nil {
+					slog.Warn("janitor agent events", "err", err)
+				}
+				if _, err := adminPool.Exec(cctx, `DELETE FROM public.report_jobs WHERE expires_at IS NOT NULL AND expires_at < now() - interval '7 days'`); err != nil {
+					slog.Warn("janitor report jobs", "err", err)
+				}
 			}
-			runJanitor()
+			safe.Run("janitor", runJanitor)
 			for {
 				select {
 				case <-janitorStop:
 					return
 				case <-t.C:
-					runJanitor()
+					safe.Run("janitor", runJanitor)
 				}
 			}
 		}()
@@ -486,16 +511,24 @@ func main() {
 		slog.Info("retention janitor disabled; pg_cron owns retention")
 	}
 
-	// Local benchmark profiling only. Production never sets PPROF_ADDR;
-	// even if it did, ENV=production refuses to expose the listener. The
-	// default mux is dedicated to pprof here, so no application route leaks.
-	if addr := os.Getenv("PPROF_ADDR"); addr != "" && cfg.Env != "production" {
-		go func() {
-			slog.Info("pprof listening", "addr", addr)
-			if err := http.ListenAndServe(addr, nil); err != nil && err != http.ErrServerClosed {
-				slog.Error("pprof listen", "err", err)
-			}
-		}()
+	// Local benchmark profiling only. Keep this restricted to an explicit
+	// development process: staging is reachable and a heap profile contains
+	// tokens, request bodies and tenant data.
+	if addr := os.Getenv("PPROF_ADDR"); addr != "" && cfg.Env == "development" {
+		// A heap profile contains tokens and request bodies. Even in
+		// development, bind it to loopback unless the operator opted into
+		// a reachable address with PPROF_ALLOW_REMOTE=1.
+		if !strings.HasPrefix(addr, "127.0.0.1:") && !strings.HasPrefix(addr, "localhost:") &&
+			!strings.HasPrefix(addr, "[::1]:") && os.Getenv("PPROF_ALLOW_REMOTE") != "1" {
+			slog.Warn("pprof address is not loopback; refusing to expose profiles", "addr", addr)
+		} else {
+			go func() {
+				slog.Info("pprof listening", "addr", addr)
+				if err := http.ListenAndServe(addr, nil); err != nil && err != http.ErrServerClosed {
+					slog.Error("pprof listen", "err", err)
+				}
+			}()
+		}
 	}
 
 	srv := &http.Server{
@@ -503,12 +536,14 @@ func main() {
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		// WriteTimeout covers the slowest response path: one agent turn
-		// (adkrunner.TurnTimeout) plus slack to flush the reply. The
-		// turn has its own deadline and maps overruns to 504, so this
-		// is strictly a backstop, derived from the same constant.
-		WriteTimeout: adkrunner.TurnTimeout + 10*time.Second,
-		IdleTimeout:  120 * time.Second,
+		// WriteTimeout covers the slowest response path. An agent turn
+		// (adkrunner.TurnTimeout) fits with slack; the deferred report
+		// worker is the real bound: pg_cron posts with a 150s budget and
+		// Build runs synchronously for up to 150s. At 90s the server
+		// killed every large report mid-flight and pg_net retried it.
+		// 160s is the worker budget plus flush slack.
+		WriteTimeout: 160 * time.Second,
+		IdleTimeout:  60 * time.Second,
 		// 16KB rejects junk headers early; the largest legitimate
 		// header here is a session token. ErrorLog routes net/http
 		// internal errors through slog instead of the stdlib logger,

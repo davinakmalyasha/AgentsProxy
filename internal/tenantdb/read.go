@@ -65,10 +65,13 @@ func ReadTenant(ctx context.Context, pool *pgxpool.Pool, tenantID, schema, sql s
 	}
 
 	b := &pgx.Batch{}
-	// set_config(..., true) is transaction-local. Both statements are one
-	// implicit transaction because they share one simple Query message.
+	// set_config(..., true) is transaction-local. All statements share one
+	// implicit transaction because they are sent as one simple Query batch.
 	b.Queue(`SELECT set_config('app.tenant_id', $1, true), set_config('search_path', $2, true)`,
 		tenantID, schema)
+	// Same status fence as WithTxSchema: the read path must not serve a
+	// paused tenant from a cached identity.
+	b.Queue(`SELECT COALESCE((SELECT status FROM public.clients WHERE tenant_id = $1), '')`, tenantID)
 	b.Queue(sql, args...)
 
 	br := pool.SendBatch(ctx, b)
@@ -76,6 +79,13 @@ func ReadTenant(ctx context.Context, pool *pgxpool.Pool, tenantID, schema, sql s
 
 	if _, err := br.Exec(); err != nil {
 		return fmt.Errorf("tenantdb: set tenant context: %w", err)
+	}
+	var status string
+	if err := br.QueryRow().Scan(&status); err != nil {
+		return fmt.Errorf("tenantdb: tenant status: %w", err)
+	}
+	if status != "active" {
+		return ErrInactiveTenant
 	}
 	rows, err := br.Query()
 	if err != nil {

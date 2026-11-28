@@ -7,6 +7,36 @@ import (
 	"time"
 )
 
+func TestSameOrigin(t *testing.T) {
+	h := SameOrigin("https://app.example.com")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	cases := []struct {
+		name   string
+		origin string
+		host   string
+		want   int
+	}{
+		{"no origin (CLI)", "", "api.example.com", http.StatusOK},
+		{"same host", "https://api.example.com", "api.example.com", http.StatusOK},
+		{"configured frontend", "https://app.example.com", "api.example.com", http.StatusOK},
+		{"attacker", "https://evil.example.com", "api.example.com", http.StatusForbidden},
+		{"null", "null", "api.example.com", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/client/orders", nil)
+		req.Host = tc.host
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status=%d want=%d", tc.name, rec.Code, tc.want)
+		}
+	}
+}
+
 func TestSetSessionCookiePolicy(t *testing.T) {
 	const ttl = 30 * 24 * time.Hour
 

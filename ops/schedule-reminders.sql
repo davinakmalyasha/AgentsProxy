@@ -9,10 +9,11 @@
 -- Jobs:
 --   reminder-tick  */2 * * * *  probe-gated Edge invocation. The tick
 --     function checks any_reminders_due() first: idle systems spend one
---     indexed query per tick and zero Edge invocations. No JWT needed —
---     deliver-reminders runs with verify_jwt=false (same posture as the
---     notify design; the claim protocol, not the URL, is the security
---     boundary — quarantine-aware claim, attempts ladder, reaper below).
+--     indexed query per tick and zero Edge invocations. verify_jwt stays
+--     false, but the function now requires the Vault-held
+--     delivery_auth_token as a Bearer header, so the public URL is not an
+--     open invocation surface. The claim protocol remains the second
+--     boundary (quarantine-aware claim, attempts ladder, reaper below).
 --   reaper-tick    */5 * * * *  hands back claims orphaned by a crashed
 --     driver (10-min window default: slow-but-alive drivers are never
 --     robbed mid-send).
@@ -40,9 +41,24 @@ BEGIN
   IF NOT v_due THEN
     RETURN 0;
   END IF;
+  -- The function verifies this shared secret; without it the public URL
+  -- is an open Edge-invocation/quota-burn surface. Secret lives in Vault
+  -- (same value used by schedule-delivery.sql).
+  -- net.http_post(url, body, params, headers, timeout_ms). Headers are
+  -- the FOURTH argument; passing them third silently sent them as query
+  -- params.
   PERFORM net.http_post(
     'https://hwcizjzkqexviegsyaql.supabase.co/functions/v1/deliver-reminders',
-    '{}'::jsonb
+    '{}'::jsonb,
+    '{}'::jsonb,
+    jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer ' || (
+        SELECT decrypted_secret FROM vault.decrypted_secrets
+         WHERE name = 'delivery_auth_token'
+      )
+    ),
+    15000
   );
   RETURN 1;
 END;
@@ -50,6 +66,10 @@ $$;
 -- Ownership follows 031: driver-adjacent infra stays postgres-owned
 -- (cron executes as the scheduling owner; no extra grants needed).
 
+-- Re-running this file must update, not duplicate, the jobs. pg_cron's
+-- schedule() does not have IF NOT EXISTS semantics for an existing name.
+SELECT cron.unschedule(jobid) FROM cron.job
+ WHERE jobname IN ('reminder-tick', 'reaper-tick');
 SELECT cron.schedule('reminder-tick', '*/2 * * * *',
   $$SELECT private.tick_due_reminders()$$);
 SELECT cron.schedule('reaper-tick', '*/5 * * * *',

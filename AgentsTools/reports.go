@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -181,6 +182,16 @@ type reportData struct {
 	KantinModal float64
 }
 
+// ErrReportTooLarge rejects an export whose detail rows exceed the
+// memory budget. Callers surface it to the user/model; a truncated
+// workbook would silently understate the tenant's own numbers.
+var ErrReportTooLarge = errors.New("report range contains too many rows; narrow the dates")
+
+// maxReportExpenses bounds the detail sheet. Daily aggregates are
+// already bounded by the 370-day range; only the expense detail is
+// row-per-record.
+const maxReportExpenses = 50_000
+
 func FetchReportData(ctx context.Context, pool *pgxpool.Pool, tenantID, from, to string) (reportData, error) {
 	var d reportData
 	// Build into a local and assign once at the end: WithTenantTx
@@ -224,12 +235,24 @@ func FetchReportData(ctx context.Context, pool *pgxpool.Pool, tenantID, from, to
 		if err := r.Err(); err != nil {
 			return err
 		}
-		// Expenses detail.
+		// Expenses detail. Count first: a tenant with a million rows in
+		// the range would otherwise be loaded into the function's heap
+		// (and, on serverless, OOM every tenant sharing the instance).
+		var expenseCount int
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM sports_expenses
+			  WHERE tenant_id=$1 AND deleted_at IS NULL AND spent_at >= $2::date AND spent_at < $3::date`,
+			tenantID, from, to).Scan(&expenseCount); err != nil {
+			return err
+		}
+		if expenseCount > maxReportExpenses {
+			return ErrReportTooLarge
+		}
 		r, err = tx.Query(ctx,
 			`SELECT spent_at, category, note, amount FROM sports_expenses
 			  WHERE tenant_id=$1 AND deleted_at IS NULL AND spent_at >= $2::date AND spent_at < $3::date
-			  ORDER BY spent_at`,
-			tenantID, from, to)
+			  ORDER BY spent_at LIMIT $4`,
+			tenantID, from, to, maxReportExpenses+1)
 		if err != nil {
 			return err
 		}
@@ -320,6 +343,11 @@ func Idr(v float64) string {
 	// Single pass, no Sprintf, no intermediate string: append the
 	// digits reversed with separators, then reverse in place.
 	var buf []byte
+	// Clamp before the int64 cast: a numeric SUM above ~9.2e18 wraps to
+	// a negative amount and renders a plausible-looking wrong total.
+	if v > 9e15 {
+		v = 9e15
+	}
 	n := int64(v + 0.5)
 	if n == 0 {
 		buf = append(buf, '0')
@@ -540,11 +568,11 @@ func ReportFilename(from, to, typ string) (string, error) {
 	if !DateRe.MatchString(from) || !DateRe.MatchString(to) {
 		return "", fmt.Errorf("from/to must be YYYY-MM-DD")
 	}
-	var rb [8]byte
+	var rb [16]byte
 	if _, err := rand.Read(rb[:]); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("laporan-%s_%s-%s-%s.xlsx", from, to, typ, hex.EncodeToString(rb[:])[:8]), nil
+	return fmt.Sprintf("laporan-%s_%s-%s-%s.xlsx", from, to, typ, hex.EncodeToString(rb[:])), nil
 }
 
 // WriteWorkbook serializes a workbook to bytes for the storage backend.

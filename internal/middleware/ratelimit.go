@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -96,8 +97,13 @@ func rateLimitBy(rdb *redis.Client, perMinute int, scope string, keyFn func(*htt
 // identity inline (/v1/chat reads the token from the request body) can
 // apply the same per-account limit without going through middleware.
 //
-// Fails open on a Redis error, matching the documented policy: a cache
-// outage must never block traffic. perMinute <= 0 disables the check.
+// A Redis error degrades to a per-process bucket with the same limit
+// instead of failing fully open. The old policy let an attacker who
+// degraded Redis disable every throttle at once (login lockout included)
+// while the money caps kept denying — the worst of both worlds. A local
+// bucket still bounds one instance; cross-instance totals stay
+// approximate during an outage, which is documented and strictly better
+// than unlimited.
 func Allow(ctx context.Context, rdb *redis.Client, perMinute int, scope, key string) (ok bool, retryAfter int) {
 	if perMinute <= 0 || rdb == nil {
 		return true, 0
@@ -108,16 +114,72 @@ func Allow(ctx context.Context, rdb *redis.Client, perMinute int, scope, key str
 
 	n, err := redisx.IncrExpireRun(ctx, rdb, redisKey, 65*time.Second)
 	if err != nil {
-		// Deliberately fail-open AND quiet: a cache outage must never
-		// block traffic, and Warn here would page every minute during
-		// an outage for a non-money throttle.
-		slog.Warn("rate limit redis, failing open", "scope", scope, "err", err)
-		return true, 0 // fail open
+		slog.Warn("rate limit redis unavailable, using process-local bucket", "scope", scope, "err", err)
+		if !localAllow(scope, key, perMinute) {
+			return false, 60 - now.Second()
+		}
+		return true, 0
 	}
 	if int(n) > perMinute {
 		return false, 60 - now.Second()
 	}
 	return true, 0
+}
+
+// localAllow is the outage fallback. One fixed-window counter per
+// (scope, key) with a one-minute reset, swept opportunistically. The map
+// is capped so a spoofed-key flood cannot turn the fallback itself into
+// a memory DoS; at the cap the table is cleared, which briefly resets
+// counters but never allows more than one extra window.
+const (
+	localBucketMax = 100_000
+	localBucketTTL = time.Minute
+)
+
+type localBucket struct {
+	count int
+	reset time.Time
+}
+
+var (
+	localMu      sync.Mutex
+	localBuckets = map[string]*localBucket{}
+	localSwept   time.Time
+)
+
+// AllowLocal applies the process-local fallback bucket directly. Auth
+// paths (staff login) use it when Redis is unavailable so a cache outage
+// does not disable credential-stuffing protection entirely.
+func AllowLocal(scope, key string, perMinute int) bool {
+	if perMinute <= 0 {
+		return true
+	}
+	return localAllow(scope, key, perMinute)
+}
+
+func localAllow(scope, key string, perMinute int) bool {
+	now := time.Now()
+	localMu.Lock()
+	defer localMu.Unlock()
+	if now.Sub(localSwept) > localBucketTTL {
+		for k, b := range localBuckets {
+			if now.After(b.reset) {
+				delete(localBuckets, k)
+			}
+		}
+		localSwept = now
+	}
+	k := scope + "\x00" + key
+	b := localBuckets[k]
+	if b == nil || now.After(b.reset) {
+		if len(localBuckets) >= localBucketMax {
+			localBuckets = map[string]*localBucket{}
+		}
+		b = &localBucket{reset: now.Add(localBucketTTL)}
+		localBuckets[k] = b
+	}
+	b.count++
+	return b.count <= perMinute
 }
 
 // AllowClient is Allow for a caller whose identity is already resolved.
@@ -153,5 +215,7 @@ func verifiedClientKey(r *http.Request) string {
 // pass the real client through. Keeping this identical to the memory/audit
 // paths is the point.
 func remoteIP(r *http.Request) string {
-	return requestip.ClientIP(r)
+	// Bucket IPv6 callers by /64: a single host routinely controls a
+	// whole /64 and could otherwise mint a fresh bucket per source address.
+	return requestip.RateKey(requestip.ClientIP(r))
 }

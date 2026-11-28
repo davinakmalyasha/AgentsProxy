@@ -13,7 +13,10 @@ import (
 )
 
 // SessionTTL is how long a login lasts before re-auth.
-const SessionTTL = 30 * 24 * time.Hour
+// Staff sessions live 7 days. The old 30-day duration meant a stolen
+// bearer token stayed valid for a month with no rotation; seven days
+// bounds the exposure while keeping weekly re-auth tolerable.
+const SessionTTL = 7 * 24 * time.Hour
 
 // HashPassword bcrypt-hashes a password (cost 10 default).
 func HashPassword(pw string) (string, error) {

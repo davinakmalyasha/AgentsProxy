@@ -31,11 +31,33 @@ type Chat struct {
 	// rateLimitPerMinute is the per-client request budget, applied once
 	// the body token resolves. 0 disables it.
 	rateLimitPerMinute int
+	// sem bounds concurrent provider calls across all clients. Per-client
+	// rate limits do not bound concurrency; without this one valid token
+	// can hold dozens of 60s calls and starve every tenant.
+	sem chan struct{}
 }
+
+const maxConcurrentChatCalls = 32
 
 // NewChat builds the chat handler with the per-client request budget.
 func NewChat(pool *pgxpool.Pool, cache *cache.Client, l *llm.Client, rdb *redis.Client, perMinute int) *Chat {
-	return &Chat{Pool: pool, Cache: cache, LLM: l, RDB: rdb, rateLimitPerMinute: perMinute}
+	return &Chat{
+		Pool: pool, Cache: cache, LLM: l, RDB: rdb,
+		rateLimitPerMinute: perMinute,
+		sem:                make(chan struct{}, maxConcurrentChatCalls),
+	}
+}
+
+func (h *Chat) acquire() (func(), bool) {
+	if h.sem == nil {
+		return func() {}, true
+	}
+	select {
+	case h.sem <- struct{}{}:
+		return func() { <-h.sem }, true
+	default:
+		return nil, false
+	}
 }
 
 type chatRequest struct {
@@ -85,15 +107,31 @@ func sanitizeModel(requested, def string) string {
 }
 
 func (h *Chat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	r, req, clientModel, model, ok := h.resolveAuth(w, r)
+	r, req, clientModel, model, reserved, ok := h.resolveAuth(w, r)
 	if !ok {
 		return
 	}
+	release, acquired := h.acquire()
+	if !acquired {
+		h.refund(r, clientModel.ID, reserved)
+		writeJSONError(w, http.StatusServiceUnavailable, "chat is busy; try again")
+		return
+	}
+	defer release()
 
 	llmCtx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	reply, inTok, outTok, lerr := h.LLM.Chat(llmCtx, req.Messages, model)
 	if lerr != nil {
+		// A cancellation/deadline can happen after the provider accepted
+		// the request (the transport had already started generating). Do
+		// not refund that reservation: the old unconditional refund let a
+		// caller disconnect immediately and burn the shared key for free.
+		if providerInterrupted(lerr) {
+			slog.Warn("provider call interrupted; reservation retained", "client_id", clientModel.ID)
+		} else {
+			h.refund(r, clientModel.ID, reserved)
+		}
 		writeJSONError(w, http.StatusBadGateway, "provider error")
 		return
 	}
@@ -102,7 +140,9 @@ func (h *Chat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// and the write would cost 1 DB RPC + 1 Lua to record $0. Request
 	// volume is still observed via SLO/logging, not the usage ledger.
 	if inTok != 0 || outTok != 0 {
-		h.meter(r, clientModel.ID, model, inTok, outTok)
+		h.meter(r, clientModel.ID, model, inTok, outTok, reserved)
+	} else {
+		h.refund(r, clientModel.ID, reserved)
 	}
 
 	cost := usage.EstimateCost(inTok, outTok)
@@ -137,10 +177,17 @@ type streamDone struct {
 // (the provider bills what it generated), but is skipped when nothing
 // was produced at all.
 func (h *Chat) ServeStream(w http.ResponseWriter, r *http.Request) {
-	r, req, clientModel, model, ok := h.resolveAuth(w, r)
+	r, req, clientModel, model, reserved, ok := h.resolveAuth(w, r)
 	if !ok {
 		return
 	}
+	release, acquired := h.acquire()
+	if !acquired {
+		h.refund(r, clientModel.ID, reserved)
+		writeJSONError(w, http.StatusServiceUnavailable, "chat is busy; try again")
+		return
+	}
+	defer release()
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		// No streaming support (never true on a real server, possible
@@ -150,11 +197,18 @@ func (h *Chat) ServeStream(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		reply, inTok, outTok, lerr := h.LLM.Chat(llmCtx, req.Messages, model)
 		if lerr != nil {
+			if providerInterrupted(lerr) {
+				slog.Warn("provider call interrupted; reservation retained", "client_id", clientModel.ID)
+			} else {
+				h.refund(r, clientModel.ID, reserved)
+			}
 			writeJSONError(w, http.StatusBadGateway, "provider error")
 			return
 		}
 		if inTok != 0 || outTok != 0 {
-			h.meter(r, clientModel.ID, model, inTok, outTok)
+			h.meter(r, clientModel.ID, model, inTok, outTok, reserved)
+		} else {
+			h.refund(r, clientModel.ID, reserved)
 		}
 		cost := usage.EstimateCost(inTok, outTok)
 		writeJSON(w, http.StatusOK, chatResponse{
@@ -167,7 +221,11 @@ func (h *Chat) ServeStream(w http.ResponseWriter, r *http.Request) {
 	// must see an event stream, not a stalled JSON body, so nothing
 	// buffers waiting for the full completion.
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
+	// no-store, not no-cache: an LLM answer must never be stored by a
+	// shared cache, even in a must-revalidate slot. SSE works with
+	// no-store; the global middleware already sets it, this override
+	// is removed so it cannot weaken it.
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
@@ -189,10 +247,13 @@ func (h *Chat) ServeStream(w http.ResponseWriter, r *http.Request) {
 		return writeEvent(map[string]string{"delta": delta})
 	})
 	// Same zero-token skip as ServeHTTP: a $0 row costs a DB RPC + Lua
-	// and leaves quota unchanged. Partial streams with real tokens still
-	// meter (provider bills what was generated).
+	// and leaves quota unchanged. A cancelled stream is different: the
+	// provider may already have generated/billed output even though no
+	// usage metadata reached us, so keep the reservation in that case.
 	if inTok != 0 || outTok != 0 {
-		h.meter(r, clientModel.ID, model, inTok, outTok)
+		h.meter(r, clientModel.ID, model, inTok, outTok, reserved)
+	} else if !providerInterrupted(lerr) {
+		h.refund(r, clientModel.ID, reserved)
 	}
 	if lerr != nil {
 		_ = writeEvent(map[string]string{"error": "provider error"})
@@ -211,12 +272,31 @@ func (h *Chat) ServeStream(w http.ResponseWriter, r *http.Request) {
 // be lost either. A client that disconnects after the model call still
 // gets metered. Warn, not Error: Error records auto-forward to Sentry
 // with a stack trace, and a metering blip must not page.
-func (h *Chat) meter(r *http.Request, clientID, model string, inTok, outTok int) {
+func (h *Chat) meter(r *http.Request, clientID, model string, inTok, outTok, reserved int) {
 	mctx, mcancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 	defer mcancel()
-	if err := usage.Record(mctx, h.Pool, h.RDB, clientID, model, "chat", inTok, outTok); err != nil {
-		slog.Warn("usage record failed", "client_id", clientID, "err", err)
+	// The DB row is authoritative and RecordWithReservation performs the
+	// reservation-to-actual transition atomically. If it fails, leave the
+	// reservation in place (over-count) rather than refunding and losing
+	// the spend entirely.
+	if err := usage.RecordWithReservation(mctx, h.Pool, h.RDB, clientID, model, "chat", inTok, outTok, reserved); err != nil {
+		slog.Error("usage record failed; reservation retained", "client_id", clientID, "err", err)
 	}
+}
+
+// refund releases an unused reservation only for failures that occurred
+// before the provider could plausibly have billed the call.
+func (h *Chat) refund(r *http.Request, clientID string, reserved int) {
+	if reserved == 0 {
+		return
+	}
+	mctx, mcancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer mcancel()
+	quota.Adjust(mctx, h.RDB, clientID, -reserved)
+}
+
+func providerInterrupted(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // resolveAuth runs the shared pre-LLM gate for /v1/chat and
@@ -225,10 +305,10 @@ func (h *Chat) meter(r *http.Request, clientID, model string, inTok, outTok int)
 // returns ok=false on any failure; callers must stop. On success it
 // returns the updated request (client ID in context), the validated
 // body, the client model, and the sanitized model.
-func (h *Chat) resolveAuth(w http.ResponseWriter, r *http.Request) (*http.Request, *chatRequest, *cache.ClientModel, string, bool) {
-	fail := func(status int, msg string) (*http.Request, *chatRequest, *cache.ClientModel, string, bool) {
+func (h *Chat) resolveAuth(w http.ResponseWriter, r *http.Request) (*http.Request, *chatRequest, *cache.ClientModel, string, int, bool) {
+	fail := func(status int, msg string) (*http.Request, *chatRequest, *cache.ClientModel, string, int, bool) {
 		writeJSONError(w, status, msg)
-		return nil, nil, nil, "", false
+		return nil, nil, nil, "", 0, false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatBody)
 	var req chatRequest
@@ -283,10 +363,21 @@ func (h *Chat) resolveAuth(w http.ResponseWriter, r *http.Request) (*http.Reques
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "rate limit exceeded"})
-		return nil, nil, nil, "", false
+		return nil, nil, nil, "", 0, false
 	}
 
-	if _, _, qerr := quota.Check(r.Context(), h.Pool, h.RDB, clientModel.ID, clientModel.MonthlyQuotaTokens); qerr != nil {
+	// Reserve before the provider call. A plain Check let every
+	// concurrent request see the same used value, so a burst could spend
+	// many times the remaining monthly budget. The estimate is the
+	// prompt size plus the maximum output budget; actual usage is
+	// trued-up after the response.
+	promptChars := 0
+	for _, m := range req.Messages {
+		promptChars += len(m.Content)
+	}
+	estimate := promptChars/4 + h.LLM.MaxTokens
+	reserved, qerr := quota.Reserve(r.Context(), h.Pool, h.RDB, clientModel.ID, clientModel.MonthlyQuotaTokens, estimate)
+	if qerr != nil {
 		if quota.IsExceeded(qerr) {
 			resetAt := qeResetAt(qerr)
 			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(time.Until(resetAt).Seconds())+1))
@@ -296,9 +387,10 @@ func (h *Chat) resolveAuth(w http.ResponseWriter, r *http.Request) (*http.Reques
 				"error":   "quota exceeded",
 				"resetAt": resetAt.UTC().Format(time.RFC3339),
 			})
-			return nil, nil, nil, "", false
+			return nil, nil, nil, "", 0, false
 		}
-		return fail(http.StatusInternalServerError, "internal")
+		// Redis unavailable/no atomic reservation: fail closed for money.
+		return fail(http.StatusServiceUnavailable, "quota service unavailable")
 	}
 
 	// Force a single model for this shared-key endpoint in one place
@@ -306,5 +398,5 @@ func (h *Chat) resolveAuth(w http.ResponseWriter, r *http.Request) (*http.Reques
 	// else uses the default. sanitize is idempotent, so no pre-auth pass
 	// is needed -- validation above already rejected bad shapes.
 	model := sanitizeModel(req.Model, h.LLM.DefaultModel)
-	return r, &req, clientModel, model, true
+	return r, &req, clientModel, model, reserved, true
 }

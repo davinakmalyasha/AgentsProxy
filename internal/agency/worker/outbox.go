@@ -7,34 +7,37 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
+	"github.com/davinakmalyasha/agents-proxy/internal/netguard"
 )
 
 // dispatchOutbox delivers pending agent_events to active webhook subscriptions.
 func (w *Worker) dispatchOutbox(ctx context.Context) {
-	rows, err := w.pool.Query(ctx, `SELECT id, event_type, aggregate_type, aggregate_id, payload
-		FROM agent_events WHERE processed_at IS NULL ORDER BY id ASC LIMIT 50`)
+	rows, err := w.pool.Query(ctx, `SELECT id, event_type, aggregate_type, aggregate_id, payload, attempts
+		FROM agent_events WHERE processed_at IS NULL AND attempts < 8 ORDER BY id ASC LIMIT 50`)
 	if err != nil {
 		w.logger.ErrorContext(ctx, "outbox query failed", "error", err)
 		return
 	}
 	type event struct {
-		id    int64
-		etype string
-		agg   string
-		aggID string
-		body  []byte
+		id       int64
+		etype    string
+		agg      string
+		aggID    string
+		body     []byte
+		attempts int
 	}
 	var events []event
 	for rows.Next() {
 		var e event
-		if err := rows.Scan(&e.id, &e.etype, &e.agg, &e.aggID, &e.body); err != nil {
+		if err := rows.Scan(&e.id, &e.etype, &e.agg, &e.aggID, &e.body, &e.attempts); err != nil {
 			rows.Close()
 			return
 		}
@@ -71,7 +74,11 @@ func (w *Worker) dispatchOutbox(ctx context.Context) {
 	}
 	subs.Close()
 
-	client := httpx.NewClient(15 * time.Second)
+	// Delivery client: no redirects, and the dialer rejects private,
+	// loopback, link-local and metadata addresses at connect time. A row
+	// created before the create-time guard existed is still safe here.
+	opts := netguard.FromEnv()
+	client := netguard.NewClient(10*time.Second, opts)
 	for _, e := range events {
 		delivered := false
 		payload, _ := json.Marshal(map[string]any{
@@ -82,35 +89,65 @@ func (w *Worker) dispatchOutbox(ctx context.Context) {
 			if len(s.types) > 0 && !contains(s.types, e.etype) && !contains(s.types, "*") {
 				continue
 			}
+			// Re-validate every delivery. A subscription row can predate
+			// this guard (or be written by direct SQL), so the stored URL
+			// is never trusted merely because it was accepted once.
+			if su, err := netguard.ValidateURL(s.url, opts); err != nil {
+				w.logger.WarnContext(ctx, "webhook url rejected", "subscription", s.id, "err", err)
+				continue
+			} else if err := netguard.CheckHost(ctx, su.Hostname(), opts); err != nil {
+				w.logger.WarnContext(ctx, "webhook host rejected", "subscription", s.id, "err", err)
+				continue
+			}
 			mac := hmac.New(sha256.New, []byte(s.secret))
 			mac.Write(payload)
 			sig := hex.EncodeToString(mac.Sum(nil))
+			// Replay-resistant signature: HMAC over timestamp + "." + body.
+			// Keep the legacy body-only header for one migration window;
+			// receivers should switch to X-DFD-Signature-V2.
+			ts := time.Now().UTC().Format(time.RFC3339)
+			macV2 := hmac.New(sha256.New, []byte(s.secret))
+			macV2.Write([]byte(ts))
+			macV2.Write([]byte("."))
+			macV2.Write(payload)
+			sigV2 := hex.EncodeToString(macV2.Sum(nil))
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(payload))
 			if err != nil {
 				continue
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-DFD-Event", e.etype)
+			req.Header.Set("X-DFD-Delivery", fmt.Sprintf("%d", e.id))
+			req.Header.Set("X-DFD-Timestamp", ts)
 			req.Header.Set("X-DFD-Signature", "sha256="+sig)
+			req.Header.Set("X-DFD-Signature-V2", "sha256="+sigV2)
 			resp, err := client.Do(req)
 			code := 0
-			body := ""
 			if err == nil {
 				code = resp.StatusCode
-				b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-				body = string(b)
+				// Never persist the response body: it is attacker-controlled
+				// content from the destination, and the old 4 KB copy
+				// turned an SSRF probe into a readable data channel.
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				resp.Body.Close()
 			}
 			_, _ = w.pool.Exec(ctx, `INSERT INTO webhook_deliveries
 				(subscription_id, event_id, url, status_code, response_body, attempts, delivered_at)
-				VALUES ($1,$2,$3,$4,$5,1,CASE WHEN $4 BETWEEN 200 AND 299 THEN now() END)`,
-				s.id, e.id, s.url, code, body)
+				VALUES ($1,$2,$3,$4,'',1,CASE WHEN $4 BETWEEN 200 AND 299 THEN now() END)`,
+				s.id, e.id, s.url, code)
 			if code >= 200 && code < 300 {
 				delivered = true
 			}
 		}
 		if delivered || len(subsList) == 0 {
 			_, _ = w.pool.Exec(ctx, `UPDATE agent_events SET processed_at = now(), attempts = attempts + 1 WHERE id = $1`, e.id)
+		} else if e.attempts+1 >= 8 {
+			// Terminal dead-letter: keep the row inspectable but stop
+			// retrying forever and inserting delivery rows every tick.
+			_, _ = w.pool.Exec(ctx, `UPDATE agent_events
+				SET processed_at = now(), attempts = attempts + 1,
+				    last_error = 'delivery failed after 8 attempts'
+				WHERE id = $1`, e.id)
 		} else {
 			_, _ = w.pool.Exec(ctx, `UPDATE agent_events SET attempts = attempts + 1, last_error = 'delivery failed' WHERE id = $1`, e.id)
 		}
@@ -137,6 +174,10 @@ func Emit(ctx context.Context, pool *pgxpool.Pool, eventType, aggregateType, agg
 		}
 	} else {
 		raw = []byte(`{}`)
+	}
+	if len(raw) > 64<<10 {
+		slog.Warn("agent event payload too large; storing a truncation marker", "event", eventType)
+		raw = []byte(`{"truncated":true}`)
 	}
 	_, _ = pool.Exec(ctx, `INSERT INTO agent_events (event_type, aggregate_type, aggregate_id, payload)
 		VALUES ($1,$2,$3,$4)`, eventType, aggregateType, aggregateID, raw)

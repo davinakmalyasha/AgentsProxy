@@ -36,6 +36,9 @@ func recordStaffPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 			if p.Amount <= 0 {
 				return "error: amount must be > 0"
 			}
+			if p.Amount > 100_000_000 {
+				return "error: amount exceeds the 100,000,000 agent payment ceiling"
+			}
 			if p.PaidAt == "" {
 				p.PaidAt = agentstools.WibNow().Format("2006-01-02")
 			}

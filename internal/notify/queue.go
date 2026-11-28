@@ -39,11 +39,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
 )
 
@@ -88,9 +90,18 @@ type WaMeSender struct{}
 // provider (Meta Cloud API / Twilio) + business verification; until
 // then, a deep link is the zero-credential automated fallback.
 func (WaMeSender) Send(_ context.Context, to, text string) error {
-	link := MakeWaMeLink(to, text)
-	slog.Info("notify wa.me link", "to", to, "link", link)
+	slog.Info("notify wa.me link", "to", MaskRecipient(to), "text_len", len(text))
 	return nil
+}
+
+// MaskRecipient keeps only the last four characters of a phone number for
+// logs. The full recipient and message body are PII.
+func MaskRecipient(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= 4 {
+		return "***"
+	}
+	return "***" + s[len(s)-4:]
 }
 
 // Queue is the durable notification queue backed by notify_jobs.
@@ -204,14 +215,14 @@ func (q *Queue) Drain(ctx context.Context, s Sender) (sent, failed int) {
 			q.delete(ctx, c.id)
 			sent++
 		case attempts >= maxAttempts:
-			slog.Error("notify archived after retries", "to", c.job.To,
+			slog.Error("notify archived after retries", "to", MaskRecipient(c.job.To),
 				"id", c.id, "attempts", attempts, "err", err)
 			q.archive(ctx, c.id)
 			failed++
 		default:
 			// Leave it: the visibility timeout brings it back on the
 			// next pass with read_ct one higher.
-			slog.Warn("notify send failed, will retry", "to", c.job.To,
+			slog.Warn("notify send failed, will retry", "to", MaskRecipient(c.job.To),
 				"id", c.id, "attempts", attempts, "err", err)
 			failed++
 		}
@@ -278,7 +289,7 @@ func (q *Queue) worker(s Sender) {
 		case <-q.stopCh:
 			return
 		case <-t.C:
-			q.Drain(context.Background(), s)
+			safe.Run("notify.drain", func() { q.Drain(context.Background(), s) })
 		}
 	}
 }

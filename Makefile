@@ -2,7 +2,7 @@
 .PHONY: run build test bench vet tidy fmt migrate docker redis-cli healthz compose-up compose-down
 
 run:
-	@if [ -f .env ]; then set -a; . ./.env; set +a; fi; go run ./cmd/server
+	@. ./scripts/load-env.sh && load_env .env; go run ./cmd/server
 
 build:
 	go build -ldflags="-s -w -X main.Version=$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o bin/server ./cmd/server
@@ -11,7 +11,7 @@ build:
 # DATABASE_URL) without booting the server. The deploy step for
 # serverless, where RUN_MIGRATIONS=false keeps them off the cold path.
 migrate:
-	@if [ -f .env ]; then set -a; . ./.env; set +a; fi; go run ./cmd/migrate
+	@. ./scripts/load-env.sh && load_env .env; go run ./cmd/migrate
 
 test:
 	# DB-backed tests read TEST_DATABASE_* from .env.test (see

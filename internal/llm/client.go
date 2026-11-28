@@ -201,12 +201,15 @@ func (c *Client) Complete(
 	choice0 := out.Choices[0]
 	comp := &Completion{
 		Content:       choice0.Message.Content,
-		PromptTokens:  out.Usage.PromptTokens,
-		CompletionTok: out.Usage.CompletionTokens,
+		PromptTokens:  clampTokens(out.Usage.PromptTokens),
+		CompletionTok: clampTokens(out.Usage.CompletionTokens),
 	}
 	if comp.PromptTokens == 0 && comp.CompletionTok == 0 {
-		// Fallback estimate when the provider reports no usage.
-		comp.CompletionTok = len(comp.Content)/4 + len(choice0.Message.ToolCalls)*16
+		// Fallback estimate when the provider reports no usage. Bound it
+		// by MaxTokens: a compromised gateway returning an 8 MB body
+		// would otherwise bill the victim tenant for ~2M "tokens" and
+		// exhaust the monthly quota in one call.
+		comp.CompletionTok = fallbackTokens(len(comp.Content)/4+len(choice0.Message.ToolCalls)*16, c.MaxTokens)
 	}
 	return comp, nil
 }
@@ -329,8 +332,10 @@ func (c *Client) streamOnce(ctx context.Context, payload chatRequest, onDelta fu
 			return sb.String(), inTok, outTok, false, fmt.Errorf("%w: decode chunk", ErrProvider)
 		}
 		if ch.Usage != nil {
-			inTok = ch.Usage.PromptTokens
-			outTok = ch.Usage.CompletionTokens
+			// Negative counts would decrement the monthly quota counter
+			// (INCRBY accepts negatives). Never trust provider arithmetic.
+			inTok = clampTokens(ch.Usage.PromptTokens)
+			outTok = clampTokens(ch.Usage.CompletionTokens)
 		}
 		for _, choice := range ch.Choices {
 			if choice.Delta.Content == "" {
@@ -341,7 +346,7 @@ func (c *Client) streamOnce(ctx context.Context, payload chatRequest, onDelta fu
 				if derr := onDelta(choice.Delta.Content); derr != nil {
 					full := sb.String()
 					if outTok == 0 {
-						outTok = len(full) / 4
+						outTok = fallbackTokens(len(full)/4, c.MaxTokens)
 					}
 					return full, inTok, outTok, false, nil
 				}
@@ -351,7 +356,7 @@ func (c *Client) streamOnce(ctx context.Context, payload chatRequest, onDelta fu
 	if serr := sc.Err(); serr != nil {
 		full := sb.String()
 		if outTok == 0 {
-			outTok = len(full) / 4
+			outTok = fallbackTokens(len(full)/4, c.MaxTokens)
 		}
 		if errors.Is(serr, context.Canceled) || errors.Is(serr, context.DeadlineExceeded) {
 			// Client or deadline went away mid-stream: keep what
@@ -364,9 +369,29 @@ func (c *Client) streamOnce(ctx context.Context, payload chatRequest, onDelta fu
 	if inTok == 0 && outTok == 0 {
 		// Provider sent no usage chunk: same character fallback as
 		// Complete (chat carries no tool calls, so no per-call term).
-		outTok = len(full) / 4
+		outTok = fallbackTokens(len(full)/4, c.MaxTokens)
 	}
 	return full, inTok, outTok, false, nil
+}
+
+// clampTokens keeps provider-reported usage non-negative.
+func clampTokens(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// fallbackTokens converts a character estimate into tokens and bounds it
+// by the request budget.
+func fallbackTokens(v, max int) int {
+	if v < 0 {
+		return 0
+	}
+	if max > 0 && v > max {
+		return max
+	}
+	return v
 }
 
 // IsReasoningModel reports whether the model thinks unless told not to,

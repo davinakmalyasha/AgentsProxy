@@ -30,6 +30,28 @@ const VT_SECONDS = 60;
 const BATCH = 20;
 const SEND_TIMEOUT_MS = 10_000;
 
+/**
+ * Shared-secret gate. The Database Webhook and pg_cron caller already
+ * send `Authorization: Bearer <delivery_auth_token>`; the function used
+ * to ignore it, so the endpoint was open to anyone who knew the URL.
+ */
+async function authorized(req: Request): Promise<boolean> {
+  const want = Deno.env.get("DELIVERY_AUTH_TOKEN") ?? "";
+  if (want.length < 32) return false;
+  const header = req.headers.get("Authorization") ?? "";
+  if (!header.startsWith("Bearer ")) return false;
+  const enc = new TextEncoder();
+  const [got, expected] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(header.slice("Bearer ".length))),
+    crypto.subtle.digest("SHA-256", enc.encode(want)),
+  ]);
+  const a = new Uint8Array(got);
+  const b = new Uint8Array(expected);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
 interface ClaimedJob {
   id: string;
   to: string;
@@ -45,11 +67,17 @@ interface ClaimedJob {
  */
 async function sendOne(to: string, text: string): Promise<void> {
   const link = `https://wa.me/${encodeURIComponent(to)}?text=${encodeURIComponent(text)}`;
-  console.log(JSON.stringify({ event: "notify_wa_me", to, link }));
+  // Do not log the destination or the body: a phone number is PII and
+  // the message text can contain a customer name or booking detail.
+  const masked = to.length > 4 ? `***${to.slice(-4)}` : "***";
+  console.log(JSON.stringify({ event: "notify_wa_me", to: masked, text_len: text.length }));
   await Promise.resolve();
 }
 
-Deno.serve(async () => {
+Deno.serve(async (req) => {
+  if (!(await authorized(req))) {
+    return new Response("Unauthorized", { status: 401 });
+  }
   const dsn = Deno.env.get("DELIVERY_DATABASE_URL");
   if (!dsn) {
     return new Response("DELIVERY_DATABASE_URL not set", { status: 500 });
@@ -78,7 +106,8 @@ Deno.serve(async () => {
         console.error(JSON.stringify({
           event: "notify_send_failed",
           id: job.id,
-          to: job.to,
+          // Never log the raw recipient; keep the last four digits only.
+          to: job.to.length > 4 ? `***${job.to.slice(-4)}` : "***",
           // read_ct was incremented by the claim, so it IS the attempt.
           attempt: job.read_ct,
           err: err instanceof Error ? err.message : String(err),

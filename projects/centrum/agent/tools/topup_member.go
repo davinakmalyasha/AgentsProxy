@@ -33,6 +33,12 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 			if p.Amount <= 0 {
 				return "error: amount must be > 0"
 			}
+			// A model-generated argument must not be able to credit an
+			// arbitrary amount. This is a safety ceiling, not a business
+			// limit; above it the owner must use the manual top-up flow.
+			if p.Amount > 10_000_000 {
+				return "error: amount exceeds the 10,000,000 agent top-up ceiling"
+			}
 			// Same ledger path as the HTTP topup: every credit inserts a
 			// ledger row in the same transaction as the balance update, so
 			// agent topups are auditable exactly like form topups. No

@@ -19,7 +19,9 @@ UptimeRobot should ping `GET /healthz` every 5 min and alert on 5xx.
 
 ## 1a. Agency auth, email, sessions
 
-* **Sessions:** 30 days (`JWT_TTL_HOURS=720`). The cookie is refreshed when
+* **Sessions:** 24 hours (`JWT_TTL_HOURS=24`), refreshed while active, with a
+  hard 7-day ceiling from first issue. Staff session tokens (`authapi`) live
+  7 days. The cookie is refreshed when
   under 7 days remain, so active users stay signed in; idle >30 days is a
   clean redirect to login. Logout/revoke/password change bump `tokenVersion`.
 * **Superadmin:** password + 6-digit email code. `ENV=production` with no
@@ -261,7 +263,7 @@ recover it from logs or a deployment.
 
 ## 6. Feature toggle (instant or ≤15 min)
 
-`PATCH /v1/admin/clients/{id} {"features":["records","menu","booking"]}` — the cache entry is evicted on the way out, so the next request sees the new feature set. If Redis is down, the cached entry lives up to 15 minutes (the cache TTL); use `redis-cli DEL ck:<sha256>` to force the eviction.
+`PATCH /v1/admin/clients/{id} {"features":["records","menu","booking"]}` — the cache entry is evicted on the way out, so the next request sees the new feature set. The client cache TTL is now 60 seconds (was 15 minutes), so a Redis outage bounds stale entitlements to one minute. For an immediate cross-instance fence use `PATCH {"status":"paused"}`, which also fences at the database (every tenant transaction re-checks `clients.status`).
 
 ## 7. Escape-hatch decision rule
 
@@ -486,7 +488,11 @@ them. The workflow itself also refuses to run from any ref other than main.
 `PROD_DATABASE_ADMIN_URL` is still a repository secret because the same
 read-only secret is used by `schema-check`; move it to the production
 Environment secret when the plan supports environment-scoped secrets and
-update both workflows.
+update both workflows. Until then treat every write-capable collaborator as
+able to read the production superuser DSN and deploy arbitrary code; restrict
+Actions to selected workflows and rotate the DSN after any access change.
+Production email DNS must publish Resend SPF, DKIM and DMARC before
+`SIGNUP_ENABLED` or superadmin OTP login is enabled.
 
 **Release order matters.** Merge a migration-only PR to `main`, run
 `db-migrate` with `apply`, then merge the code that depends on the new
@@ -621,7 +627,9 @@ in production.
 
 `backup.yml` runs every 2 hours at two offsets, dumps through
 `ops/backup.sh`, and restores the dump into a scratch `postgres:17` in the
-same workflow. Artifacts are retained for 30 days.
+same workflow. The uploaded artifact is retained for 7 days and is not a
+long-term backup; encrypt and move production dumps to offsite storage
+(age/KMS) before relying on them for recovery.
 
 * **RPO:** up to 2 hours when the scheduler runs; GitHub's scheduler is
   best-effort and can be delayed or skipped. The free Supabase plan has no
@@ -717,7 +725,7 @@ samples are reported separately and excluded from cold/warm origin stats.
 - [x] slog redaction: `Authorization` + any `*password*` / `*secret*` keys → `[REDACTED]`
 - [x] Sentry BeforeSend: same redaction
 - [x] Rate limit + quota
-- [x] Staff-login per-account rate limit + lockout (`authapi`, Redis; fail-open on cache outage)
+- [x] Staff-login per-account rate limit + lockout (`authapi`, Redis; degrades to a per-process bucket on cache outage)
 - [x] Outbound Web Push endpoint allowlist (`internal/pushsafe`; enforced on subscribe and send)
 - [x] Admin audit trail (`087_admin_audit_log.sql`; pre-insert, key fingerprint, no request bodies)
 - [x] Report capability tokens redacted from logs, Sentry breadcrumbs, and panic reports

@@ -3,7 +3,19 @@
 bin/
 .env
 .env.*
+!.env.example
+!.env.*.example
 *.log
+*.rdb
+dump.rdb
+*.exe
+.tmp/
+.vercel/
+backups/
+proxy.log
+*.pprof
+perf*.json
+data/
 **/*.md
 # projectembed.go embeds the declarative project tree, including agent.md
 # and skills/*.md. Keep those even though repository docs are excluded.

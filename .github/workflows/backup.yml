@@ -71,7 +71,12 @@ jobs:
         with:
           name: db-backup
           path: backups/*.sql.gz
-          retention-days: 30
+          # The dump contains every tenant's rows and password/token
+          # hashes. Keep the window short; the environment gate above
+          # restricts who can download it. Encrypt with age before
+          # increasing this, and never treat a GitHub artifact as the
+          # only copy.
+          retention-days: 7
           if-no-files-found: error
 
   restore-smoke:

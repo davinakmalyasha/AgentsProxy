@@ -388,9 +388,9 @@ func TestUserByTokenReturnsNoRowsForUnknownProvider(t *testing.T) {
 	}
 }
 
-// TestLoginLockoutAndRecovery proves the account lockout is enforced below
-// the password check (a correct password during the window is still refused)
-// and that a successful login clears the failure budget.
+// TestLoginLockoutAndRecovery proves wrong passwords are throttled, while a
+// correct password during the window still works (lockout must not be a
+// targeted denial-of-service against the account owner).
 func TestLoginLockoutAndRecovery(t *testing.T) {
 	a, _, fake, ctx := setup(t)
 	if a.RDB == nil {
@@ -422,8 +422,8 @@ func TestLoginLockoutAndRecovery(t *testing.T) {
 		t.Error("429 response missing Retry-After")
 	}
 	if rec := do(t, a, http.MethodPost, "/login", "",
-		`{"tenant_id":"auth-t","email":"lockout@test.dev","password":"sekret123"}`); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("correct password while locked=%d want 429", rec.Code)
+		`{"tenant_id":"auth-t","email":"lockout@test.dev","password":"sekret123"}`); rec.Code != http.StatusOK {
+		t.Fatalf("correct password while locked=%d body=%s want 200", rec.Code, rec.Body.String())
 	}
 
 	// Success clears the failure window, so the next four bad attempts are

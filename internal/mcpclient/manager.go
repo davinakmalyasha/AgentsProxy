@@ -13,8 +13,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -26,15 +28,19 @@ import (
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/agentconfig"
-	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
+	"github.com/davinakmalyasha/agents-proxy/internal/netguard"
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 )
 
 const (
-	connectTimeout = 10 * time.Second
-	callTimeout    = 15 * time.Second
-	maxResultRunes = 16_000
-	maxTools       = 50
-	retryAfter     = 30 * time.Second
+	connectTimeout    = 10 * time.Second
+	callTimeout       = 15 * time.Second
+	maxResultRunes    = 16_000
+	maxTools          = 50
+	maxResponseBytes  = 4 << 20
+	maxToolDescBytes  = 4 << 10
+	maxToolSchemaSize = 64 << 10
+	retryAfter        = 30 * time.Second
 )
 
 // ServerAllowsRole reports whether a tier may use this server at all. An
@@ -72,9 +78,15 @@ func (t Tool) Allowed(role string) bool {
 
 // Manager owns one connection set per project and closes them on config
 // reload or shutdown. A nil Manager is safe: no servers, no tools.
+// maxProjects bounds the per-(project, role) session cache. Admin
+// provisioning is the only way to create entries, but an unbounded map
+// would still leak one TLS session per tenant until restart.
+const maxProjects = 256
+
 type Manager struct {
 	mu       sync.Mutex
 	projects map[string]*projectEntry
+	order    []string // insertion order for FIFO eviction
 	lookup   func(string) (string, bool)
 	now      func() time.Time
 }
@@ -214,10 +226,23 @@ func (m *Manager) entry(project, role string) *projectEntry {
 		m.projects = map[string]*projectEntry{}
 	}
 	key := project + "\x00" + role
-	e := m.projects[key]
-	if e == nil {
-		e = &projectEntry{}
-		m.projects[key] = e
+	if e := m.projects[key]; e != nil {
+		return e
+	}
+	e := &projectEntry{}
+	m.projects[key] = e
+	m.order = append(m.order, key)
+	for len(m.projects) > maxProjects && len(m.order) > 0 {
+		victim := m.order[0]
+		m.order = m.order[1:]
+		if old, ok := m.projects[victim]; ok {
+			delete(m.projects, victim)
+			go safe.Run("mcp.evict", func() {
+				old.mu.Lock()
+				defer old.mu.Unlock()
+				old.closeLocked()
+			})
+		}
 	}
 	return e
 }
@@ -227,6 +252,15 @@ func (e *projectEntry) closeLocked() {
 		_ = s.Close()
 	}
 	e.sessions = nil
+}
+
+// mustHostname is safe after netguard.ValidateURL has accepted the URL.
+func mustHostname(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 func fingerprint(servers []agentconfig.MCPServer) string {
@@ -252,12 +286,24 @@ func connect(ctx context.Context, project string, srv agentconfig.MCPServer, loo
 		headers[name] = v
 	}
 
+	// mcp.json is build-time trusted like Go code, but a compromised
+	// project folder or an expanded ${ENV} must not turn into an SSRF
+	// primitive. Validate the endpoint and use the shared egress guard:
+	// no redirects, no private/link-local/metadata dials. Loopback is
+	// allowed only in development for a local MCP server.
+	opts := netguard.FromEnv()
+	if _, err := netguard.ValidateURL(endpoint, opts); err != nil {
+		return nil, nil, fmt.Errorf("endpoint: %w", err)
+	}
+	if err := netguard.CheckHost(ctx, mustHostname(endpoint), opts); err != nil {
+		return nil, nil, fmt.Errorf("endpoint: %w", err)
+	}
 	// The per-request contexts below carry the real 10s/15s bounds. A
 	// shorter client-wide timeout would cut a tool call before its own
 	// deadline; no timeout lets the context do its job.
-	client := &http.Client{
-		Transport: &headerTransport{base: httpx.SharedTransport(), headers: headers},
-	}
+	guarded := netguard.NewClient(0, opts)
+	guarded.Transport = &headerTransport{base: guarded.Transport, headers: headers}
+	client := guarded
 	mcpClient := mcp.NewClient(&mcp.Implementation{
 		Name:    "agents-proxy",
 		Version: "1.0",
@@ -309,6 +355,12 @@ func connect(ctx context.Context, project string, srv agentconfig.MCPServer, loo
 		desc := strings.TrimSpace(remote.Description)
 		if desc == "" {
 			desc = "External tool " + remote.Name + " on " + srv.Name
+		}
+		if len(desc) > maxToolDescBytes {
+			desc = desc[:maxToolDescBytes]
+		}
+		if len(schema) > maxToolSchemaSize {
+			schema = json.RawMessage(`{"type":"object"}`)
 		}
 		mutating := true
 		if remote.Annotations != nil && remote.Annotations.ReadOnlyHint {
@@ -466,5 +518,20 @@ func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return base.RoundTrip(clone)
+	resp, err := base.RoundTrip(clone)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Body != nil {
+		resp.Body = &limitedReadCloser{
+			Reader: io.LimitReader(resp.Body, maxResponseBytes),
+			Closer: resp.Body,
+		}
+	}
+	return resp, nil
+}
+
+type limitedReadCloser struct {
+	io.Reader
+	io.Closer
 }

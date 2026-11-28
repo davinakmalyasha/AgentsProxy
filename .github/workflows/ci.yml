@@ -121,6 +121,17 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - name: go mod verify
+        run: go mod verify
+
+      - name: govulncheck
+        # Previously weekly-only: a vulnerable dependency could merge and
+        # live for seven days. Pin the scanner so the gate itself cannot
+        # change under a merge.
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...
+
       - name: fresh-database migrations
         # Proves the whole embedded chain (platform + every project schema)
         # runs clean on an empty database, not only on the long-lived one.

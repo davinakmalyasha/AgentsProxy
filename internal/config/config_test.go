@@ -199,8 +199,20 @@ func TestLoad_PoolSizesStayPositive(t *testing.T) {
 	t.Setenv("DATABASE_URL", "x")
 	t.Setenv("LLM_API_KEY", "x")
 	t.Setenv("ADMIN_API_KEY", "x")
+
+	// A zero/negative pool size is a configuration bug, not a request
+	// for the default: a silent fallback made a typo look healthy.
 	t.Setenv("DB_POOL_MAX", "0")
-	t.Setenv("REPORT_MAX_BYTES", "0")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DB_POOL_MAX") {
+		t.Fatalf("DB_POOL_MAX=0 must be a boot error, got %v", err)
+	}
+	t.Setenv("DB_POOL_MAX", "-1")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DB_POOL_MAX") {
+		t.Fatalf("DB_POOL_MAX=-1 must be a boot error, got %v", err)
+	}
+
+	t.Setenv("DB_POOL_MAX", "")
+	t.Setenv("REPORT_MAX_BYTES", "")
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -272,8 +284,12 @@ func baseEnv(t *testing.T) {
 	t.Setenv("VERCEL_ENV", "")
 	t.Setenv("DATABASE_URL", "postgres://u@localhost:5432/db")
 	t.Setenv("DATABASE_ADMIN_URL", "")
-	t.Setenv("LLM_API_KEY", "x")
+	t.Setenv("LLM_API_KEY", "x-0123456789-abcdefghij")
 	t.Setenv("ADMIN_API_KEY", "x")
+	// Non-development deployments require TLS cache traffic; tests that
+	// flip ENV inherit a valid URL and override it only when testing the
+	// downgrade guard itself.
+	t.Setenv("REDIS_URL", "rediss://default:redispass@redis.example.com:6379")
 	t.Setenv("RUN_MIGRATIONS", "")
 	t.Setenv("ALLOW_REMOTE_DB", "")
 	t.Setenv("ALLOW_ORIGINS", "*")

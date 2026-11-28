@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Runtime validation of tool arguments against the JSON Schema that was
@@ -125,7 +127,9 @@ func validateValue(name string, prop map[string]any, raw json.RawMessage) error 
 		if err := json.Unmarshal(raw, &s); err != nil {
 			return fmt.Errorf("%s must be a string", name)
 		}
-		if err := checkLength(name, prop, len(s)); err != nil {
+		// Runes, not bytes: a multibyte string could otherwise double
+		// its way past a maxLength the schema promised to enforce.
+		if err := checkLength(name, prop, utf8.RuneCountInString(s)); err != nil {
 			return err
 		}
 	case "integer":
@@ -133,8 +137,11 @@ func validateValue(name string, prop map[string]any, raw json.RawMessage) error 
 		if err != nil {
 			return fmt.Errorf("%s must be a whole number", name)
 		}
-		if n != float64(int64(n)) {
-			return fmt.Errorf("%s must be a whole number", name)
+		// Range-check before the int64 conversion: float64 values above
+		// 2^63 wrap to a negative integer and would silently turn a
+		// huge amount into a negative one.
+		if math.IsNaN(n) || math.IsInf(n, 0) || n < -9e15 || n > 9e15 || n != math.Trunc(n) {
+			return fmt.Errorf("%s must be a whole number in range", name)
 		}
 		return checkRange(name, prop, n)
 	case "number":
@@ -164,9 +171,16 @@ func asNumber(raw json.RawMessage) (float64, error) {
 		// failing a call the model clearly meant, but nothing looser.
 		var s string
 		if err2 := json.Unmarshal(raw, &s); err2 == nil {
-			return strconv.ParseFloat(strings.TrimSpace(s), 64)
+			f, perr := strconv.ParseFloat(strings.TrimSpace(s), 64)
+			if perr != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return 0, fmt.Errorf("not a finite number")
+			}
+			return f, nil
 		}
 		return 0, err
+	}
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, fmt.Errorf("not a finite number")
 	}
 	return n, nil
 }

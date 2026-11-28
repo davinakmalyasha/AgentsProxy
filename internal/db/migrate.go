@@ -120,23 +120,37 @@ func Migrate(ctx context.Context, pool *Pool) error {
 			_ = bootTx.Rollback(ctx)
 			return fmt.Errorf("lock bootstrap: %w", err)
 		}
-		// Re-read under the lock: the winner may have finished.
-		applied, err = readApplied(ctx, bootTx)
-		if err != nil {
-			_ = bootTx.Rollback(ctx)
-			return err
+	}
+	// Always re-read after acquiring the lock, including the try-lock
+	// success path: another process can commit between the pre-lock read
+	// and the lock acquisition, and replaying the whole pending set would
+	// duplicate DDL/locks.
+	applied, err = readApplied(ctx, bootTx)
+	if err != nil {
+		_ = bootTx.Rollback(ctx)
+		return err
+	}
+	pending, err = verifyAndBackfill(ctx, bootTx, names, checksums, applied)
+	if err != nil {
+		_ = bootTx.Rollback(ctx)
+		return err
+	}
+	if len(pending) == 0 {
+		if err := bootTx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit migrations: %w", err)
 		}
-		pending, err = verifyAndBackfill(ctx, bootTx, names, checksums, applied)
-		if err != nil {
-			_ = bootTx.Rollback(ctx)
-			return err
-		}
-		if len(pending) == 0 {
-			if err := bootTx.Commit(ctx); err != nil {
-				return fmt.Errorf("commit migrations: %w", err)
-			}
-			return nil
-		}
+		return nil
+	}
+	// Migrations legitimately scan/validate large tables and wait for
+	// ACCESS EXCLUSIVE locks. The pool's request timeouts are too short
+	// for that work and would abort the deploy mid-transaction.
+	if _, err := bootTx.Exec(ctx, `SET LOCAL statement_timeout = '0'`); err != nil {
+		_ = bootTx.Rollback(ctx)
+		return fmt.Errorf("configure migration statement_timeout: %w", err)
+	}
+	if _, err := bootTx.Exec(ctx, `SET LOCAL lock_timeout = '15s'`); err != nil {
+		_ = bootTx.Rollback(ctx)
+		return fmt.Errorf("configure migration lock_timeout: %w", err)
 	}
 
 	for _, name := range pending {

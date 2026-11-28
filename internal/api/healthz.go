@@ -10,67 +10,71 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
-
-	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
 )
 
+// Healthz is unauthenticated by necessity (probes). It is also the most
+// expensive cheap endpoint: each call used to hold one DB connection,
+// one Redis round trip, and two goroutines for up to two seconds. On a
+// serverless pool of two connections, a probe flood starved tenants.
+//
+// The snapshot is now shared: at most one probe per interval, cached for
+// every concurrent caller. Public output carries liveness only — pool
+// occupancy and fence counts moved out of the unauthenticated surface.
 type Healthz struct {
 	DB    *pgxpool.Pool
 	RDB   *redis.Client
 	Build string
+
+	mu       sync.Mutex
+	probedAt time.Time
+	cached   healthzResponse
+	status   int
 }
+
+const healthzCacheFor = 2 * time.Second
 
 type healthzResponse struct {
 	Status  string `json:"status"`
 	Version string `json:"version"`
 	DB      bool   `json:"db"`
 	Redis   bool   `json:"redis"`
-	// TenantsFenced is an aggregate only. Public health must not expose
-	// tenant slugs or internal config reasons; the admin tenant-health
-	// endpoint carries the detailed view.
-	TenantsFenced int `json:"tenants_fenced,omitempty"`
-	// Pool visibility for connection-budget tuning: acquired/idle/total
-	// come straight from pgxpool.Stat, no extra query. Clients ignore
-	// unknown fields; ops uses this to see MAX=2 saturation.
-	PoolAcquired uint32 `json:"pool_acquired,omitempty"`
-	PoolIdle     uint32 `json:"pool_idle,omitempty"`
-	PoolTotal    uint32 `json:"pool_total,omitempty"`
-	PoolMax      int32  `json:"pool_max,omitempty"`
 }
 
 func (h *Healthz) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	resp, status := h.snapshot(r.Context())
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (h *Healthz) snapshot(ctx context.Context) (healthzResponse, int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.probedAt.IsZero() && time.Since(h.probedAt) < healthzCacheFor {
+		return h.cached, h.status
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	resp := healthzResponse{Status: "ok", Version: h.Build}
-	var dbOK, rdsOK bool
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		dbOK = h.DB.Ping(ctx) == nil
+		resp.DB = h.DB.Ping(ctx) == nil
 	}()
 	go func() {
 		defer wg.Done()
-		rdsOK = h.RDB.Ping(ctx).Err() == nil
+		resp.Redis = h.RDB.Ping(ctx).Err() == nil
 	}()
 	wg.Wait()
-	resp.DB = dbOK
-	resp.Redis = rdsOK
-	if st := h.DB.Stat(); st != nil {
-		resp.PoolAcquired = uint32(st.AcquiredConns())
-		resp.PoolIdle = uint32(st.IdleConns())
-		resp.PoolTotal = uint32(st.TotalConns())
-		resp.PoolMax = st.MaxConns()
-	}
-	if !dbOK || !rdsOK {
+	status := http.StatusOK
+	if !resp.DB || !resp.Redis {
 		resp.Status = "degraded"
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(resp)
-		return
+		status = http.StatusInternalServerError
 	}
-	resp.TenantsFenced = len(tenanthealth.Snapshot())
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(resp)
+	h.cached = resp
+	h.status = status
+	h.probedAt = time.Now()
+	return resp, status
 }

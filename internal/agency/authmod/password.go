@@ -16,8 +16,15 @@ func NormalizeEmail(email string) string {
 }
 
 // dummyHash burns comparable time when the user does not exist, preventing
-// user-enumeration via timing.
-const dummyHash = "$2a$12$C6UzMDM.H6dfI/f/IKcEeO7lT2h3qTZ0h6BQ2X9QrHtVJ2l8r0v0u"
+// user-enumeration via timing. Generate it at the same cost as real hashes:
+// a fixed cost-12 hash made unknown users measurably slower than real ones.
+var dummyHash = func() string {
+	h, err := bcrypt.GenerateFromPassword([]byte("login-timing-equalizer-not-a-password"), bcrypt.DefaultCost)
+	if err != nil {
+		return ""
+	}
+	return string(h)
+}()
 
 // SecureCompare checks the password, or burns time and fails when hash is "".
 func SecureCompare(password, hash string) bool {

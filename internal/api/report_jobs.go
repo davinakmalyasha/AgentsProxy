@@ -2,16 +2,19 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
@@ -53,7 +56,11 @@ func (h *ReportJobs) Build(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	got := strings.TrimSpace(r.Header.Get("X-Report-Worker-Token"))
-	if subtle.ConstantTimeCompare([]byte(got), []byte(h.Token)) != 1 {
+	// Hash both sides: ConstantTimeCompare returns immediately on a
+	// length mismatch, which leaks the token length to a timing probe.
+	gotSum := sha256.Sum256([]byte(got))
+	wantSum := sha256.Sum256([]byte(h.Token))
+	if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
 		writeJSONError(w, http.StatusUnauthorized, "invalid worker token")
 		return
 	}
@@ -97,7 +104,8 @@ func (h *ReportJobs) Build(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.AdminPool.Exec(r.Context(),
 		`UPDATE report_jobs
 		    SET status = 'done', claimed_at = NULL, object_key = $2,
-		        filename = $3, size_bytes = $4, error = '', updated_at = now()
+		        filename = $3, size_bytes = $4, error = '',
+		        expires_at = now() + interval '7 days', updated_at = now()
 		  WHERE id = $1::uuid`,
 		c.id, objectKey, filename, size); err != nil {
 		slog.Error("report job complete", "job", middleware.Fingerprint(c.id), "err", err)
@@ -162,10 +170,11 @@ func (h *ReportJobs) Get(w http.ResponseWriter, r *http.Request) {
 
 	var tenant, status, objectKey, filename, errMsg string
 	var size int
+	var expiresAt pgtype.Timestamptz
 	err := h.Pool.QueryRow(r.Context(),
-		`SELECT tenant_id, status, object_key, filename, size_bytes, error
+		`SELECT tenant_id, status, object_key, filename, size_bytes, error, expires_at
 		   FROM private.report_job_get($1::uuid)`, id).
-		Scan(&tenant, &status, &objectKey, &filename, &size, &errMsg)
+		Scan(&tenant, &status, &objectKey, &filename, &size, &errMsg, &expiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSONError(w, http.StatusNotFound, "laporan tidak dikenal")
 		return
@@ -176,6 +185,10 @@ func (h *ReportJobs) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if expiresAt.Valid && time.Now().After(expiresAt.Time) {
+		writeJSONError(w, http.StatusGone, "link laporan sudah kedaluwarsa")
+		return
+	}
 	switch status {
 	case "pending", "working":
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -187,7 +200,7 @@ func (h *ReportJobs) Get(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "internal")
 			return
 		}
-		http.Redirect(w, r, "/v1/reports/"+token+".xlsx", http.StatusFound)
+		http.Redirect(w, r, "/v1/reports/"+url.PathEscape(token)+".xlsx", http.StatusFound)
 	default: // error, dead
 		writeJSONError(w, http.StatusGone, "laporan gagal dibuat — minta ulang ke asisten")
 	}

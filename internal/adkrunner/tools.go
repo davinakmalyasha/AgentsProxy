@@ -55,6 +55,12 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 					"tenant", tenantID, "tool", t.Name, "err", verr)
 				return map[string]any{"result": "Error: invalid arguments — " + verr.Error() + ". Call the tool again with corrected arguments."}, nil
 			}
+			if t.Mutating {
+				// Mutating tool calls need an audit trail even when the
+				// project-specific tool does not write one itself. Do not
+				// log arguments (they can contain customer PII).
+				slog.Info("adkrunner: mutating tool ran", "tenant", tenantID, "tool", t.Name)
+			}
 			out := t.Run(toolCtx, tenantID, norm)
 			// Debug only, and guarded: Truncate allocates on every call,
 			// and tool results can carry customer PII that must not hit

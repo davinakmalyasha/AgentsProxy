@@ -17,8 +17,14 @@ import (
 )
 
 const (
-	ckTTL          = 900 * time.Second
-	ckNegativeTTL  = 60 * time.Second
+	// Entitlements and status are security-relevant: a paused tenant must
+	// stop serving, and a revoked feature must stop granting access. The
+	// old 15-minute TTL meant a revoked token kept working until it
+	// expired, and a Redis outage during eviction extended that window.
+	// 60 seconds bounds the exposure without turning every request into
+	// a Postgres lookup (Redis still fronts the DB).
+	ckTTL          = 60 * time.Second
+	ckNegativeTTL  = 30 * time.Second
 	cacheKeyPrefix = "ck:"
 )
 
@@ -40,7 +46,6 @@ type ClientModel struct {
 	Status             string   `json:"status"`
 	MonthlyQuotaTokens int      `json:"monthly_quota_tokens"`
 	Name               string   `json:"name"`
-	TokenHash          string   `json:"token_hash"`
 	Vertical           string   `json:"vertical"`
 	Features           []string `json:"features"`
 	// DBSchema is the project schema that owns this tenant's business
@@ -68,11 +73,13 @@ func (c *Client) GetByToken(ctx context.Context, token string) (*ClientModel, er
 }
 
 func (c *Client) loadByHash(ctx context.Context, hash string) (*ClientModel, error) {
-	if m, negative, err := c.fromCache(ctx, hash); err == nil {
-		if negative {
-			return nil, ErrInvalidToken
+	if c.RDB != nil {
+		if m, negative, err := c.fromCache(ctx, hash); err == nil {
+			if negative {
+				return nil, ErrInvalidToken
+			}
+			return m, nil
 		}
-		return m, nil
 	}
 	m, err := c.fromDB(ctx, hash)
 	if err != nil {
@@ -81,7 +88,9 @@ func (c *Client) loadByHash(ctx context.Context, hash string) (*ClientModel, err
 	if m == nil {
 		// Negative cache: absorb invalid-token floods. Best-effort;
 		// a failed write just means the next attempt re-queries.
-		_ = c.RDB.Set(ctx, cacheKeyPrefix+hash, negSentinel, ckNegativeTTL).Err()
+		if c.RDB != nil {
+			_ = c.RDB.Set(ctx, cacheKeyPrefix+hash, negSentinel, ckNegativeTTL).Err()
+		}
 		return nil, ErrInvalidToken
 	}
 	// cache failure is non-fatal: serve from DB without caching.
@@ -110,6 +119,9 @@ func (c *Client) fromCache(ctx context.Context, hash string) (*ClientModel, bool
 }
 
 func (c *Client) writeCache(ctx context.Context, hash string, m *ClientModel) error {
+	if c.RDB == nil {
+		return nil
+	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -119,11 +131,14 @@ func (c *Client) writeCache(ctx context.Context, hash string, m *ClientModel) er
 
 func (c *Client) fromDB(ctx context.Context, hash string) (*ClientModel, error) {
 	var m ClientModel
+	// token_hash is a lookup key, not part of the model: returning it
+	// would copy every tenant's verifier into the Redis cache for no
+	// consumer.
 	err := c.DB.QueryRow(ctx,
-		`SELECT id::text, tenant_id, status, monthly_quota_tokens, name, token_hash, vertical, features, db_schema
+		`SELECT id::text, tenant_id, status, monthly_quota_tokens, name, vertical, features, db_schema
 		   FROM clients WHERE token_hash = $1`,
 		hash,
-	).Scan(&m.ID, &m.TenantID, &m.Status, &m.MonthlyQuotaTokens, &m.Name, &m.TokenHash, &m.Vertical, &m.Features, &m.DBSchema)
+	).Scan(&m.ID, &m.TenantID, &m.Status, &m.MonthlyQuotaTokens, &m.Name, &m.Vertical, &m.Features, &m.DBSchema)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -145,7 +160,7 @@ func RDBOf(c *Client) *redis.Client {
 
 // EvictByHash removes a cached client entry. Safe to call when missing.
 func (c *Client) EvictByHash(ctx context.Context, hash string) error {
-	if hash == "" {
+	if hash == "" || c.RDB == nil {
 		return nil
 	}
 	return c.RDB.Del(ctx, cacheKeyPrefix+hash).Err()

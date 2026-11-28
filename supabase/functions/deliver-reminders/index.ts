@@ -41,6 +41,30 @@ const BATCH = 20;
 const MAX_ATTEMPTS = 5;
 const SEND_TIMEOUT_MS = 8_000;
 
+/**
+ * The function is publicly routable. verify_jwt=false was chosen so the
+ * pg_cron caller could post without a Supabase JWT, which also meant any
+ * stranger could burn Edge invocations and claim attempts. A shared
+ * secret in the Authorization header closes that without changing the
+ * claim protocol: pg_cron sends `Bearer <DELIVERY_AUTH_TOKEN>`.
+ */
+async function authorized(req: Request): Promise<boolean> {
+  const want = Deno.env.get("DELIVERY_AUTH_TOKEN") ?? "";
+  if (want.length < 32) return false; // misconfigured = deny, never open
+  const header = req.headers.get("Authorization") ?? "";
+  if (!header.startsWith("Bearer ")) return false;
+  const enc = new TextEncoder();
+  const [got, expected] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(header.slice("Bearer ".length))),
+    crypto.subtle.digest("SHA-256", enc.encode(want)),
+  ]);
+  const a = new Uint8Array(got);
+  const b = new Uint8Array(expected);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
 interface ClaimedReminder {
   id: string;
   tenant_id: string;
@@ -57,18 +81,46 @@ interface PushSub {
   auth: string;
 }
 
+/**
+ * Web Push endpoints are service-provider URLs, never arbitrary ones.
+ * The Go sender validates the same set (internal/pushsafe); this driver
+ * used to fetch whatever row the database contained, which made the
+ * Edge function an SSRF probe for any database writer.
+ */
+const PUSH_HOSTS = new Set([
+  "fcm.googleapis.com",
+  "web.push.apple.com",
+  "push.services.mozilla.com",
+  "updates.push.services.mozilla.com",
+]);
+const PUSH_SUFFIXES = [".notify.windows.com"];
+
+function checkedEndpoint(raw: string): string {
+  const u = new URL(raw);
+  if (u.protocol !== "https:") throw new Error("push endpoint must be https");
+  if (u.username || u.password) throw new Error("push endpoint must not carry credentials");
+  if (u.port && u.port !== "443") throw new Error("push endpoint must use port 443");
+  const host = u.hostname.toLowerCase();
+  const allowed = PUSH_HOSTS.has(host) ||
+    PUSH_SUFFIXES.some((s) => host.endsWith(s) && host.length > s.length);
+  if (!allowed) throw new Error("push endpoint host is not allowlisted");
+  return u.toString();
+}
+
 async function sendPush(
   sub: PushSub,
   payload: Uint8Array<ArrayBuffer>,
   vapid: { publicKey: string; privateKey: string; subject: string },
 ): Promise<{ status: number; detail: string }> {
-  const aud = new URL(sub.endpoint).origin;
+  const endpoint = checkedEndpoint(sub.endpoint);
+  const aud = new URL(endpoint).origin;
   const auth = await vapidAuth(vapid.publicKey, vapid.privateKey, vapid.subject, aud);
   const body = await encryptPush({ p256dh: sub.p256dh, auth: sub.auth }, payload);
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), SEND_TIMEOUT_MS);
   try {
-    const res = await fetch(sub.endpoint, {
+    const res = await fetch(endpoint, {
+      redirect: "error",
       method: "POST",
       headers: {
         Authorization: `vapid t=${auth}, k=${vapid.publicKey}`,
@@ -95,7 +147,10 @@ function reminderPayload(text: string): Uint8Array<ArrayBuffer> {
   );
 }
 
-Deno.serve(async () => {
+Deno.serve(async (req) => {
+  if (!(await authorized(req))) {
+    return new Response("Unauthorized", { status: 401 });
+  }
   const dsn = Deno.env.get("DELIVERY_DATABASE_URL");
   const vapidPublic = Deno.env.get("VAPID_PUBLIC_KEY") ?? "";
   const vapidPrivate = Deno.env.get("VAPID_PRIVATE_KEY") ?? "";

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +27,9 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
+	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
 // Auth is the platform staff-auth handler. Providers are constructed from the
@@ -103,16 +106,48 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tenant_id, email, password required")
 		return
 	}
-
-	// Per-account throttle and lockout before any password work. The key is
-	// a hash of tenant+email, so Redis never holds a raw address.
-	subject := loginSubject(req.TenantID, req.Email)
-	if retry, locked := a.loginLocked(r.Context(), subject); locked {
-		w.Header().Set("Retry-After", strconv.Itoa(retry))
-		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
+	// Grammar and length bounds before any Redis key is built: the
+	// subject hash was previously derived from unbounded caller input,
+	// which let an attacker mint an unlimited number of limiter keys.
+	if !tenantRefRe.MatchString(req.TenantID) {
+		writeErr(w, http.StatusBadRequest, "invalid tenant_id")
 		return
 	}
+	if len(req.Email) > 254 {
+		writeErr(w, http.StatusBadRequest, "invalid email")
+		return
+	}
+	// bcrypt ignores bytes past 72. Registration rejects that length;
+	// login must not silently accept a truncated credential either.
+	if len(req.Password) > 72 {
+		verifyDummyPassword(req.Password)
+		a.recordLoginFailure(r.Context(), loginSubject(req.TenantID, req.Email))
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
+		writeErr(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+
+	// Per-account throttle and lockout. The key is a hash of tenant+email,
+	// so Redis never holds a raw address. The lockout is evaluated again
+	// after the password check: a correct password must still work, or an
+	// attacker who knows an email can permanently deny the owner by
+	// sending five bad passwords every window.
+	subject := loginSubject(req.TenantID, req.Email)
+	lockRetry, locked := a.loginLocked(r.Context(), subject)
+	lockedFailure := func() bool {
+		if !locked {
+			return false
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "locked")
+		if lockRetry < 1 {
+			lockRetry = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(lockRetry))
+		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
+		return true
+	}
 	if retry, limited := a.loginRateLimited(r.Context(), subject); limited {
+		a.auditLogin(r, req.TenantID, req.Email, "rate_limited")
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
 		return
@@ -125,6 +160,10 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		// identical to a real account with a wrong password.
 		verifyDummyPassword(req.Password)
 		a.recordLoginFailure(r.Context(), subject)
+		if lockedFailure() {
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -132,6 +171,10 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, ErrInvalidCredentials) {
 		verifyDummyPassword(req.Password)
 		a.recordLoginFailure(r.Context(), subject)
+		if lockedFailure() {
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -140,8 +183,15 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	if !creds.Active || !VerifyPassword(creds.PasswordHash, req.Password) {
+	// Always run the bcrypt comparison, even for an inactive account, so a
+	// deactivated user is not a timing oracle.
+	passwordOK := VerifyPassword(creds.PasswordHash, req.Password)
+	if !creds.Active || !passwordOK {
 		a.recordLoginFailure(r.Context(), subject)
+		if lockedFailure() {
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -168,9 +218,11 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if sessionID == nil {
 		// The tenant paused between the password check and here.
+		a.auditLogin(r, req.TenantID, req.Email, "inactive")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
+	a.auditLogin(r, req.TenantID, req.Email, "success")
 
 	u := creds.User
 	u.TenantID = req.TenantID
@@ -197,11 +249,38 @@ func verifyDummyPassword(password string) {
 	}
 }
 
+// tenantRefRe mirrors the provisioned tenant grammar (agentconfig.SlugRe).
+// Kept local because authapi must not import the records feature (it
+// imports authapi), and this is a request-boundary check, not a policy.
+var tenantRefRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
 // loginSubject is the limiter key. Hashing keeps raw emails out of Redis
 // (keys can be inspected operationally) while preserving exact scoping.
 func loginSubject(tenant, email string) string {
 	sum := sha256.Sum256([]byte(tenant + "\x00" + email))
 	return hex.EncodeToString(sum[:])
+}
+
+// auditLogin appends a durable login outcome. Redis keeps a 15-minute
+// failure window; this table answers the after-the-fact question ("who
+// guessed passwords against this account last week") that the window
+// cannot. It stores the same hashed subject as the limiter, never the
+// raw address. Best-effort: an audit outage must not block sign-in.
+func (a *Auth) auditLogin(r *http.Request, tenant, email, result string) {
+	if a.Pool == nil {
+		return
+	}
+	rid, _ := r.Context().Value(middleware.CtxRequestID).(string)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	if _, err := a.Pool.Exec(ctx,
+		`INSERT INTO public.auth_audit_log
+		   (tenant_id, subject_hash, event, result, remote_addr, request_id)
+		 VALUES ($1, $2, 'login', $3, $4, $5)`,
+		tenant, loginSubject(tenant, email), result,
+		requestip.ClientIP(r), rid); err != nil {
+		slog.Warn("login audit insert failed", "tenant", tenant, "result", result, "err", err)
+	}
 }
 
 func (a *Auth) loginPolicy() (rate, failures int, lockout time.Duration) {
@@ -266,7 +345,17 @@ func (a *Auth) loginRateLimited(ctx context.Context, subject string) (int, bool)
 	key := fmt.Sprintf("auth:login:rate:%s:%s", subject, now.Format("200601021504"))
 	n, err := redisx.IncrExpireRun(ctx, a.RDB, key, 65*time.Second)
 	if err != nil {
-		slog.Warn("login rate check, failing open", "err", err)
+		// Redis lost: fall back to a per-process bucket with the same
+		// per-account limit. Perfect cross-instance accuracy is not
+		// possible here, but unlimited guessing is not acceptable.
+		slog.Warn("login rate check, using process-local bucket", "err", err)
+		if !middleware.AllowLocal("auth-login", subject, rate) {
+			retry := 60 - now.Second()
+			if retry < 1 {
+				retry = 60
+			}
+			return retry, true
+		}
 		return 0, false
 	}
 	if int(n) > rate {
@@ -308,9 +397,14 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
 	tok := sessionToken(r)
 	if tok != "" {
 		// Definer function, not a direct DELETE: the runtime role has no
-		// direct DML on public.staff_sessions.
-		_, _ = a.Pool.Exec(r.Context(),
-			`SELECT private.delete_session($1)`, HashToken(tok))
+		// direct DML on public.staff_sessions. Do not claim success if
+		// revocation failed: a stolen token would still be valid.
+		if _, err := a.Pool.Exec(r.Context(),
+			`SELECT private.delete_session($1)`, HashToken(tok)); err != nil {
+			slog.Error("logout session delete", "err", err)
+			writeErr(w, http.StatusInternalServerError, "internal")
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
@@ -362,12 +456,18 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	req.FullName = strings.TrimSpace(req.FullName)
-	if !strings.Contains(req.Email, "@") {
+	if !strings.Contains(req.Email, "@") || len(req.Email) > 254 {
 		writeErr(w, http.StatusBadRequest, "email invalid")
 		return
 	}
 	if len(req.Password) < 8 {
 		writeErr(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	// bcrypt silently ignores bytes past 72. Reject instead of accepting
+	// two different long passwords that unlock the same account.
+	if len(req.Password) > 72 {
+		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
 	newRole := req.Role

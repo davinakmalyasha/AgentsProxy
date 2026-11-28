@@ -297,6 +297,11 @@ func orDefault(v, d int) int {
 	if v <= 0 {
 		return d
 	}
+	// Positive values are caller-controlled too. Never pass a million-row
+	// LIMIT from an agent key straight into SQL.
+	if v > 200 {
+		return 200
+	}
 	return v
 }
 

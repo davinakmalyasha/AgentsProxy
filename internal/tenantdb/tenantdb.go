@@ -168,9 +168,16 @@ func lookupSchemaCached(ctx context.Context, pool *pgxpool.Pool, tenantID string
 		// keeps a hung database from parking the shared call forever.
 		lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		schema, _, err := Lookup(lctx, pool, tenantID)
+		schema, status, err := Lookup(lctx, pool, tenantID)
 		if err != nil {
 			return nil, err
+		}
+		// A paused/blocked tenant must not get a transaction merely
+		// because its schema is cached. The lookup used to discard the
+		// status, so the only fence was each handler remembering to check
+		// it — and RLS itself does not know about clients.status.
+		if status != "active" {
+			return nil, ErrInactiveTenant
 		}
 		storeSchema(tenantID, schema)
 		return schema, nil
@@ -237,11 +244,22 @@ func withSchemaTxOnce(ctx context.Context, pool *pgxpool.Pool, tenantID, schema 
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer rollbackOnPanic(ctx, tx)
-	if _, err := tx.Exec(ctx,
-		`SELECT set_config('app.tenant_id', $1, true), set_config('search_path', $2, true)`,
-		tenantID, schema); err != nil {
+	// One round trip also re-checks the tenant's status. Identity caches
+	// (30s schema cache, 60s client cache) can lag a pause by a few
+	// seconds; this guard makes the database the final authority on
+	// every tenant transaction, independent of handler diligence.
+	var setTenant, setSchema, status string
+	if err := tx.QueryRow(ctx,
+		`SELECT set_config('app.tenant_id', $1, true),
+		        set_config('search_path', $2, true),
+		        COALESCE((SELECT status FROM public.clients WHERE tenant_id = $1), '')`,
+		tenantID, schema).Scan(&setTenant, &setSchema, &status); err != nil {
 		_ = tx.Rollback(ctx)
 		return fmt.Errorf("set tenant context: %w", err)
+	}
+	if status != "active" {
+		_ = tx.Rollback(ctx)
+		return ErrInactiveTenant
 	}
 	if err := fn(tx); err != nil {
 		_ = tx.Rollback(ctx)

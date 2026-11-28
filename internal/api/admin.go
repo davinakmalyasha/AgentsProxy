@@ -104,7 +104,7 @@ func (a *Admin) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	req.TenantID = strings.TrimSpace(req.TenantID)
-	if len(req.Name) == 0 || len(req.Name) > 120 {
+	if n := len([]rune(req.Name)); n == 0 || n > 120 {
 		writeJSONError(w, http.StatusBadRequest, "invalid name")
 		return
 	}
@@ -253,6 +253,10 @@ func (a *Admin) Create(w http.ResponseWriter, r *http.Request) {
 
 	// Validate origins before creating anything: a bad origin must fail the
 	// whole provisioning call, not half of it.
+	if len(req.Origins) > 20 {
+		writeJSONError(w, http.StatusBadRequest, "too many origins (max 20)")
+		return
+	}
 	validOrigins := make([]string, 0, len(req.Origins))
 	for _, raw := range req.Origins {
 		o, err := middleware.ValidateOrigin(raw)
@@ -368,6 +372,10 @@ func (a *Admin) SeedOwner(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Password) < 8 {
 		writeJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	if len(req.Password) > 72 {
+		writeJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
 	role := req.Role

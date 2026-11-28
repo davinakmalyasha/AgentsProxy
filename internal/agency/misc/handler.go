@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -67,9 +68,16 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 			"NOT_CONFIGURED")
 		return
 	}
+	// ParseMultipartForm's argument is a memory threshold, not an overall
+	// request cap; file parts spill to disk and an authenticated caller can
+	// stream an unbounded body. Cap the wire before parsing.
+	r.Body = http.MaxBytesReader(w, r.Body, 6<<20)
 	if err := r.ParseMultipartForm(5 << 20); err != nil {
 		response.BadRequest(w, "File too large (max 5MB) or invalid form")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -101,7 +109,9 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	objectKey := fmt.Sprintf("uploads/%d-%s%s", time.Now().Unix(), hex.EncodeToString(key[:]), ext)
-	bucket := h.cfg.SupabaseBucket
+	// Never write public media into REPORT_BUCKET: making that bucket
+	// public to serve images would also expose financial report objects.
+	bucket := strings.TrimSpace(os.Getenv("MEDIA_BUCKET"))
 	if bucket == "" {
 		bucket = "dfd-media"
 	}

@@ -20,6 +20,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/AgentsTools"
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
+	"github.com/davinakmalyasha/agents-proxy/internal/safefile"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
 )
 
@@ -43,8 +45,10 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Disposition", safefile.Attachment(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	http.ServeContent(w, r, filename, time.Now(), bytes.NewReader(data))
 }
 
@@ -58,13 +62,13 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 func (h *Reports) StartSweeper(stop <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
-	sweepOnce(h.Pool)
+	safe.Run("reports.sweep", func() { sweepOnce(h.Pool) })
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
-			sweepOnce(h.Pool)
+			safe.Run("reports.sweep", func() { sweepOnce(h.Pool) })
 		}
 	}
 }
@@ -106,7 +110,10 @@ func sweepOldReports() {
 			continue
 		}
 		for _, f := range files {
-			if f.IsDir() || !strings.HasSuffix(f.Name(), ".xlsx") {
+			// Never follow a symlink: the sweeper deletes what it finds,
+			// and a planted link inside the reports tree must not turn
+			// that into an arbitrary-file delete.
+			if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(f.Name(), ".xlsx") {
 				continue
 			}
 			info, err := f.Info()

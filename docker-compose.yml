@@ -13,8 +13,10 @@ services:
       # migrations without a password; trust auth lets it connect. Never use
       # this on a reachable host.
       POSTGRES_HOST_AUTH_METHOD: trust
+    # Bound to loopback: the default docker port publishing listens on
+    # every interface, which put a trust-auth superuser on the LAN.
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -25,9 +27,11 @@ services:
 
   redis:
     image: redis:8-alpine
-    command: ["redis-server", "--io-threads", "8", "--maxmemory", "75%", "--maxmemory-policy", "allkeys-lru"]
+    # No RDB/AOF in the local stack: the snapshot wrote token hashes and
+    # report tickets to dump.rdb, which then travelled with the repo.
+    command: ["redis-server", "--io-threads", "8", "--maxmemory", "75%", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -44,9 +48,17 @@ services:
       ENV: production
       DATABASE_URL: postgres://app_runtime@postgres:5432/agents_proxy?sslmode=disable
       DATABASE_ADMIN_URL: postgres://postgres:postgres@postgres:5432/agents_proxy?sslmode=disable
+      # Both DSNs use the compose service host; the identity guard
+      # compares the hostname when no Supabase ref exists.
+      EXPECTED_DB_REF: postgres
       # Long-running host: boot migrations are intentional here.
       RUN_MIGRATIONS: "true"
       REDIS_URL: redis://redis:6379/0
+      # Loopback-only compose stack: plain redis on a private docker
+      # network. Never set this on a reachable host.
+      ALLOW_INSECURE_REDIS: "true"
+      # Direct connections: no proxy headers are trusted.
+      TRUSTED_PROXY_CIDRS: "127.0.0.1/32,::1/128"
       LLM_BASE_URL: ${LLM_BASE_URL}
       LLM_API_KEY: ${LLM_API_KEY}
       LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
@@ -59,7 +71,15 @@ services:
       SENTRY_RELEASE: ${SENTRY_RELEASE:-}
       TRACES_SAMPLE_RATE: ${TRACES_SAMPLE_RATE:-0.1}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /data
     depends_on:
       postgres:
         condition: service_healthy

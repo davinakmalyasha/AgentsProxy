@@ -52,7 +52,14 @@ func NewRouter(d Deps) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recovery())
 	// Pure additive hardening headers on every response (incl. healthz).
-	r.Use(middleware.SecurityHeaders())
+	// HSTS only when this process is actually served over HTTPS.
+	r.Use(middleware.SecurityHeaders(d.Cfg.SecureCookies()))
+	// Production is HTTPS-only. The edge normally redirects before the
+	// request arrives; this catches a misconfigured direct origin. It
+	// runs after SecurityHeaders so the redirect carries HSTS too.
+	if d.Cfg.Env == "production" {
+		r.Use(middleware.ForceHTTPS())
+	}
 	r.Use(middleware.RequestID())
 	r.Use(middleware.Logging())
 	// Normalize trailing slashes BEFORE routing (internal rewrite, all
@@ -65,7 +72,10 @@ func NewRouter(d Deps) http.Handler {
 	// compressed bodies (.xlsx) and small payloads pass through.
 	r.Use(middleware.Gzip)
 
-	r.Get("/healthz", (&Healthz{DB: d.Pool, RDB: d.Redis, Build: d.Version}).ServeHTTP)
+	// Health is cached internally; the limiter stops a probe flood from
+	// even reaching that cache (and bounds log/CPU cost).
+	r.With(middleware.RateLimitScope(d.Redis, 30, "health")).
+		Get("/healthz", (&Healthz{DB: d.Pool, RDB: d.Redis, Build: d.Version}).ServeHTTP)
 
 	// AdminPool for the admin surface below and the report-jobs
 	// worker (cross-tenant claim). Fallback when the caller doubles
@@ -94,11 +104,12 @@ func NewRouter(d Deps) http.Handler {
 		// Staff/Owner: via X-Session-Token, role-aware toolsets + per-role caps
 		// Stricter per-IP limit for anon client chat to deter waste (20/min/IP)
 		agentH := &AgentChat{
-			Pool: d.Pool,
-			RDB:  d.Redis,
-			Auth: d.Auth,
-			ADK:  d.ADK,
-			sem:  make(chan struct{}, maxConcurrentAgentTurns),
+			Pool:         d.Pool,
+			RDB:          d.Redis,
+			Auth:         d.Auth,
+			ADK:          d.ADK,
+			sem:          make(chan struct{}, maxConcurrentAgentTurns),
+			CookieSecure: d.Cfg.SecureCookies(),
 		}
 		r.Route("/agent", func(r chi.Router) {
 			// Isolated bucket: chat quota must not be eaten by landing polls
@@ -212,6 +223,10 @@ func NewRouter(d Deps) http.Handler {
 		// Use the admin pool, falling back to the app pool when the caller
 		// doubles them (adminPool computed above).
 		r.Route("/admin", func(r chi.Router) {
+			// The admin key is a single high-value bearer secret. A
+			// dedicated strict bucket bounds online guessing without
+			// relying on the global 60/min IP budget.
+			r.Use(middleware.RateLimitScope(d.Redis, 10, "admin"))
 			r.Use(auth.RequireAdmin(d.Cfg.AdminAPIKey))
 			r.Use((&AdminAudit{Pool: adminPool}).Middleware)
 			projects := d.Projects
@@ -276,9 +291,14 @@ func NewRouter(d Deps) http.Handler {
 		r.Mount("/api/v1", agency.NewRouter(agencyDeps))
 		r.Mount("/api/agent", agency.NewAgentRouter(agencyDeps))
 		mcpGuarded := agency.GuardAgent(adminPool, agency.NewMCPHandler(agencyDeps))
-		r.Method("POST", "/mcp", mcpGuarded)
-		r.Method("GET", "/mcp", mcpGuarded)
-		r.Method("DELETE", "/mcp", mcpGuarded)
+		// Bound the pre-auth bearer lookup and the JSON body separately.
+		// Invalid dfd_agent_* keys otherwise reach the admin pool on every
+		// request with no throttle.
+		mcpHandler := middleware.RateLimitScope(d.Redis, 60, "mcp")(
+			middleware.LimitJSONBody(4 << 20)(mcpGuarded))
+		r.Method("POST", "/mcp", mcpHandler)
+		r.Method("GET", "/mcp", mcpHandler)
+		r.Method("DELETE", "/mcp", mcpHandler)
 	}
 
 	return r

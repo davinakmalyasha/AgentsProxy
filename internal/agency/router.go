@@ -28,6 +28,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/misc"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/notify"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/ratelimit"
+	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 )
 
 // Notifier is the agency outbound transport (log-backed unless a provider
@@ -74,35 +75,51 @@ func (d Deps) logger() *slog.Logger {
 func NewRouter(d Deps) chi.Router {
 	r := chi.NewRouter()
 	logger := d.logger()
+	// The agency plane is outside the /v1 limiter. Without a top-level
+	// bucket, every public catalog read (including view-count UPDATEs) and
+	// every invalid bearer-key lookup is unbounded.
+	r.Use(ratelimit.NewRateLimiter(d.Redis, 120, time.Minute, "agency-global").Limit)
+	// Agency JSON handlers self-cap at 1 MiB; upload needs 6 MiB (5 MiB
+	// file + multipart framing).
+	r.Use(middleware.LimitJSONBody(6 << 20))
 	notifier := notify.New(logger, d.AgencyWhatsapp).WithResend(d.ResendKey, d.ResendFrom)
 	docsStore := docs.NewStore(d.Pool)
 
-	// Public catalog reads.
-	content.NewHandler(content.NewStore(d.Pool), logger).RegisterRoutes(r)
+	// Public catalog reads. An optional session lets a signed-in
+	// editor request drafts; the handler never requires it.
+	contentH := content.NewHandler(content.NewStore(d.Pool), logger)
+	contentH.RegisterRoutes(r.With(agencyauth.OptionalCookieAuth(d.JWTSecret, d.Pool)))
 
 	cookieAuth := agencyauth.CookieAuth(d.JWTSecret, d.Pool, d.JWTTTL, d.SecureCookie)
+	sameOrigin := agencyauth.SameOrigin(d.FrontendURL)
+	cookieMutationAuth := func(next http.Handler) http.Handler {
+		return sameOrigin(cookieAuth(next))
+	}
 
 	// Intake: public lead capture, authenticated web orders.
 	intakeH := intake.NewHandler(intake.NewStore(d.Pool), d.Pool, logger)
-	intakeH.RegisterRoutes(r, ratelimit.NewRateLimiter(d.Redis, 3, time.Hour, "intake"), cookieAuth)
+	intakeH.RegisterRoutes(r, ratelimit.NewRateLimiter(d.Redis, 3, time.Hour, "intake"), cookieMutationAuth)
 
 	// Human auth.
-	authH := authmod.NewHandler(authmod.NewStore(d.Pool), d.Pool, logger, d.JWTSecret, d.JWTTTL, d.SecureCookie, d.Env, d.GoogleClientID, notifier, d.SignupEnabled)
+	authH := authmod.NewHandler(authmod.NewStore(d.Pool), d.Pool, logger, d.JWTSecret, d.JWTTTL, d.SecureCookie, d.Env, d.GoogleClientID, d.FrontendURL, notifier, d.SignupEnabled)
 	r.Route("/auth", func(r chi.Router) {
 		authH.RegisterRoutes(r, ratelimit.NewRateLimiter(d.Redis, 5, 15*time.Minute, "auth"))
 	})
 	superGuard := func(next http.Handler) http.Handler {
-		return cookieAuth(agencyauth.RequireRole("SUPERADMIN")(next))
+		return sameOrigin(cookieAuth(agencyauth.RequireRole("SUPERADMIN")(next)))
 	}
-	cookieOnly := cookieAuth // any authenticated role (dashboard re-checks inside)
+	// Client portal: a real customer or a superadmin acting as support.
+	// EDITOR is content-only and must never read client orders, invoices or
+	// milestone decisions.
 	clientGuard := func(next http.Handler) http.Handler {
-		return cookieAuth(agencyauth.RequireRole("CLIENT", "SUPERADMIN", "EDITOR")(next))
+		return sameOrigin(cookieAuth(agencyauth.RequireRole("CLIENT", "SUPERADMIN")(next)))
 	}
 
-	// Back-office admin (SUPERADMIN) + dashboard (any role).
+	// Back-office admin (SUPERADMIN). The dashboard is an agency-wide
+	// financial aggregate, so it must never be mounted with a broader guard.
 	adminH := admin.NewHandler(admin.NewStore(d.Pool), docsStore, d.Pool, logger, d.FrontendURL)
 	adminH.RegisterRoutes(r, superGuard)
-	adminH.RegisterCatalogRoutes(r, superGuard, cookieOnly)
+	adminH.RegisterCatalogRoutes(r, superGuard, superGuard)
 
 	// Client portal.
 	clientH := client.NewHandler(client.NewStore(d.Pool), docsStore, d.Pool, logger, notifier, d.FrontendURL)
@@ -131,6 +148,8 @@ func NewRouter(d Deps) chi.Router {
 func NewAgentRouter(d Deps) chi.Router {
 	r := chi.NewRouter()
 	logger := d.logger()
+	r.Use(ratelimit.NewRateLimiter(d.Redis, 120, time.Minute, "agent-global").Limit)
+	r.Use(middleware.LimitJSONBody(1 << 20))
 	notifier := notify.New(logger, d.AgencyWhatsapp).WithResend(d.ResendKey, d.ResendFrom)
 	r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
 	agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier).RegisterRoutes(r)
@@ -148,7 +167,12 @@ func NewMCPHandler(d Deps) http.Handler {
 			Logger:   logger,
 			Notifier: notifier,
 		})
-	}, nil)
+	}, &mcp.StreamableHTTPOptions{
+		// Tools are request/response. Stateful sessions are retained in SDK
+		// memory until a client sends DELETE, so a valid key could create
+		// unbounded sessions.
+		Stateless: true,
+	})
 }
 
 // GuardAgent wraps h with the bearer-key agent-scope guard.

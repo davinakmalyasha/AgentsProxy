@@ -9,6 +9,7 @@ import (
 
 	platformauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/netguard"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -432,6 +433,13 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) dashboard(w http.ResponseWriter, r *http.Request) {
+	// Defense in depth for an agency-wide financial aggregate: the route is
+	// mounted with superGuard, but the handler rejects a non-SUPERADMIN even
+	// if a future router change accidentally widens the guard.
+	if actor, ok := platformauth.ActorFrom(r.Context()); !ok || actor.Type != "user" || actor.Role != "SUPERADMIN" {
+		response.Forbidden(w, "Forbidden: SUPERADMIN required")
+		return
+	}
 	analytics, err := h.store.GetAnalytics(r.Context())
 	if err != nil {
 		writeErr(w, h.logger, err)
@@ -476,9 +484,20 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	if strings.TrimSpace(body.URL) == "" ||
-		(!strings.HasPrefix(body.URL, "https://") && !strings.HasPrefix(body.URL, "http://localhost")) {
-		response.ValidationError(w, "Invalid webhook", map[string]string{"url": "https URL required"})
+	// Webhooks are a server-side fetch of a URL an operator supplies. A
+	// prefix check is not an SSRF boundary: https://169.254.169.254/...
+	// passes it. Validate the scheme/host grammar, then resolve once and
+	// reject a name that currently lands on a private or metadata
+	// address. The delivery client re-checks the dialed IP, so DNS
+	// rebinding between this check and delivery is still caught.
+	opts := netguard.FromEnv()
+	u, verr := netguard.ValidateURL(body.URL, opts)
+	if verr != nil {
+		response.ValidationError(w, "Invalid webhook", map[string]string{"url": verr.Error()})
+		return
+	}
+	if herr := netguard.CheckHost(r.Context(), u.Hostname(), opts); herr != nil {
+		response.ValidationError(w, "Invalid webhook", map[string]string{"url": "host resolves to a private or metadata address"})
 		return
 	}
 	var raw [32]byte
@@ -492,7 +511,7 @@ func (h *Handler) createWebhook(w http.ResponseWriter, r *http.Request) {
 	if actor.Type == "user" {
 		createdBy = &actor.UserID
 	}
-	sub, err := h.store.CreateWebhook(r.Context(), strings.TrimSpace(body.URL), secret, body.EventTypes, createdBy)
+	sub, err := h.store.CreateWebhook(r.Context(), u.String(), secret, body.EventTypes, createdBy)
 	if err != nil {
 		writeErr(w, h.logger, err)
 		return
