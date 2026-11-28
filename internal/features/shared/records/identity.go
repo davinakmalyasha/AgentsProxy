@@ -70,7 +70,7 @@ func WithIdentity(deps IdentityDeps) func(http.Handler) http.Handler {
 					// tenant row as the provider.
 					_ = deps.Pool.QueryRow(r.Context(),
 						`SELECT id::text, db_schema, vertical, features
-						   FROM public.clients WHERE tenant_id = $1`,
+						   FROM private.tenant_lookup($1)`,
 						u.TenantID).Scan(&clientID, &schema, &vertical, &features)
 				}
 				id := &clientctx.Identity{

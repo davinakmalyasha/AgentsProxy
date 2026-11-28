@@ -36,6 +36,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -124,10 +125,9 @@ func New(pool *pgxpool.Pool) *Queue {
 // should log and ignore - a booking must never fail because the
 // notification queue was briefly unavailable.
 //
-// tenantID is recorded for the RLS policy and for support lookups. The
-// write goes through the admin pool: the enqueue happens outside the
-// booking's transaction, so there is no app.tenant_id to set, and
-// notify_jobs is FORCE RLS (migration 029).
+// The write goes through private.enqueue_notification (migration 101),
+// owned by delivery_worker. notify_jobs is FORCE RLS, so the runtime
+// has no table grant and does not need the admin credential.
 //
 // Accepted edge case: the booking handler calls this before its
 // transaction commits (bookings/feature.go:245 vs the WriteJSON on
@@ -136,9 +136,10 @@ func New(pool *pgxpool.Pool) *Queue {
 // pgx.Tx through NotifyFunc at every call site; not worth the blast
 // radius for a crash-only window.
 func (q *Queue) Enqueue(ctx context.Context, tenantID, to, text string) error {
-	if _, err := q.pool.Exec(ctx,
-		`INSERT INTO notify_jobs (tenant_id, to_phone, text) VALUES ($1, $2, $3)`,
-		tenantID, to, text); err != nil {
+	var id int64
+	if err := q.pool.QueryRow(ctx,
+		`SELECT private.enqueue_notification($1, $2, $3)`,
+		tenantID, to, text).Scan(&id); err != nil {
 		return fmt.Errorf("insert notify job: %w", err)
 	}
 	return nil
@@ -154,19 +155,8 @@ func (q *Queue) Enqueue(ctx context.Context, tenantID, to, text string) error {
 // its own message id.
 func (q *Queue) Drain(ctx context.Context, s Sender) (sent, failed int) {
 	rows, err := q.pool.Query(ctx,
-		`WITH ready AS (
-			SELECT j.id FROM notify_jobs j
-			 WHERE j.archived_at IS NULL AND j.vt <= now()
-			 ORDER BY j.id
-			 LIMIT $1
-			 FOR UPDATE SKIP LOCKED
-		), claimed AS (
-			UPDATE notify_jobs j
-			   SET read_ct = j.read_ct + 1, vt = now() + $2::interval
-			  FROM ready WHERE j.id = ready.id
-			RETURNING j.id, j.tenant_id, j.read_ct, j.to_phone, j.text
-		)
-		SELECT c.id, c.tenant_id, c.read_ct, c.to_phone, c.text FROM claimed c`, drainBatch, vtInterval)
+		`SELECT private.claim_notifications_v2($1, $2::interval)::text`,
+		drainBatch, vtInterval)
 	if err != nil {
 		slog.Warn("notify drain read", "err", err)
 		return 0, 0
@@ -179,13 +169,27 @@ func (q *Queue) Drain(ctx context.Context, s Sender) (sent, failed int) {
 	}
 	var batch []claimed
 	for rows.Next() {
-		var c claimed
-		if err := rows.Scan(&c.id, &c.tenant, &c.readCt, &c.job.To, &c.job.Text); err != nil {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
 			slog.Warn("notify drain scan", "err", err)
 			rows.Close()
 			return sent, failed
 		}
-		batch = append(batch, c)
+		var payload struct {
+			ID       int64  `json:"id"`
+			TenantID string `json:"tenant_id"`
+			To       string `json:"to"`
+			Text     string `json:"text"`
+			ReadCt   int32  `json:"read_ct"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			slog.Warn("notify drain payload", "err", err)
+			continue
+		}
+		batch = append(batch, claimed{
+			id: payload.ID, tenant: payload.TenantID, readCt: payload.ReadCt,
+			job: Job{To: payload.To, Text: payload.Text},
+		})
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -231,7 +235,9 @@ func (q *Queue) Drain(ctx context.Context, s Sender) (sent, failed int) {
 }
 
 func (q *Queue) delete(ctx context.Context, id int64) {
-	if _, err := q.pool.Exec(ctx, `DELETE FROM notify_jobs WHERE id = $1`, id); err != nil {
+	var ok bool
+	if err := q.pool.QueryRow(ctx,
+		`SELECT private.delete_notification($1)`, id).Scan(&ok); err != nil {
 		// Sent but not deleted: at-least-once becomes duplicate send.
 		slog.Error("notify delete failed, may resend", "id", id, "err", err)
 	}
@@ -241,15 +247,17 @@ func (q *Queue) delete(ctx context.Context, id int64) {
 // bump and push visibility out, so the hold burns neither attempts nor
 // CPU. The job resumes on its own once the tenant is released.
 func (q *Queue) holdClaim(ctx context.Context, id int64) {
-	if _, err := q.pool.Exec(ctx,
-		`UPDATE notify_jobs SET read_ct = GREATEST(read_ct - 1, 0), vt = now() + interval '5 minutes' WHERE id = $1`, id); err != nil {
+	var ok bool
+	if err := q.pool.QueryRow(ctx,
+		`SELECT private.hold_notification($1, interval '5 minutes')`, id).Scan(&ok); err != nil {
 		slog.Warn("notify hold failed", "id", id, "err", err)
 	}
 }
 
 func (q *Queue) archive(ctx context.Context, id int64) {
-	if _, err := q.pool.Exec(ctx,
-		`UPDATE notify_jobs SET archived_at = now() WHERE id = $1 AND archived_at IS NULL`, id); err != nil {
+	var ok bool
+	if err := q.pool.QueryRow(ctx,
+		`SELECT private.archive_notification($1)`, id).Scan(&ok); err != nil {
 		// Doomed job never archived: retried forever, burning budget.
 		slog.Error("notify archive failed, job retries forever", "id", id, "err", err)
 	}

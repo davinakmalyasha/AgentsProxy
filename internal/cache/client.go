@@ -134,9 +134,12 @@ func (c *Client) fromDB(ctx context.Context, hash string) (*ClientModel, error) 
 	// token_hash is a lookup key, not part of the model: returning it
 	// would copy every tenant's verifier into the Redis cache for no
 	// consumer.
+	// Registry reads go through the definer (migration 102): app_runtime
+	// no longer holds SELECT on clients, so tenant SQL cannot enumerate
+	// the registry directly.
 	err := c.DB.QueryRow(ctx,
 		`SELECT id::text, tenant_id, status, monthly_quota_tokens, name, vertical, features, db_schema
-		   FROM clients WHERE token_hash = $1`,
+		   FROM private.client_by_token($1)`,
 		hash,
 	).Scan(&m.ID, &m.TenantID, &m.Status, &m.MonthlyQuotaTokens, &m.Name, &m.Vertical, &m.Features, &m.DBSchema)
 	if errors.Is(err, pgx.ErrNoRows) {

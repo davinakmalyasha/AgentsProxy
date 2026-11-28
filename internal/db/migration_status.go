@@ -136,7 +136,7 @@ func InspectMigrationsFS(ctx context.Context, pool *Pool, fsys fs.FS) (*Migratio
 			status.Issues = append(status.Issues,
 				"clients.db_schema is not unique; apply migration 079_unique_db_schema.sql")
 		}
-		rows, err := tx.Query(ctx, `SELECT tenant_id, db_schema FROM public.clients`)
+		rows, err := tx.Query(ctx, `SELECT tenant_id, db_schema FROM private.tenant_registry()`)
 		if err != nil {
 			return nil, fmt.Errorf("read client schemas: %w", err)
 		}

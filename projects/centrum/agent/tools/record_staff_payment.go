@@ -22,13 +22,14 @@ func recordStaffPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 		Name: "record_staff_payment", Mutating: true,
 		Description: "Record a staff payment in the ledger (no real money moves). " +
 			"Use only on explicit payroll instructions.",
-		Parameters: json.RawMessage(`{"type":"object","properties":{"staff_name":{"type":"string","description":"staff name"},"amount":{"type":"number","description":"amount, must be more than 0"},"paid_at":{"type":"string","format":"date","description":"date paid, defaults to today"},"note":{"type":"string","description":"optional note"}},"required":["staff_name","amount"]}`),
+		Parameters: json.RawMessage(`{"type":"object","properties":{"staff_name":{"type":"string","description":"staff name"},"amount":{"type":"number","description":"amount, must be more than 0"},"paid_at":{"type":"string","format":"date","description":"date paid, defaults to today"},"note":{"type":"string","description":"optional note"},"approval_id":{"type":"string","format":"uuid","description":"human approval capability, injected by the runtime"}},"required":["staff_name","amount"]}`),
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
 			var p struct {
-				StaffName string  `json:"staff_name"`
-				Amount    float64 `json:"amount"`
-				PaidAt    string  `json:"paid_at"`
-				Note      string  `json:"note"`
+				StaffName  string  `json:"staff_name"`
+				Amount     float64 `json:"amount"`
+				PaidAt     string  `json:"paid_at"`
+				Note       string  `json:"note"`
+				ApprovalID string  `json:"approval_id"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil || strings.TrimSpace(p.StaffName) == "" {
 				return "error: staff_name and amount required"
@@ -43,9 +44,22 @@ func recordStaffPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 				p.PaidAt = agentstools.WibNow().Format("2006-01-02")
 			}
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
+				if p.ApprovalID != "" {
+					var n int
+					if err := tx.QueryRow(ctx,
+						`SELECT count(*) FROM sports_staff_payments
+						  WHERE tenant_id = $1 AND idempotency_key = $2`,
+						tenantID, p.ApprovalID).Scan(&n); err != nil {
+						return err
+					}
+					if n > 0 {
+						return nil
+					}
+				}
 				_, err := tx.Exec(ctx,
-					`INSERT INTO sports_staff_payments (tenant_id, staff_name, amount, paid_at, note) VALUES ($1,$2,$3,$4::date,$5)`,
-					tenantID, p.StaffName, p.Amount, p.PaidAt, p.Note)
+					`INSERT INTO sports_staff_payments (tenant_id, staff_name, amount, paid_at, note, idempotency_key)
+					 VALUES ($1,$2,$3,$4::date,$5,NULLIF($6,''))`,
+					tenantID, p.StaffName, p.Amount, p.PaidAt, p.Note, p.ApprovalID)
 				return err
 			})
 			if err != nil {

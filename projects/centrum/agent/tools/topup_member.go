@@ -21,11 +21,12 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 	return agentstools.Tool{
 		Name: "topup_member", Mutating: true,
 		Description: "Add balance to a member. Use only on explicit top-up instructions.",
-		Parameters:  json.RawMessage(`{"type":"object","properties":{"member_id":{"type":"string","description":"the member id"},"amount":{"type":"number","description":"amount, must be more than 0"}},"required":["member_id","amount"]}`),
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"member_id":{"type":"string","description":"the member id"},"amount":{"type":"number","description":"amount, must be more than 0"},"approval_id":{"type":"string","format":"uuid","description":"human approval capability, injected by the runtime"}},"required":["member_id","amount"]}`),
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
 			var p struct {
-				MemberID string  `json:"member_id"`
-				Amount   float64 `json:"amount"`
+				MemberID   string  `json:"member_id"`
+				Amount     float64 `json:"amount"`
+				ApprovalID string  `json:"approval_id"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil || p.MemberID == "" {
 				return "error: member_id and amount required"
@@ -41,15 +42,31 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 			}
 			// Same ledger path as the HTTP topup: every credit inserts a
 			// ledger row in the same transaction as the balance update, so
-			// agent topups are auditable exactly like form topups. No
-			// idempotency key here (the model cannot mint stable keys);
-			// the row records the credit with a NULL key.
+			// agent topups are auditable exactly like form topups. The
+			// consumed approval UUID is the stable idempotency key.
 			var bal float64
+			var duplicate bool
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
+				if p.ApprovalID != "" {
+					var n int
+					if err := tx.QueryRow(ctx,
+						`SELECT count(*) FROM sports_member_topups
+						  WHERE tenant_id = $1 AND idempotency_key = $2`,
+						tenantID, p.ApprovalID).Scan(&n); err != nil {
+						return err
+					}
+					if n > 0 {
+						duplicate = true
+						return tx.QueryRow(ctx,
+							`SELECT balance FROM sports_members
+							  WHERE id = $1::uuid AND tenant_id = $2 AND deleted_at IS NULL`,
+							p.MemberID, tenantID).Scan(&bal)
+					}
+				}
 				if _, err := tx.Exec(ctx,
 					`INSERT INTO sports_member_topups (tenant_id, member_id, amount, idempotency_key)
-					 VALUES ($1,$2::uuid,$3,NULL)`,
-					tenantID, p.MemberID, p.Amount); err != nil {
+					 VALUES ($1,$2::uuid,$3,NULLIF($4,''))`,
+					tenantID, p.MemberID, p.Amount, p.ApprovalID); err != nil {
 					return err
 				}
 				return tx.QueryRow(ctx,
@@ -62,6 +79,9 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 					return "error: member not found"
 				}
 				return "error: " + err.Error()
+			}
+			if duplicate {
+				return fmt.Sprintf("topup already recorded; balance: %.2f", bal)
 			}
 			return fmt.Sprintf("new balance: %.2f", bal)
 		},

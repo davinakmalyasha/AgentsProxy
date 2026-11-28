@@ -151,17 +151,18 @@ than this contract release: it will fail on writes or auth. Roll back to a
 binary from this release line, or re-add a compatibility object with a
 deliberate migration.
 
-For data incidents, restore from `ops/backup.sh` output. The dump includes
-object ownership and ACLs, so pre-create the cluster roles first:
+For data incidents, restore from the encrypted offsite backup described in
+`ops/BACKUP.md`. Download the `.age` object and its checksum, verify the
+checksum, decrypt with the offline identity, then pre-create the cluster roles:
 ```bash
 psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1 -f scripts/restore-roles.sql
-gunzip -c backups/agents_proxy-2026-08-31T17-00-00Z.sql.gz \
+gunzip -c backups/db-backup.sql.gz \
   | psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1
 ```
 The dump already contains both migration ledgers; do not re-run `migrate
 apply` against a restored database. Verify as the runtime role:
 ```bash
-psql "$DATABASE_ADMIN_URL" -c "SET ROLE app_runtime; SELECT count(*) FROM clients"
+psql "$DATABASE_ADMIN_URL" -c "SET ROLE app_runtime; SELECT count(*) FROM private.tenant_lookup('centrum')"
 ```
 Supply `DATABASE_ADMIN_URL` ad hoc from the password manager. It must not
 live in a local `.env`; the app refuses a remote database in development.
@@ -174,16 +175,21 @@ live in a local `.env`; the app refuses a remote database in development.
 |---|---|---|
 | `PORT` | 8080 | |
 | `ENV` | development | strict enum: `development` / `staging` / `production`; anything else fails boot |
-| `DATABASE_URL` | required | runtime pool — **must be `app_runtime` (NOBYPASSRLS) in production**; boot rejects superuser/BYPASSRLS |
-| `DATABASE_ADMIN_URL` | empty | migrations + admin endpoints — superuser (Supabase 5432 direct); required when `ENV=production` |
-| `EXPECTED_DB_REF` | empty | required for a remote staging/production DSN; both DSNs must belong to that Supabase project or boot fails |
+| `DATABASE_URL` | required | tenant runtime pool — **must be `app_runtime` (NOBYPASSRLS) in production**; boot rejects superuser/BYPASSRLS |
+| `PLATFORM_DATABASE_URL` | dev fallback | **`platform_admin` (NOBYPASSRLS)**; `/v1/admin`, tenant health, report-worker and maintenance RPCs |
+| `AGENCY_DATABASE_URL` | dev fallback | **`agency_runtime` (NOBYPASSRLS)**; `/api/v1`, `/api/agent`, `/mcp` and agency worker |
+| `DATABASE_ADMIN_URL` | empty | migrations/provisioning only; `cmd/server` opens it only when `RUN_MIGRATIONS=true`, then closes it |
+| `EXPECTED_DB_REF` | empty | required for remote staging/production DSNs; every DSN must belong to that Supabase project |
 | `ALLOW_REMOTE_DB` | false | staging-only opt-in for a remote database; development always rejects remote |
+| `ALLOW_INSECURE_DB` | false | local docker-compose only; Vercel rejects it. Remote staging/production otherwise requires `sslmode=require` or stronger |
 | `RUN_MIGRATIONS` | true in development, false otherwise | Vercel preview/production may never set true |
 | `REDIS_URL` | localhost:6379 | production: `rediss://...` for TLS |
 | `LLM_BASE_URL` | https://api.deepseek.com | |
 | `LLM_API_KEY` | required | |
 | `LLM_MODEL` | deepseek-chat | |
 | `ADMIN_API_KEY` | required | 32+ bytes; the only thing that can call `/v1/admin/*` |
+| `MFA_ENCRYPTION_KEY` | empty | base64 32-byte AES key for staff TOTP secrets; required for enrollment and `REQUIRE_OWNER_MFA` |
+| `REQUIRE_OWNER_MFA` | false | enforce owner MFA after every owner has enrolled |
 | `MAX_TOKENS_PER_REQUEST` | 2048 | |
 | `RATE_LIMIT_PER_MINUTE` | 60 | per `client_id` post-auth; per `ip` pre-auth (`/v1/chat`) |
 | `LOGIN_RATE_LIMIT_PER_MINUTE` | 10 | per tenant/email staff-login attempts per minute (Redis) |
@@ -196,6 +202,8 @@ live in a local `.env`; the app refuses a remote database in development.
 | `DB_POOL_MIN` | 2 | runtime pool minimum connections; **0 on Vercel** |
 | `DB_POOL_MAX` | 20 | runtime pool maximum connections; **2 on Vercel** |
 | `DB_USE_SIMPLE_PROTOCOL` | false | **must be `true` on Vercel/Supavisor 6543** |
+| `TRUSTED_PROXY_CIDRS` | empty | comma-separated trusted proxy ranges; `/0` rejected |
+| `TRUSTED_PROXY_MODE` | overwrite in dev/Vercel | **required outside development**: `overwrite` or `append` |
 | `JWT_SECRET` | empty | agency plane; 32+ chars when set; empty disables `/api/v1` with 503 |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | empty | PWA push; empty preserves pending reminders |
 | `SUPABASE_URL` / `SUPABASE_STORAGE_KEY` | empty | durable report storage; empty writes local ephemeral files |
@@ -204,7 +212,33 @@ live in a local `.env`; the app refuses a remote database in development.
 | `TEST_DATABASE_ADMIN_URL` | empty | tests only; local throwaway DB as `postgres` |
 | `TEST_REDIS_URL` | empty | tests only; local Redis, DB 15 reserved (`redis://localhost:6379/15`) |
 
-### 5a. Environment safety (enforced before any DB connection)
+### 5a. Runtime role provisioning
+
+Migration 101 creates `platform_admin`, `agency_runtime` and `schema_reader`
+without passwords. Set three independent random passwords out-of-band (for
+example in the Supabase SQL editor, never in a migration or repository file):
+
+```sql
+ALTER ROLE platform_admin PASSWORD '<random-64-hex>';
+ALTER ROLE agency_runtime PASSWORD '<random-64-hex>';
+ALTER ROLE schema_reader PASSWORD '<random-64-hex>';
+```
+
+Then configure:
+
+```text
+PLATFORM_DATABASE_URL=postgres://platform_admin.<ref>:<password>@<pooler>:6543/postgres?sslmode=require&pgbouncer=true
+AGENCY_DATABASE_URL=postgres://agency_runtime.<ref>:<password>@<pooler>:6543/postgres?sslmode=require&pgbouncer=true
+PROD_SCHEMA_READER_URL=postgres://schema_reader.<ref>:<password>@<pooler>:5432/postgres?sslmode=require
+```
+
+`PROD_SCHEMA_READER_URL` belongs to the GitHub `production` Environment, not
+Vercel. `DATABASE_ADMIN_URL` belongs only to `cmd/migrate`/`cmd/provision` (and
+the optional boot-migration path on long-lived hosts). The server verifies
+that all three serving roles are non-superuser and NOBYPASSRLS before it
+starts.
+
+### 5b. Environment safety (enforced before any DB connection)
 
 * `ENV=development` + any non-loopback database host → boot fails. A
   production DSN on a laptop cannot be used, even with
@@ -217,13 +251,14 @@ live in a local `.env`; the app refuses a remote database in development.
 * `VERCEL_ENV=production` requires `ENV=production`; `VERCEL_ENV=preview`
   rejects `ENV=production`.
 * `RUN_MIGRATIONS=true` on Vercel preview/production → boot fails.
-* `ENV=production` + a runtime role with `rolsuper` or `rolbypassrls` →
-  boot fails. The log line is `runtime role verified role=app_runtime`.
+* `ENV=production` + any serving role with `rolsuper` or `rolbypassrls` →
+  boot fails. The log lines identify `DATABASE_URL`, `PLATFORM_DATABASE_URL`
+  and `AGENCY_DATABASE_URL` with their verified role names.
 * Vercel Preview must have **no** production variables. A backend preview
   fails with `DATABASE_URL is required`; that is the intended fail-closed
   state until the staging project exists.
 
-### 5b. Secret rotation
+### 5c. Secret rotation
 
 Generate URL-safe values (`openssl rand -hex 24`), store them in the password
 manager first, then rotate in this order. Never paste a secret into chat or a
@@ -232,9 +267,13 @@ shell history.
 | Role | Used by | Rotate | Update | Verify |
 |---|---|---|---|---|
 | `app_runtime` | Vercel Production `DATABASE_URL` | `ALTER ROLE` in Supabase SQL editor | Vercel Production env, then redeploy | `/healthz` + one tenant read |
-| `postgres` | Vercel Production `DATABASE_ADMIN_URL` | Supabase dashboard → **Reset database password** (not raw SQL; pg_net/internal services) | Vercel Production env, then redeploy | `db-migrate` workflow `check` + admin read |
+| `platform_admin` | Vercel Production `PLATFORM_DATABASE_URL` | `ALTER ROLE` | Vercel Production env, then redeploy | `/v1/admin` read + report worker claim |
+| `agency_runtime` | Vercel Production `AGENCY_DATABASE_URL` | `ALTER ROLE` | Vercel Production env, then redeploy | agency login + one portal read |
+| `schema_reader` | GitHub `PROD_SCHEMA_READER_URL` | `ALTER ROLE` | GitHub production environment secret | `schema-check` workflow |
+| `postgres` | GitHub production `PROD_DATABASE_ADMIN_URL` only | Supabase dashboard → **Reset database password** (not raw SQL; pg_net/internal services) | GitHub production environment secret; never Vercel runtime | `db-migrate` workflow `check` |
 | `backup_reader` | GitHub `BACKUP_DATABASE_URL` | `ALTER ROLE` | GitHub secret | run the backup workflow |
 | `delivery_caller` | Edge Function `DELIVERY_DATABASE_URL` | `ALTER ROLE` | Supabase Edge Function secret | next reminder tick / function log |
+| MFA encryption key | Vercel Production `MFA_ENCRYPTION_KEY` | generate a new 32-byte key only during a planned re-enrollment window | secret manager + Vercel Production env | owner enrolls with the new key before `REQUIRE_OWNER_MFA` |
 | Vercel project token | GitHub `production` / `VERCEL_TOKEN` | Vercel Account Tokens; project scope, 90-day expiry | GitHub production secret | run `deploy.yml` |
 | Vercel bypass | GitHub `production` / `VERCEL_AUTOMATION_BYPASS_SECRET` | Vercel Deployment Protection → Protection Bypass for Automation | GitHub production secret | staged smoke in `deploy.yml` |
 
@@ -441,8 +480,10 @@ Required GitHub configuration:
 
 * Environment `production` secret: `VERCEL_TOKEN` (project-scoped is enough
   because promotion uses the REST API).
-* Environment `production` secret: `PROD_DATABASE_ADMIN_URL` (shared with
-  `db-migrate` and `schema-check`).
+* Environment `production` secret: `PROD_SCHEMA_READER_URL` (read-only
+  `schema_reader`, used by `schema-check` and the deploy hard gate).
+* Environment `production` secret: `PROD_DATABASE_ADMIN_URL` (write-capable,
+  used only by `db-migrate`).
 * Environment `production` secret: `VERCEL_AUTOMATION_BYPASS_SECRET` — required
   here because deployment protection blocks the staged URL.
 * Repository/environment variables: `VERCEL_ORG_ID`,
@@ -485,12 +526,12 @@ Environment; it always checks out `main` and runs the same command against the
 admin DSN. The Environment is restricted to protected branches (main).
 GitHub Free does not support required reviewers; on a plan that does, add
 them. The workflow itself also refuses to run from any ref other than main.
-`PROD_DATABASE_ADMIN_URL` is still a repository secret because the same
-read-only secret is used by `schema-check`; move it to the production
-Environment secret when the plan supports environment-scoped secrets and
-update both workflows. Until then treat every write-capable collaborator as
-able to read the production superuser DSN and deploy arbitrary code; restrict
-Actions to selected workflows and rotate the DSN after any access change.
+`PROD_DATABASE_ADMIN_URL` must live only in the `production` Environment (or
+a separate deploy-only repository/secret manager). GitHub Free does not make
+environment labels a secret boundary; on Free, the safest practical option is
+a separate private repository containing only the deployment workflows and
+secrets. `schema-check` no longer uses the admin DSN — it uses the read-only
+`PROD_SCHEMA_READER_URL`.
 Production email DNS must publish Resend SPF, DKIM and DMARC before
 `SIGNUP_ENABLED` or superadmin OTP login is enabled.
 

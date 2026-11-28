@@ -32,9 +32,10 @@ type ReportJobs struct {
 	// Pool is the runtime pool: FetchReportData runs under the tenant
 	// GUC and MintReportToken uses the 053 definer.
 	Pool *pgxpool.Pool
-	// AdminPool claims jobs across tenants (like the reminder scheduler
-	// on the admin pool).
-	AdminPool *pgxpool.Pool
+	// PlatformPool executes the report_worker definers. It needs no
+	// table grant on report_jobs (which is FORCE RLS); the definers own
+	// the cross-tenant claim/complete/fail transitions.
+	PlatformPool *pgxpool.Pool
 	// Token authenticates the pg_cron worker. Empty disables the
 	// endpoint (503) — a missing secret must never leave it open.
 	Token string
@@ -66,23 +67,9 @@ func (h *ReportJobs) Build(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var c reportJobClaim
-	err := h.AdminPool.QueryRow(r.Context(),
-		`WITH due AS (
-		     SELECT id FROM report_jobs
-		      WHERE status = 'pending'
-		      ORDER BY created_at
-		      LIMIT 1
-		      FOR UPDATE SKIP LOCKED
-		 ), claimed AS (
-		     UPDATE report_jobs j
-		        SET status = 'working', claimed_at = now(),
-		            attempts = attempts + 1, updated_at = now()
-		       FROM due
-		      WHERE j.id = due.id
-		     RETURNING j.id::text, j.tenant_id, j.from_date::text, j.to_date::text,
-		               j.kind, j.attempts
-		 )
-		 SELECT * FROM claimed`).
+	err := h.PlatformPool.QueryRow(r.Context(),
+		`SELECT id::text, tenant_id, from_date::text, to_date::text, kind, attempts
+		   FROM private.report_job_claim()`).
 		Scan(&c.id, &c.tenant, &c.from, &c.to, &c.kind, &c.attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSON(w, http.StatusOK, map[string]int{"claimed": 0})
@@ -101,12 +88,8 @@ func (h *ReportJobs) Build(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"claimed": 1, "built": 0})
 		return
 	}
-	if _, err := h.AdminPool.Exec(r.Context(),
-		`UPDATE report_jobs
-		    SET status = 'done', claimed_at = NULL, object_key = $2,
-		        filename = $3, size_bytes = $4, error = '',
-		        expires_at = now() + interval '7 days', updated_at = now()
-		  WHERE id = $1::uuid`,
+	if _, err := h.PlatformPool.Exec(r.Context(),
+		`SELECT private.report_job_complete($1::uuid, $2, $3, $4)`,
 		c.id, objectKey, filename, size); err != nil {
 		slog.Error("report job complete", "job", middleware.Fingerprint(c.id), "err", err)
 	}
@@ -148,10 +131,8 @@ func (h *ReportJobs) fail(ctx context.Context, c reportJobClaim, buildErr error)
 	if c.attempts >= 3 {
 		status = "dead"
 	}
-	if _, err := h.AdminPool.Exec(ctx,
-		`UPDATE report_jobs
-		    SET status = $2, claimed_at = NULL, error = $3, updated_at = now()
-		  WHERE id = $1::uuid`,
+	if _, err := h.PlatformPool.Exec(ctx,
+		`SELECT private.report_job_fail($1::uuid, $2, $3)`,
 		c.id, status, buildErr.Error()); err != nil {
 		slog.Error("report job fail", "job", middleware.Fingerprint(c.id), "err", err)
 	}

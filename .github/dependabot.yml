@@ -10,6 +10,12 @@ updates:
       opentelemetry:
         patterns:
           - "go.opentelemetry.io/*"
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
   - package-ecosystem: github-actions
     directory: /
     schedule:

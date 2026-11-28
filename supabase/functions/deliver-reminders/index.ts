@@ -34,7 +34,7 @@
 // Env: DELIVERY_DATABASE_URL (delivery_caller credential), VAPID_PUBLIC_KEY,
 // VAPID_PRIVATE_KEY, VAPID_SUBJECT (mailto/contact).
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import postgres from "npm:postgres";
+import postgres from "npm:postgres@3.4.7";
 import { encryptPush, vapidAuth } from "./crypto.ts";
 
 const BATCH = 20;

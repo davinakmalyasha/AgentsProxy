@@ -55,6 +55,9 @@ type Auth struct {
 	LoginLockoutFailures int
 	// LoginLockout is the sliding failure window and lockout duration.
 	LoginLockout time.Duration
+
+	mfaKey          []byte
+	requireOwnerMFA bool
 }
 
 const (
@@ -82,9 +85,15 @@ func New(pool *pgxpool.Pool, rdb *redis.Client) *Auth {
 func (a *Auth) Routes() http.Handler {
 	r := chi.NewRouter()
 	r.Post("/login", a.login)
+	r.Post("/login/mfa", a.loginMFA)
 	r.Post("/logout", a.logout)
 	r.Get("/me", a.me)
 	r.Post("/register", a.register)
+	r.Get("/mfa/status", a.mfaStatus)
+	r.Post("/mfa/enroll", a.mfaEnroll)
+	r.Post("/mfa/verify", a.mfaVerifyEnrollment)
+	r.Post("/mfa/recovery-codes", a.mfaRecoveryCodes)
+	r.Post("/mfa/disable", a.mfaDisable)
 	return r
 }
 
@@ -199,25 +208,37 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 	// write. A later token/DB error is not a password failure.
 	a.clearLoginFailures(r.Context(), subject)
 
-	raw, tokenHash, err := GenerateSessionToken()
+	rec, _, err := a.loadMFA(r.Context(), req.TenantID, creds.User.ID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "token gen")
+		writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
 		return
 	}
-	// The platform session directory has no project knowledge. The provider
-	// has just verified the user/password pair for this tenant; the definer
-	// writes the session row and validates that the tenant is active.
-	var sessionID *string
-	if err := a.Pool.QueryRow(r.Context(),
-		`SELECT private.staff_session_create($1, $2::uuid, $3, now() + $4::interval)::text`,
-		req.TenantID, creds.User.ID, tokenHash, SessionTTL.String(),
-	).Scan(&sessionID); err != nil {
+	if rec.Enabled {
+		challenge, err := a.createMFAChallenge(r.Context(), req.TenantID, creds.User.ID, creds.User.Email)
+		if err != nil {
+			slog.Error("mfa challenge create", "tenant", req.TenantID, "err", err)
+			writeErr(w, http.StatusServiceUnavailable, "MFA challenge unavailable")
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "mfa_required")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mfaRequired": true,
+			"mfaToken":    challenge,
+			"expires_in":  int(mfaChallengeTTL.Seconds()),
+		})
+		return
+	}
+	if a.requireOwnerMFA && creds.User.Role == clientctx.RoleOwner {
+		writeErr(w, http.StatusForbidden, "MFA enrollment required for owner accounts")
+		return
+	}
+	raw, active, err := a.createStaffSession(r.Context(), req.TenantID, creds.User.ID)
+	if err != nil {
 		slog.Error("login session insert", "tenant", req.TenantID, "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	if sessionID == nil {
-		// The tenant paused between the password check and here.
+	if !active {
 		a.auditLogin(r, req.TenantID, req.Email, "inactive")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -230,6 +251,23 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		"token": raw,
 		"user":  u,
 	})
+}
+
+// createStaffSession is shared by password login and the MFA second step.
+// The definer validates that the tenant is still active.
+func (a *Auth) createStaffSession(ctx context.Context, tenantID, userID string) (string, bool, error) {
+	raw, tokenHash, err := GenerateSessionToken()
+	if err != nil {
+		return "", false, err
+	}
+	var sessionID *string
+	if err := a.Pool.QueryRow(ctx,
+		`SELECT private.staff_session_create($1, $2::uuid, $3, now() + $4::interval)::text`,
+		tenantID, userID, tokenHash, SessionTTL.String(),
+	).Scan(&sessionID); err != nil {
+		return "", false, err
+	}
+	return raw, sessionID != nil, nil
 }
 
 // dummyPasswordHash keeps unknown-tenant and unknown-email login responses

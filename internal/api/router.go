@@ -33,7 +33,11 @@ type Deps struct {
 	Auth    *authapi.Auth
 	Version string
 	// Admin (super-operator) wiring for the REST /admin surface.
-	AdminPool *pgxpool.Pool // nil when the app pool doubles for it
+	PlatformPool *pgxpool.Pool // NOBYPASSRLS platform_admin; nil falls back to Pool (tests only)
+	// Agency plane pool. Agency tables are deliberately not granted to
+	// app_runtime (migration 082); production passes an agency_runtime
+	// pool here. Nil falls back to PlatformPool for tests/local dev.
+	AgencyPool *pgxpool.Pool
 	// Origins is the DB-backed CORS registry (migration 058). Nil keeps
 	// the static env list only (tests, local dev); production wires it
 	// at boot and exits when it cannot load (fail closed).
@@ -77,13 +81,22 @@ func NewRouter(d Deps) http.Handler {
 	r.With(middleware.RateLimitScope(d.Redis, 30, "health")).
 		Get("/healthz", (&Healthz{DB: d.Pool, RDB: d.Redis, Build: d.Version}).ServeHTTP)
 
-	// AdminPool for the admin surface below and the report-jobs
-	// worker (cross-tenant claim). Fallback when the caller doubles
-	// them (see Deps.AdminPool). The agency plane below reuses it because
-	// agency tables are deliberately not granted to app_runtime (082).
-	adminPool := d.AdminPool
-	if adminPool == nil {
-		adminPool = d.Pool
+	// platform_admin serves the admin surface and report-worker RPCs. The
+	// fallback is a test/local-dev convenience: cmd/server always supplies
+	// the dedicated pool, and ValidateServerSecrets requires its DSN.
+	if d.Cfg.Env != "development" && d.PlatformPool == nil {
+		panic("api: PlatformPool is required outside development")
+	}
+	if d.Cfg.Env != "development" && d.AgencyPool == nil {
+		panic("api: AgencyPool is required outside development")
+	}
+	platformPool := d.PlatformPool
+	if platformPool == nil {
+		platformPool = d.Pool
+	}
+	agencyPool := d.AgencyPool
+	if agencyPool == nil {
+		agencyPool = platformPool
 	}
 
 	r.Route("/v1", func(r chi.Router) {
@@ -117,19 +130,21 @@ func NewRouter(d Deps) http.Handler {
 			r.Use(middleware.RateLimitScope(d.Redis, d.Cfg.AgentRateLimitPerMinute, "agent"))
 			r.Post("/client-chat", agentH.ClientChat)
 			r.Post("/chat", agentH.Chat)
+			r.Get("/approvals", agentH.Approvals)
+			r.Post("/approvals/{id}", agentH.DecideApproval)
 			// Client-only memory wipe (landing "Bersihkan riwayat"); staff/owner keep theirs
 			r.Delete("/history", agentH.ClearHistory)
 		})
 
-		// AdminPool for the /v1/admin surface already computed above
-		// (falls back to the app pool when the caller doubles them).
+		// PlatformPool already computed above (falls back to the app pool
+		// only for tests/local dev).
 
 		// WS2: chat-generated .xlsx downloads — token IS the auth (tenant-scoped, 30-min TTL)
 		reportsH := &Reports{Pool: d.Pool}
 		// Deferred report builds (migration 064): the agent tool returns
 		// a job link; pg_cron claims one job per tick via the internal
 		// endpoint. The token header keeps the build surface closed.
-		jobsH := &ReportJobs{Pool: d.Pool, AdminPool: adminPool, Token: d.Cfg.ReportWorkerToken}
+		jobsH := &ReportJobs{Pool: d.Pool, PlatformPool: platformPool, Token: d.Cfg.ReportWorkerToken}
 		r.Get("/reports/jobs/{id}", jobsH.Get)
 		r.Post("/internal/report-jobs/build", jobsH.Build)
 		r.Get("/reports/{token}", reportsH.Download)
@@ -220,24 +235,24 @@ func NewRouter(d Deps) http.Handler {
 		// these handlers on the app pool therefore made every write fail with
 		// SQLSTATE 42501, which admin.Create reported as a bare 500
 		// "internal" — leaving no supported way to provision a tenant at all.
-		// Use the admin pool, falling back to the app pool when the caller
-		// doubles them (adminPool computed above).
+		// Use the platform pool, falling back to the app pool in tests
+		// (platformPool computed above).
 		r.Route("/admin", func(r chi.Router) {
 			// The admin key is a single high-value bearer secret. A
 			// dedicated strict bucket bounds online guessing without
 			// relying on the global 60/min IP budget.
 			r.Use(middleware.RateLimitScope(d.Redis, 10, "admin"))
 			r.Use(auth.RequireAdmin(d.Cfg.AdminAPIKey))
-			r.Use((&AdminAudit{Pool: adminPool}).Middleware)
+			r.Use((&AdminAudit{Pool: platformPool}).Middleware)
 			projects := d.Projects
 			if projects == nil {
 				if d.ProjectConfigs != nil {
-					projects = newSnapshotProjectCatalog(d.ProjectConfigs, d.BadProjects, adminPool)
+					projects = newSnapshotProjectCatalog(d.ProjectConfigs, d.BadProjects, platformPool)
 				} else {
-					projects = newEmbeddedProjectCatalog(adminPool)
+					projects = newEmbeddedProjectCatalog(platformPool)
 				}
 			}
-			adm := &Admin{Pool: adminPool, Cache: d.Cache, Projects: projects, Auth: d.Auth}
+			adm := &Admin{Pool: platformPool, Cache: d.Cache, Projects: projects, Auth: d.Auth}
 			r.Post("/clients", adm.Create)
 			r.Post("/clients/{id}/owner", records.WithValidID(adm.SeedOwner))
 			r.Get("/clients", adm.List)
@@ -249,7 +264,7 @@ func NewRouter(d Deps) http.Handler {
 			r.Delete("/origins", adm.OriginsDelete)
 			r.Post("/origin-suffixes", adm.SuffixCreate)
 			r.Delete("/origin-suffixes", adm.SuffixDelete)
-			thDeps := TenantHealthDeps{ADK: d.ADK, Pool: adminPool, RestFenced: badProjects}
+			thDeps := TenantHealthDeps{ADK: d.ADK, Pool: platformPool, RestFenced: badProjects}
 			r.Get("/tenant-health", TenantHealth(thDeps))
 			r.Post("/tenant-health/reload", TenantReload(thDeps))
 			// Traffic-derived latency percentiles per route class. Real prod
@@ -263,7 +278,7 @@ func NewRouter(d Deps) http.Handler {
 	// JWT_SECRET enables it; empty disables (503) so proxy-only deploys
 	// keep booting unchanged.
 	agencyDeps := agency.Deps{
-		Pool:               adminPool,
+		Pool:               agencyPool,
 		Redis:              d.Redis,
 		Logger:             nil, // agency falls back to slog.Default (JSON, redacting)
 		Env:                d.Cfg.Env,
@@ -290,7 +305,7 @@ func NewRouter(d Deps) http.Handler {
 	} else {
 		r.Mount("/api/v1", agency.NewRouter(agencyDeps))
 		r.Mount("/api/agent", agency.NewAgentRouter(agencyDeps))
-		mcpGuarded := agency.GuardAgent(adminPool, agency.NewMCPHandler(agencyDeps))
+		mcpGuarded := agency.GuardAgent(agencyPool, agency.NewMCPHandler(agencyDeps))
 		// Bound the pre-auth bearer lookup and the JSON body separately.
 		// Invalid dfd_agent_* keys otherwise reach the admin pool on every
 		// request with no throttle.

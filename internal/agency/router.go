@@ -35,8 +35,8 @@ import (
 // adapter replaces it, mirroring the DFD design).
 type Notifier = notify.Service
 
-// Deps wires the agency plane. Pool is the admin pool: agency tables are
-// deliberately not granted to app_runtime (migration 082), and agency
+// Deps wires the agency plane. Pool is the agency_runtime pool: agency tables
+// are deliberately not granted to app_runtime (migration 082), and agency
 // authorization is JWT/bearer, never the proxy admin key.
 type Deps struct {
 	Pool         *pgxpool.Pool

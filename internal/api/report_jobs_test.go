@@ -84,7 +84,7 @@ func TestReportJobs_BuildAndDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	jobsH := &ReportJobs{Pool: runtimePool, AdminPool: admin, Token: "test-worker-token"}
+	jobsH := &ReportJobs{Pool: runtimePool, PlatformPool: admin, Token: "test-worker-token"}
 	reportsH := &Reports{Pool: runtimePool}
 	r := chi.NewRouter()
 	r.Post("/v1/internal/report-jobs/build", jobsH.Build)

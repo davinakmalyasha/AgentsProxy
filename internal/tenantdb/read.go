@@ -71,7 +71,7 @@ func ReadTenant(ctx context.Context, pool *pgxpool.Pool, tenantID, schema, sql s
 		tenantID, schema)
 	// Same status fence as WithTxSchema: the read path must not serve a
 	// paused tenant from a cached identity.
-	b.Queue(`SELECT COALESCE((SELECT status FROM public.clients WHERE tenant_id = $1), '')`, tenantID)
+	b.Queue(`SELECT COALESCE((SELECT status FROM private.tenant_lookup($1)), '')`, tenantID)
 	b.Queue(sql, args...)
 
 	br := pool.SendBatch(ctx, b)

@@ -4,8 +4,8 @@
 -- on the hosted project, and schedules by wall-clock).
 --
 -- WHY: the Go janitor in cmd/server/main.go only runs on long-lived
--- hosts and only prunes 3 tables. On Vercel (BACKGROUND_TICKERS=false)
--- nothing is ever deleted, and these tables grow forever:
+-- hosts. On Vercel (BACKGROUND_TICKERS=false) nothing is ever deleted, and
+-- these tables grow forever:
 --   usage               one row per LLM call, every tenant (biggest table)
 --   events/sessions     ADK transcripts, never pruned by any janitor
 --   notify_jobs         archived rows kept forever
@@ -172,6 +172,9 @@ BEGIN
                         AND e."timestamp" >= pg_catalog.now() - interval '180 days');
   GET DIAGNOSTICS v_n = ROW_COUNT;
   table_name := 'sessions'; deleted := v_n; RETURN NEXT;
+
+  SELECT private.agent_approval_retention() INTO v_n;
+  table_name := 'agent_tool_approvals'; deleted := v_n; RETURN NEXT;
 
   RETURN;
 END;

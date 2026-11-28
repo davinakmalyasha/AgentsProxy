@@ -22,6 +22,7 @@ import (
 var (
 	trustedMu   sync.RWMutex
 	trustedNets []netip.Prefix
+	proxyMode   = "overwrite"
 	configured  bool
 )
 
@@ -60,9 +61,20 @@ func parseTrustedCIDRs(cidrs []string) []netip.Prefix {
 // are skipped (fail closed: an unparsable CIDR trusts nothing new).
 // Unconfigured processes keep loopback-only trust.
 func ConfigureTrustedProxies(cidrs []string) {
+	ConfigureTrustedProxiesWithMode(cidrs, "overwrite")
+}
+
+// ConfigureTrustedProxiesWithMode installs the trusted-proxy set and the
+// explicit forwarding topology. overwrite trusts the leftmost XFF entry
+// because the edge owns it; append walks right-to-left past trusted hops.
+func ConfigureTrustedProxiesWithMode(cidrs []string, mode string) {
+	if mode != "append" {
+		mode = "overwrite"
+	}
 	trustedMu.Lock()
 	defer trustedMu.Unlock()
 	trustedNets = parseTrustedCIDRs(cidrs)
+	proxyMode = mode
 	configured = true
 }
 
@@ -73,6 +85,12 @@ func currentTrusted() []netip.Prefix {
 		return defaultTrusted()
 	}
 	return trustedNets
+}
+
+func currentMode() string {
+	trustedMu.RLock()
+	defer trustedMu.RUnlock()
+	return proxyMode
 }
 
 func onVercel() bool {
@@ -162,15 +180,39 @@ func ClientIP(r *http.Request) string {
 			return ip
 		}
 	} else if trustedPeerAddr(r.RemoteAddr) {
-		// The proxy is configured to overwrite/own the left entry (Vercel
-		// does this at its edge; a self-hosted proxy must do the same).
-		// XFF is preferred over X-Real-IP so a client-controlled X-Real-IP
-		// cannot win when both are present.
-		if ip := cleanIP(r.Header.Get("X-Real-IP")); ip != "" {
-			return ip
-		}
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+		if currentMode() == "append" {
+			// The proxy appends the TCP peer to XFF. Walk from the nearest
+			// hop leftwards, skip every trusted proxy, and take the first
+			// untrusted address. A client-supplied leftmost entry therefore
+			// cannot choose its own bucket.
+			parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				ip := cleanIP(parts[i])
+				if ip == "" {
+					continue
+				}
+				addr, _ := netip.ParseAddr(ip)
+				trusted := false
+				for _, p := range currentTrusted() {
+					if p.Contains(addr) {
+						trusted = true
+						break
+					}
+				}
+				if !trusted {
+					return ip
+				}
+			}
+		} else {
+			// overwrite: the edge owns the leftmost XFF entry. Prefer it
+			// over X-Real-IP so a client-controlled X-Real-IP cannot win
+			// when both headers are present.
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+					return ip
+				}
+			}
+			if ip := cleanIP(r.Header.Get("X-Real-IP")); ip != "" {
 				return ip
 			}
 		}

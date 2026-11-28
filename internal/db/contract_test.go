@@ -218,7 +218,7 @@ func TestAgencyTablesAreNotRuntimeAccessible(t *testing.T) {
 		t.Fatalf("app_runtime reaches the admin audit trail: select=%v insert=%v sequence=%v",
 			auditSelect, auditInsert, auditSequence)
 	}
-	if !clientsSelect || !recordsInsert {
-		t.Fatalf("app_runtime lost its tenant grants: clients=%v recordsInsert=%v", clientsSelect, recordsInsert)
+	if clientsSelect || !recordsInsert {
+		t.Fatalf("app_runtime registry/tenant grants changed: clients=%v recordsInsert=%v (clients must be false)", clientsSelect, recordsInsert)
 	}
 }

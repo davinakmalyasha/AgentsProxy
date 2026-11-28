@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -29,13 +30,16 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
 	"github.com/davinakmalyasha/agents-proxy/internal/llm"
 	"github.com/davinakmalyasha/agents-proxy/internal/mcpclient"
+	"github.com/davinakmalyasha/agents-proxy/internal/quota"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
+	"github.com/davinakmalyasha/agents-proxy/internal/usage"
 )
 
 // Config wires one Runner: the pool tools run against, the tenant projects,
 // the gateway coordinates, and the shared session store.
 type Config struct {
 	Pool      *pgxpool.Pool
+	RDB       *redis.Client
 	Projects  map[string]*agentconfig.Project
 	BaseURL   string
 	APIKey    string
@@ -447,15 +451,17 @@ const TurnTimeout = 80 * time.Second
 // RunWithRole processes one user message and returns the reply. Same
 // signature as the old loop: role selects both the persona and the tool
 // set.
-func (r *Runner) RunWithRole(ctx context.Context, tenantID, vertical, userName, role, message string) (string, error) {
-	return r.RunWithToolsRole(ctx, tenantID, vertical, userName, role, role, message)
+func (r *Runner) RunWithRole(ctx context.Context, clientID, tenantID, vertical, userName, role, message string) (string, error) {
+	return r.RunWithToolsRole(ctx, clientID, tenantID, vertical, userName, role, role, message)
 }
 
 // RunWithToolsRole splits the tiers the old ClientChat paired: the public
 // landing widget runs anon tools (pricing + availability only, safe against
 // a caller-chosen tenant) with the client persona. Every other caller
-// passes the same tier twice.
-func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userName, toolsRole, role, message string) (string, error) {
+// passes the same tier twice. clientID is the authenticated tenant's clients
+// row, used for quota reservation and authoritative token metering. An empty
+// clientID disables metering for tests only.
+func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, vertical, userName, toolsRole, role, message string) (string, error) {
 	// Fail closed: a quarantined tenant never reaches the model. Silence
 	// with an honest 503 (mapped by the handler) instead of a confident
 	// reply from a half-loaded prompt.
@@ -496,6 +502,41 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 	}
 	if !costOK {
 		return "Daily AI usage limit reached. Try again tomorrow.", nil
+	}
+
+	// Reserve and meter the ADK turn. The reservation is conservative:
+	// five model calls, each with the configured output cap plus room for
+	// the system prompt, tool definitions and history. Provider usage
+	// metadata trues it up after the turn; a Redis failure fails closed.
+	var meter *usageMeter
+	var reserved int
+	meterModel := ""
+	refundReservation := false
+	if clientID != "" {
+		var limit int
+		if err := r.cfg.Pool.QueryRow(ctx,
+			`SELECT monthly_quota_tokens FROM private.tenant_lookup($1)`, tenantID).Scan(&limit); err != nil {
+			return "", fmt.Errorf("adkrunner: quota lookup: %w", err)
+		}
+		estimate := maxModelCalls * (r.cfg.MaxTokens + 8192)
+		var err error
+		reserved, err = quota.Reserve(ctx, r.cfg.Pool, r.cfg.RDB, clientID, limit, estimate)
+		if err != nil {
+			return "", err
+		}
+		refundReservation = reserved > 0
+		defer func() {
+			if refundReservation {
+				// No model call happened (setup/runner construction failed).
+				// Release the reservation instead of punishing the tenant for
+				// a local configuration error.
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+				quota.Adjust(rctx, r.cfg.RDB, clientID, -reserved)
+			}
+		}()
+		meter = &usageMeter{}
+		meterModel = r.modelFor(tenantID).Name()
 	}
 
 	ts, err := r.cachedSet(ctx, tenantID, toolsRole)
@@ -542,12 +583,20 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 	if err != nil {
 		return "", fmt.Errorf("adkrunner: guard: %w", err)
 	}
+	plugins := []*plugin.Plugin{gp}
+	if meter != nil {
+		up, err := newUsagePlugin(meter)
+		if err != nil {
+			return "", fmt.Errorf("adkrunner: meter: %w", err)
+		}
+		plugins = append(plugins, up)
+	}
 	adk, err := runner.New(runner.Config{
 		AppName:           tenantID,
 		Agent:             ag,
 		SessionService:    r.cfg.Sessions,
 		AutoCreateSession: true,
-		PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{gp}},
+		PluginConfig:      runner.PluginConfig{Plugins: plugins},
 		// Compaction deliberately unset: sliding-window/tail retention
 		// would spend summarizer model calls and change what the model
 		// sees. History growth is bounded instead by the 180-day events
@@ -568,13 +617,16 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 		Role:  genai.RoleUser,
 		Parts: []*genai.Part{genai.NewPartFromText(message)},
 	}
+	// Approval identity is per caller/session and travels in the context;
+	// adapted tools are cached per tenant/role and must never capture it.
+	runCtx := withApprovalTurn(ctx, r.cfg.Pool, tenantID, userName, role)
+	refundReservation = false // from here on, provider calls may have happened
 	var last string
-	for ev, err := range adk.Run(ctx, userName, role, msg, adkagent.RunConfig{}) {
+	var runErr error
+	for ev, err := range adk.Run(runCtx, userName, role, msg, adkagent.RunConfig{}) {
 		if err != nil {
-			if IsMaxRounds(err) {
-				return maxRoundsMessage, nil
-			}
-			return "", err
+			runErr = err
+			break
 		}
 		if ev == nil {
 			continue
@@ -584,6 +636,30 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 				last = text
 			}
 		}
+	}
+
+	// The provider may have billed model calls even when the turn failed.
+	// Record the authoritative usage before returning. If the DB write fails
+	// and the turn otherwise succeeded, fail the request rather than hide an
+	// unmetered provider spend; the reservation remains in Redis.
+	if meter != nil {
+		in, out := meter.totals()
+		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err := usage.RecordWithReservation(mctx, r.cfg.Pool, r.cfg.RDB,
+			clientID, meterModel, "agent", in, out, reserved)
+		cancel()
+		if err != nil {
+			slog.Error("adkrunner: usage commit failed", "tenant", tenantID, "err", err)
+			if runErr == nil {
+				return "", fmt.Errorf("adkrunner: usage commit: %w", err)
+			}
+		}
+	}
+	if runErr != nil {
+		if IsMaxRounds(runErr) {
+			return maxRoundsMessage, nil
+		}
+		return "", runErr
 	}
 	if last == "" {
 		return refusedNoData, nil

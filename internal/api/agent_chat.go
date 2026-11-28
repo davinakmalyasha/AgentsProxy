@@ -18,6 +18,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	"github.com/davinakmalyasha/agents-proxy/internal/quota"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
 	adksession "google.golang.org/adk/v2/session"
 )
@@ -156,13 +157,17 @@ func (h *AgentChat) ClientChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	reply, err := h.ADK.RunWithToolsRole(r.Context(), tenant, vertical, userName, "anon", "client", msg)
+	reply, err := h.ADK.RunWithToolsRole(r.Context(), info.ClientID, tenant, vertical, userName, "anon", "client", msg)
 	if err != nil {
 		if quarantineErr(w, tenant, err) {
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			writeJSONError(w, http.StatusGatewayTimeout, "agent timeout — coba lagi")
+			return
+		}
+		if quota.IsExceeded(err) {
+			writeJSONError(w, http.StatusTooManyRequests, "monthly AI token quota exceeded")
 			return
 		}
 		slog.Error("client chat run failed", "tenant", tenant, "err", err)
@@ -349,13 +354,17 @@ func (h *AgentChat) Chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	reply, err := h.ADK.RunWithRole(r.Context(), tenant, vertical, u.Email, role, msg)
+	reply, err := h.ADK.RunWithRole(r.Context(), u.ClientID, tenant, vertical, u.Email, role, msg)
 	if err != nil {
 		if quarantineErr(w, tenant, err) {
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			writeJSONError(w, http.StatusGatewayTimeout, "agent timeout — coba lagi")
+			return
+		}
+		if quota.IsExceeded(err) {
+			writeJSONError(w, http.StatusTooManyRequests, "monthly AI token quota exceeded")
 			return
 		}
 		slog.Error("agent chat run failed", "tenant", tenant, "role", role, "err", err)

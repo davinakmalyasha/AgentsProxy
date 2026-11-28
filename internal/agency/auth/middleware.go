@@ -1,11 +1,17 @@
 package auth
 
 import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
@@ -212,8 +218,9 @@ func RequireRole(roles ...string) func(http.Handler) http.Handler {
 	}
 }
 
-// APIKeyAuth validates `Authorization: Bearer <key>`, enforces scopes, and
-// injects an agent actor. It also stamps last_used_at.
+// APIKeyAuth validates `Authorization: Bearer <key>`, enforces expiry,
+// revocation, exact scopes and optional source CIDRs, and injects an agent
+// actor. Usage stamps are throttled to once per minute per key.
 func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -227,37 +234,120 @@ func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler)
 				response.Unauthorized(w, "Unauthorized: invalid api key")
 				return
 			}
+			hash := HashAPIKey(plain)
+			ip := requestIP(r.RemoteAddr)
 
 			var (
-				id        string
-				hash      string
-				scopes    []string
-				revokedAt *time.Time
+				id         string
+				keyHash    string
+				scopes     []string
+				revokedAt  pgtype.Timestamptz
+				expiresAt  time.Time
+				lastUsedAt pgtype.Timestamptz
+				allowed    []string
 			)
 			err = pool.QueryRow(r.Context(),
-				`SELECT id::text, key_hash, scopes, revoked_at FROM api_keys WHERE key_hash = $1`,
-				HashAPIKey(plain),
-			).Scan(&id, &hash, &scopes, &revokedAt)
+				`SELECT id::text, key_hash, scopes, revoked_at, expires_at,
+				        last_used_at, allowed_cidrs
+				   FROM api_keys WHERE key_hash = $1`, hash).
+				Scan(&id, &keyHash, &scopes, &revokedAt, &expiresAt, &lastUsedAt, &allowed)
 			if err != nil {
+				auditAPIKeyDenial(r.Context(), pool, "", hash, ip, "unknown")
 				response.Unauthorized(w, "Unauthorized: unknown api key")
 				return
 			}
-			if revokedAt != nil {
+			if revokedAt.Valid {
+				auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "revoked")
 				response.Unauthorized(w, "Unauthorized: api key revoked")
 				return
 			}
+			if !time.Now().Before(expiresAt) {
+				auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "expired")
+				response.Unauthorized(w, "Unauthorized: api key expired")
+				return
+			}
+			if !apiKeyIPAllowed(allowed, ip) {
+				auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "cidr")
+				response.Unauthorized(w, "Unauthorized: api key source not allowed")
+				return
+			}
 			for _, required := range requiredScopes {
-				if !HasScope(scopes, required) {
+				if !HasScopeForMethod(scopes, required, r.Method) {
+					auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "scope")
 					response.Forbidden(w, "Forbidden: api key missing scope "+required)
 					return
 				}
 			}
 
-			// Best-effort usage stamp; never block the request on it.
-			_, _ = pool.Exec(r.Context(), `UPDATE api_keys SET last_used_at = now() WHERE id = $1`, id)
+			// Best-effort usage stamp, at most once a minute per key. The
+			// previous per-request UPDATE turned every MCP call into a write.
+			if !lastUsedAt.Valid || time.Since(lastUsedAt.Time) >= time.Minute {
+				_, _ = pool.Exec(r.Context(),
+					`UPDATE api_keys SET last_used_at = now(), last_used_ip = $2
+					  WHERE id = $1::uuid
+					    AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`,
+					id, ip)
+			}
 
 			actor := Actor{Type: "agent", APIKeyID: id, Scopes: scopes}
 			next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
 		})
+	}
+}
+
+func requestIP(remoteAddr string) string {
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return host
+	}
+	return strings.Trim(remoteAddr, "[]")
+}
+
+// apiKeyIPAllowed fails closed on malformed rules or source addresses.
+func apiKeyIPAllowed(cidrs []string, remote string) bool {
+	if len(cidrs) == 0 {
+		return true
+	}
+	addr, err := netip.ParseAddr(strings.Trim(remote, "[]"))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, raw := range cidrs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "/") {
+			allowed, err := netip.ParseAddr(raw)
+			if err == nil && allowed.Unmap() == addr {
+				return true
+			}
+			continue
+		}
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return false
+		}
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func auditAPIKeyDenial(ctx context.Context, pool *pgxpool.Pool, id, hash, ip, reason string) {
+	target := id
+	if target == "" && len(hash) >= 12 {
+		target = "hash:" + hash[:12]
+	}
+	details, _ := json.Marshal(map[string]string{"reason": reason})
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO audit_logs (actor_type, actor_id, action, target, details, ip_address)
+		 VALUES ('AGENT', NULLIF($1,''), 'api_key.denied', $2, $3::jsonb, $4)`,
+		id, target, string(details), ip); err != nil {
+		slog.Warn("api key denial audit failed", "error", err)
 	}
 }

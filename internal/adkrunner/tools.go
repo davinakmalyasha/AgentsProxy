@@ -30,21 +30,44 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 	if len(params) == 0 {
 		params = json.RawMessage(`{"type":"object"}`)
 	}
+	if t.Mutating {
+		// The approval id is a runtime capability, not a business argument.
+		// Expose it in the ADK schema so a model can retry the exact call
+		// after a human approves it; adaptTool strips it before validation.
+		var doc map[string]any
+		if err := json.Unmarshal(params, &doc); err != nil {
+			return nil, fmt.Errorf("adkrunner: tool %s has an unparsable schema: %w", t.Name, err)
+		}
+		props, _ := doc["properties"].(map[string]any)
+		if props == nil {
+			props = map[string]any{}
+		}
+		props["approval_id"] = map[string]any{
+			"type": "string", "format": "uuid",
+			"description": "Human approval capability returned by an approval_required result. Omit on the first call.",
+		}
+		doc["properties"] = props
+		if b, err := json.Marshal(doc); err == nil {
+			params = b
+		}
+	}
 	schema := &jsonschema.Schema{}
 	if err := json.Unmarshal(params, schema); err != nil {
 		return nil, fmt.Errorf("adkrunner: tool %s has an unparsable schema: %w", t.Name, err)
 	}
+	description := t.Description
+	if t.Mutating {
+		description += " Human approval is required before this action executes."
+	}
 	return functiontool.New[map[string]any, map[string]any](
 		functiontool.Config{
 			Name:        t.Name,
-			Description: t.Description,
+			Description: description,
 			InputSchema: schema,
 		},
 		func(toolCtx agent.Context, args map[string]any) (map[string]any, error) {
-			// toolCtx IS a context.Context (agent.Context embeds it) and
-			// carries the caller's values -- chat ID, bot ID -- when the
-			// runner propagates them. TestCtxReachesTool proves it; if a
-			// future ADK version stops, that test fails loudly.
+			approvalID, _ := args["approval_id"].(string)
+			delete(args, "approval_id")
 			raw, err := json.Marshal(args)
 			if err != nil {
 				return map[string]any{"result": "Error: could not encode arguments: " + err.Error()}, nil
@@ -56,10 +79,37 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 				return map[string]any{"result": "Error: invalid arguments — " + verr.Error() + ". Call the tool again with corrected arguments."}, nil
 			}
 			if t.Mutating {
-				// Mutating tool calls need an audit trail even when the
-				// project-specific tool does not write one itself. Do not
-				// log arguments (they can contain customer PII).
-				slog.Info("adkrunner: mutating tool ran", "tenant", tenantID, "tool", t.Name)
+				turn, ok := approvalTurnFrom(toolCtx)
+				if !ok {
+					return map[string]any{"result": "Error: approval context unavailable; no action was taken."}, nil
+				}
+				if approvalID == "" {
+					id, err := createApproval(toolCtx, turn, t.Name, []byte(norm))
+					if err != nil {
+						slog.Error("adkrunner: approval create failed", "tenant", tenantID, "tool", t.Name, "err", err)
+						return map[string]any{"result": "Error: approval could not be created; no action was taken."}, nil
+					}
+					return map[string]any{
+						"result":      "approval_required",
+						"approval_id": id,
+						"expires_in":  int(approvalTTL.Seconds()),
+						"message":     "A human must approve this action. Retry the same call with approval_id after approval.",
+					}, nil
+				}
+				status, err := consumeApproval(toolCtx, turn, approvalID, t.Name, []byte(norm))
+				if err != nil {
+					slog.Error("adkrunner: approval consume failed", "tenant", tenantID, "tool", t.Name, "err", err)
+					return map[string]any{"result": "Error: approval could not be verified; no action was taken."}, nil
+				}
+				if status != "ok" {
+					return map[string]any{"result": "approval_" + status, "no_action_taken": true}, nil
+				}
+				normBytes, err := withApprovalID([]byte(norm), approvalID)
+				if err != nil {
+					return map[string]any{"result": "Error: approved arguments could not be restored; no action was taken."}, nil
+				}
+				norm = normBytes
+				slog.Info("adkrunner: approved mutating tool ran", "tenant", tenantID, "tool", t.Name, "approval", approvalID[:8])
 			}
 			out := t.Run(toolCtx, tenantID, norm)
 			// Debug only, and guarded: Truncate allocates on every call,

@@ -18,20 +18,55 @@ env:
 
 jobs:
   docker-build:
-    name: docker build
+    name: docker build + supply chain
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
       - name: Build the release image
         run: docker build -t agents-proxy:ci .
+      - name: Build attestable binary
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags='-s -w' -o dist/server ./cmd/server
+      - name: Generate SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.20.0
+        with:
+          path: dist/server
+          format: spdx-json
+          output-file: dist/sbom.spdx.json
+          upload-artifact: true
+          artifact-name: agents-proxy-sbom
+      - name: Trivy image scan
+        # 57a97c7e is the verified safe commit recommended after the
+        # March 2026 trivy-action tag compromise; do not replace it with a tag.
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        with:
+          image-ref: agents-proxy:ci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: 1
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/server
 
   lint-build-test:
     name: lint, build, test
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -50,7 +85,7 @@ jobs:
           --health-timeout 3s
           --health-retries 5
       redis:
-        image: redis:8-alpine
+        image: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
         ports:
           - 6379:6379
         options: >-

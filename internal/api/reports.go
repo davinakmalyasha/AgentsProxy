@@ -1,7 +1,7 @@
 // Chat-generated report downloads (WS2).
 //
 // GET /v1/reports/{token}[.xlsx] streams a chat-built .xlsx. The token
-// IS the auth: 64-hex, tenant-scoped, 30-min TTL in Redis. No session
+// IS the auth: 64-hex, tenant-scoped, 10-minute one-time TTL in Redis. No session
 // needed, so logged-in app users can download from the presented link.
 // Quota keys are never touched here.
 package api
@@ -48,6 +48,7 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", safefile.Attachment(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	http.ServeContent(w, r, filename, time.Now(), bytes.NewReader(data))
 }
@@ -57,8 +58,8 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 // legacy local-disk walk for pre-manifest files. Keeping it out of the
 // request path matters: downloads are bursty (LLM links clicked by many
 // users) and an O(tenants × files) walk on every click is wasted
-// synchronous work. Tickets in Redis expire on their own (30 min); this
-// only reclaims objects.
+// synchronous work. Tickets in Redis expire on their own (10 min) and are
+// consumed on first use; this only reclaims objects.
 func (h *Reports) StartSweeper(stop <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()

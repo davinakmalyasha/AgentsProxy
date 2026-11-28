@@ -60,6 +60,7 @@ func (c *Config) ValidateServerSecrets() error {
 	}{
 		{"ADMIN_API_KEY", c.AdminAPIKey},
 		{"JWT_SECRET", c.AgencyJWTSecret},
+		{"MFA_ENCRYPTION_KEY", c.MFAEncryptionKey},
 		{"REPORT_WORKER_TOKEN", c.ReportWorkerToken},
 		{"LLM_API_KEY", c.LLMAPIKey},
 		{"SUPABASE_STORAGE_KEY", c.SupabaseStorageKey},
@@ -114,6 +115,9 @@ func (c *Config) ValidateServerSecrets() error {
 	vercelEnv := strings.ToLower(strings.TrimSpace(os.Getenv("VERCEL_ENV")))
 	if c.Env != "development" && vercel != "" && vercelEnv == "" {
 		return fmt.Errorf("VERCEL is set without VERCEL_ENV; refusing to trust X-Forwarded-For from an unverifiable edge")
+	}
+	if c.AllowInsecureDB && vercel != "" {
+		return fmt.Errorf("ALLOW_INSECURE_DB is for the local docker-compose stack only; a Vercel deployment must use TLS database DSNs")
 	}
 	if c.AllowInsecureRedis && vercel != "" {
 		return fmt.Errorf("ALLOW_INSECURE_REDIS is for the local docker-compose stack only; a Vercel deployment must use rediss://")

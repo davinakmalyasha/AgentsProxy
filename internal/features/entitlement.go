@@ -64,8 +64,7 @@ type ClientEntitlement struct {
 func LoadClientEntitlements(ctx context.Context, pool *pgxpool.Pool) ([]ClientEntitlement, error) {
 	rows, err := pool.Query(ctx,
 		`SELECT tenant_id, db_schema, vertical, features, status
-		   FROM public.clients
-		  ORDER BY tenant_id`)
+		   FROM private.tenant_registry()`)
 	if err != nil {
 		return nil, err
 	}

@@ -6,9 +6,9 @@
 # missing files, schema/client mismatch, duplicate project schemas, or a
 # project table without ENABLE+FORCE RLS.
 #
-# Uses the same admin DSN as db-migrate because the inspection reads both
-# ledgers. It is read-only by construction, so it does not need the manual
-# production gate; move the secret to the environment if you prefer.
+# Uses a read-only schema_reader credential. It reads the ledgers and the
+# registry; it cannot DDL, write a ledger, or bypass RLS. Move it to the
+# production environment with the deploy credentials.
 name: schema-check
 
 on:
@@ -41,9 +41,9 @@ jobs:
         env:
           ENV: production
           EXPECTED_DB_REF: ${{ vars.PROD_DB_REF }}
-          DATABASE_URL: ${{ secrets.PROD_DATABASE_ADMIN_URL }}
-          DATABASE_ADMIN_URL: ${{ secrets.PROD_DATABASE_ADMIN_URL }}
+          DATABASE_URL: ${{ secrets.PROD_SCHEMA_READER_URL }}
+          DATABASE_ADMIN_URL: ${{ secrets.PROD_SCHEMA_READER_URL }}
         run: |
           set -euo pipefail
-          test -n "$DATABASE_ADMIN_URL" || { echo "PROD_DATABASE_ADMIN_URL is not set"; exit 1; }
+          test -n "$DATABASE_ADMIN_URL" || { echo "PROD_SCHEMA_READER_URL is not set"; exit 1; }
           go run ./cmd/migrate check

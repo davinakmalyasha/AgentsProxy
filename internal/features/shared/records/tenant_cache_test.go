@@ -10,11 +10,13 @@ import (
 
 // fakeQuerier returns one canned tenant row and counts DB lookups.
 type fakeQuerier struct {
-	calls    int
-	schema   string
-	vertical string
-	features []string
-	err      error
+	calls              int
+	clientID           string
+	monthlyQuotaTokens int
+	schema             string
+	vertical           string
+	features           []string
+	err                error
 }
 
 func (f *fakeQuerier) QueryRow(context.Context, string, ...any) pgx.Row {
@@ -28,9 +30,11 @@ func (r fakeTenantRow) Scan(dest ...any) error {
 	if r.f.err != nil {
 		return r.f.err
 	}
-	*dest[0].(*string) = r.f.schema
-	*dest[1].(*string) = r.f.vertical
-	*dest[2].(*[]string) = r.f.features
+	*dest[0].(*string) = r.f.clientID
+	*dest[1].(*int) = r.f.monthlyQuotaTokens
+	*dest[2].(*string) = r.f.schema
+	*dest[3].(*string) = r.f.vertical
+	*dest[4].(*[]string) = r.f.features
 	return nil
 }
 
@@ -38,7 +42,7 @@ func TestTenantInfoL1CachesAndEvicts(t *testing.T) {
 	ResetTenantInfoCacheForTest()
 	t.Cleanup(ResetTenantInfoCacheForTest)
 
-	q := &fakeQuerier{schema: "project_centrum", vertical: "sports", features: []string{"records"}}
+	q := &fakeQuerier{clientID: "client-l1", monthlyQuotaTokens: 1000, schema: "project_centrum", vertical: "sports", features: []string{"records"}}
 	const tenant = "l1-test"
 
 	first, err := CheckTenantInfoCached(context.Background(), nil, q, tenant)

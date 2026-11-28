@@ -15,8 +15,9 @@ import (
 
 // VerifyRuntimeRole rejects a runtime connection made by a role that can
 // bypass row-level security, and returns the role name for the boot log.
-// The admin/migration pool is deliberately exempt: DDL and the agency plane
-// use it (until their own roles land).
+// It is used for DATABASE_URL, PLATFORM_DATABASE_URL and
+// AGENCY_DATABASE_URL. The migration credential is deliberately separate
+// and is never passed here.
 func VerifyRuntimeRole(ctx context.Context, pool *Pool) (string, error) {
 	var (
 		user   string
@@ -31,7 +32,7 @@ func VerifyRuntimeRole(ctx context.Context, pool *Pool) (string, error) {
 		return "", fmt.Errorf("read runtime role: %w", err)
 	}
 	if super || bypass {
-		return user, fmt.Errorf("DATABASE_URL must use a NOBYPASSRLS role; connected as %q (superuser=%t bypassrls=%t)", user, super, bypass)
+		return user, fmt.Errorf("runtime DSN must use a NOBYPASSRLS role; connected as %q (superuser=%t bypassrls=%t)", user, super, bypass)
 	}
 	return user, nil
 }

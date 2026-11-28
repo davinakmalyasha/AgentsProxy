@@ -128,57 +128,92 @@ func main() {
 	phase("db_pool", poolStart)
 	slog.Info("db connected")
 
-	// Migrations use a separate admin connection (default = same DSN).
-	// Production (Supabase) uses postgres user for DDL; the runtime
-	// pooler user is non-superuser so RLS enforces.
-	adminDSN := cfg.DatabaseAdminURL
-	if adminDSN == "" {
-		adminDSN = cfg.DatabaseURL
-	}
-	// Sized deliberately small: this pool talks to DIRECT 5432 in session
-	// mode, where Supabase caps sessions (pool_size 15). The old default
-	// (Min 2 / Max 20) parked idle sessions per instance and cold-start
-	// storms exhausted the cap with EMAXCONNSESSION. Min 0 parks nothing;
-	// Max 3 bounds migrate + admin endpoints + one worker. Idle sessions
-	// close after a minute so cold-start instances stop counting against
-	// the cap almost immediately.
-	adminStart := time.Now()
-	adminPool, err := db.NewPoolWithOptions(bootCtx, adminDSN, db.NewPoolOptions{
-		MinConns:        cfg.DBAdminPoolMin,
-		MaxConns:        cfg.DBAdminPoolMax,
-		MaxConnIdleTime: time.Minute,
-		ApplicationName: "agentsproxy/" + cfg.Env + "-admin",
-	})
-	if err != nil {
-		slog.Error("db admin connect", "err", err)
-		os.Exit(1)
-	}
-	defer adminPool.Close()
-	phase("admin_pool", adminStart)
-	// Migrations are a deploy step on serverless: every cold start
-	// replaying the ledger inside an advisory lock costs 150ms+ and
-	// serializes parallel boots. Vercel sets RUN_MIGRATIONS=false;
-	// long-running hosts keep the default true.
+	// Migrations are a deploy step, never a serving path. When boot
+	// migrations are enabled (local/long-lived hosts), open the admin DSN
+	// for exactly the migration call and close it before the router is
+	// built. cmd/server never serves a request on DATABASE_ADMIN_URL.
 	if cfg.RunMigrations {
+		adminDSN := cfg.DatabaseAdminURL
+		if adminDSN == "" {
+			adminDSN = cfg.DatabaseURL
+		}
+		adminStart := time.Now()
+		adminPool, err := db.NewPoolWithOptions(bootCtx, adminDSN, db.NewPoolOptions{
+			MinConns:        cfg.DBAdminPoolMin,
+			MaxConns:        cfg.DBAdminPoolMax,
+			MaxConnIdleTime: time.Minute,
+			ApplicationName: "agentsproxy/" + cfg.Env + "-migrate",
+		})
+		if err != nil {
+			slog.Error("db admin connect", "err", err)
+			os.Exit(1)
+		}
 		if err := db.MigrateAll(bootCtx, adminPool); err != nil {
+			adminPool.Close()
 			slog.Error("migrate", "err", err)
 			os.Exit(1)
 		}
+		adminPool.Close()
+		phase("migrations", adminStart)
 		slog.Info("migrations applied")
 	} else {
 		slog.Info("migrations skipped (RUN_MIGRATIONS=false; run as a deploy step)")
 	}
 
+	// platform_admin serves /v1/admin, tenant health, the report worker
+	// RPCs and maintenance. It is NOBYPASSRLS: it cannot read tenant
+	// tables it has no policy for, and it is not the migration credential.
+	platformStart := time.Now()
+	platformPool, err := db.NewPoolWithOptions(bootCtx, cfg.PlatformDatabaseURL, db.NewPoolOptions{
+		MinConns:          cfg.DBAdminPoolMin,
+		MaxConns:          cfg.DBAdminPoolMax,
+		MaxConnIdleTime:   time.Minute,
+		UseSimpleProtocol: cfg.DBSimpleProtocol,
+		ApplicationName:   "agentsproxy/" + cfg.Env + "-platform",
+	})
+	if err != nil {
+		slog.Error("db platform connect", "err", err)
+		os.Exit(1)
+	}
+	defer platformPool.Close()
+	phase("platform_pool", platformStart)
+
+	// agency_runtime owns the DFD agency tables and nothing else. 082
+	// revoked those grants from app_runtime deliberately; this pool is the
+	// only place the agency plane runs SQL.
+	agencyStart := time.Now()
+	agencyPool, err := db.NewPoolWithOptions(bootCtx, cfg.AgencyDatabaseURL, db.NewPoolOptions{
+		MinConns:          cfg.DBPoolMin,
+		MaxConns:          cfg.DBPoolMax,
+		UseSimpleProtocol: cfg.DBSimpleProtocol,
+		ApplicationName:   "agentsproxy/" + cfg.Env + "-agency",
+	})
+	if err != nil {
+		slog.Error("db agency connect", "err", err)
+		os.Exit(1)
+	}
+	defer agencyPool.Close()
+	phase("agency_pool", agencyStart)
+
 	// Production must not run tenant traffic as a role that can bypass
 	// RLS. This runs after migrations (so a virgin self-hosted database
-	// has app_runtime) but before Redis, the router, or any request.
+	// has the roles) but before Redis, the router, or any request.
 	if cfg.Env == "production" || cfg.Env == "staging" {
-		role, err := db.VerifyRuntimeRole(bootCtx, pool)
-		if err != nil {
-			slog.Error("runtime role check", "err", err)
-			os.Exit(1)
+		for _, p := range []struct {
+			name string
+			pool *pgxpool.Pool
+		}{
+			{"DATABASE_URL", pool},
+			{"PLATFORM_DATABASE_URL", platformPool},
+			{"AGENCY_DATABASE_URL", agencyPool},
+		} {
+			role, err := db.VerifyRuntimeRole(bootCtx, p.pool)
+			if err != nil {
+				slog.Error("runtime role check", "dsn", p.name, "err", err)
+				os.Exit(1)
+			}
+			slog.Info("runtime role verified", "dsn", p.name, "role", role)
 		}
-		slog.Info("runtime role verified", "role", role)
 	}
 
 	rdb, err := redisx.NewClient(bootCtx, cfg.RedisURL)
@@ -212,7 +247,7 @@ func main() {
 	// Trust boundary for forwarding headers, from config (not a hidden
 	// os.Getenv): on Vercel this must list the egress ranges or every
 	// client buckets as one IP.
-	requestip.ConfigureTrustedProxies(cfg.TrustedProxyCIDRs)
+	requestip.ConfigureTrustedProxiesWithMode(cfg.TrustedProxyCIDRs, cfg.TrustedProxyMode)
 
 	// Per-tenant agent configuration, collected not thrown: each tenant
 	// validates independently. A bad tenant is quarantined (fenced with
@@ -269,7 +304,7 @@ func main() {
 	})
 	bootGroup.Go(func() error {
 		start := time.Now()
-		bad, err := features.AuditProjectEntitlements(bootCtx, pool, projects, badTenants)
+		bad, err := features.AuditProjectEntitlements(bootCtx, platformPool, projects, badTenants)
 		if err != nil {
 			return fmt.Errorf("tenant entitlement audit: %w", err)
 		}
@@ -335,6 +370,7 @@ func main() {
 	}
 	adkRunner, err := adkrunner.New(adkrunner.Config{
 		Pool:      pool,
+		RDB:       rdb,
 		Projects:  projects,
 		BaseURL:   cfg.LLMBaseURL,
 		APIKey:    cfg.LLMAPIKey,
@@ -354,10 +390,10 @@ func main() {
 	// a job survives a serverless invocation being destroyed
 	// mid-request.
 	//
-	// Enqueue goes through adminPool: the call happens after the
-	// booking transaction is built but before it commits, so there is no
-	// app.tenant_id GUC set, and notify_jobs is FORCE RLS.
-	notifyQ := notify.New(adminPool)
+	// Enqueue/drain run through delivery_worker definers (migration 101),
+	// so the queue no longer needs the admin pool: notify_jobs stays
+	// FORCE RLS and app_runtime holds no table grant.
+	notifyQ := notify.New(pool)
 	if cfg.BackgroundTickers {
 		notifyQ.Start(notify.WaMeSender{})
 	} else {
@@ -388,13 +424,13 @@ func main() {
 	var reminderSend reminder.SendFunc
 	if cfg.VAPIDPublicKey != "" && cfg.VAPIDPrivateKey != "" {
 		reminderSend = (&reminder.PushSender{
-			Pool: adminPool, VAPIDPublic: cfg.VAPIDPublicKey,
+			Pool: pool, VAPIDPublic: cfg.VAPIDPublicKey,
 			VAPIDPrivate: cfg.VAPIDPrivateKey, Subject: cfg.VAPIDSubject,
 		}).Send
 	} else {
 		slog.Info("reminder push sender disabled (no VAPID keys); preserving pending rows")
 	}
-	remSched := reminder.New(adminPool, reminderSend)
+	remSched := reminder.New(pool, reminderSend)
 	if cfg.BackgroundTickers {
 		remSched.Start()
 	} else {
@@ -409,7 +445,7 @@ func main() {
 	if cfg.AgencyJWTSecret != "" && cfg.BackgroundTickers {
 		agencyNotify := agencynotify.New(slog.Default(), cfg.AgencyWhatsapp)
 		agencyTelegram := agencynotify.NewTelegram(slog.Default(), "", "")
-		agencyWorker := agencyworker.New(slog.Default(), adminPool, agencyNotify, agencyTelegram, cfg.AgencyWhatsapp, agencyworker.BackupConfig{})
+		agencyWorker := agencyworker.New(slog.Default(), agencyPool, agencyNotify, agencyTelegram, cfg.AgencyWhatsapp, agencyworker.BackupConfig{})
 		agencyCtx, agencyCancel := context.WithCancel(context.Background())
 		defer agencyCancel()
 		go agencyWorker.Run(agencyCtx)
@@ -421,6 +457,10 @@ func main() {
 	authH.LoginRatePerMinute = cfg.LoginRateLimitPerMinute
 	authH.LoginLockoutFailures = cfg.LoginLockoutFailures
 	authH.LoginLockout = time.Duration(cfg.LoginLockoutMinutes) * time.Minute
+	if err := authH.ConfigureMFA(cfg.MFAEncryptionKey, cfg.RequireOwnerMFA); err != nil {
+		slog.Error("mfa config", "err", err)
+		os.Exit(1)
+	}
 
 	router := api.NewRouter(api.Deps{
 		Cfg:            cfg,
@@ -431,7 +471,8 @@ func main() {
 		ADK:            adkRunner,
 		Auth:           authH,
 		Version:        Version,
-		AdminPool:      adminPool,
+		PlatformPool:   platformPool,
+		AgencyPool:     agencyPool,
 		Origins:        origins,
 		ProjectConfigs: projectCfgs,
 		BadProjects:    badProjects,
@@ -451,50 +492,25 @@ func main() {
 		slog.Info("report sweeper disabled; Supabase owns reclaim")
 	}
 
-	// Retention janitor: expired sessions + old sent/dead reminders
-	// (migration 027). Hourly, best-effort, on the admin pool (sees all
-	// tenants; the deletes are by status/timestamp, not tenant-scoped).
-	// Same gate: without it the janitor fires once per cold start on
-	// serverless and then never ticks.
+	// Retention janitor. The actual deletes live in
+	// private.maintenance_tick() (migration 101), owned by
+	// maintenance_owner: platform_admin can run the fixed-cutoff purge but
+	// cannot DELETE audit history directly. Hourly, best-effort. The same
+	// gate as every loop: without it the janitor fires once per cold start
+	// on serverless and then never ticks (pg_cron owns retention there).
 	janitorStop := make(chan struct{})
 	if cfg.BackgroundTickers {
 		go func() {
 			t := time.NewTicker(time.Hour)
 			defer t.Stop()
 			runJanitor := func() {
-				cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+				cctx, ccancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer ccancel()
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.staff_sessions WHERE expires_at < now() - interval '7 days'`); err != nil {
-					slog.Warn("janitor sessions", "err", err)
+				if _, err := platformPool.Exec(cctx, `SELECT private.maintenance_tick()`); err != nil {
+					slog.Warn("janitor maintenance tick", "err", err)
 				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM agent_reminders WHERE status='sent' AND created_at < now() - interval '90 days'`); err != nil {
-					slog.Warn("janitor sent reminders", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM agent_reminders WHERE status='dead' AND created_at < now() - interval '30 days'`); err != nil {
-					slog.Warn("janitor dead reminders", "err", err)
-				}
-				// Audit ledgers: 365 days. The admin trigger permits
-				// DELETE only for the postgres owner (this pool).
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.admin_audit_log WHERE occurred_at < now() - interval '365 days'`); err != nil {
-					slog.Warn("janitor admin audit", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.auth_audit_log WHERE occurred_at < now() - interval '365 days'`); err != nil {
-					slog.Warn("janitor auth audit", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.login_otps WHERE expires_at < now() - interval '1 day'`); err != nil {
-					slog.Warn("janitor login otps", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.signup_requests WHERE (consumed_at IS NOT NULL OR expires_at < now()) AND created_at < now() - interval '1 day'`); err != nil {
-					slog.Warn("janitor signup requests", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.webhook_deliveries WHERE created_at < now() - interval '90 days'`); err != nil {
-					slog.Warn("janitor webhook deliveries", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.agent_events WHERE processed_at IS NOT NULL AND processed_at < now() - interval '90 days'`); err != nil {
-					slog.Warn("janitor agent events", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.report_jobs WHERE expires_at IS NOT NULL AND expires_at < now() - interval '7 days'`); err != nil {
-					slog.Warn("janitor report jobs", "err", err)
+				if _, err := platformPool.Exec(cctx, `SELECT private.agent_approval_retention()`); err != nil {
+					slog.Warn("janitor approval retention", "err", err)
 				}
 			}
 			safe.Run("janitor", runJanitor)

@@ -4,7 +4,7 @@
 
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -26,7 +26,7 @@ services:
       retries: 5
 
   redis:
-    image: redis:8-alpine
+    image: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
     # No RDB/AOF in the local stack: the snapshot wrote token hashes and
     # report tickets to dump.rdb, which then travelled with the repo.
     command: ["redis-server", "--io-threads", "8", "--maxmemory", "75%", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
@@ -47,9 +47,11 @@ services:
       PORT: "8080"
       ENV: production
       DATABASE_URL: postgres://app_runtime@postgres:5432/agents_proxy?sslmode=disable
+      PLATFORM_DATABASE_URL: postgres://platform_admin@postgres:5432/agents_proxy?sslmode=disable
+      AGENCY_DATABASE_URL: postgres://agency_runtime@postgres:5432/agents_proxy?sslmode=disable
       DATABASE_ADMIN_URL: postgres://postgres:postgres@postgres:5432/agents_proxy?sslmode=disable
-      # Both DSNs use the compose service host; the identity guard
-      # compares the hostname when no Supabase ref exists.
+      # All DSNs use the compose service host; the identity guard compares
+      # the hostname when no Supabase ref exists.
       EXPECTED_DB_REF: postgres
       # Long-running host: boot migrations are intentional here.
       RUN_MIGRATIONS: "true"
@@ -57,8 +59,10 @@ services:
       # Loopback-only compose stack: plain redis on a private docker
       # network. Never set this on a reachable host.
       ALLOW_INSECURE_REDIS: "true"
+      ALLOW_INSECURE_DB: "true"
       # Direct connections: no proxy headers are trusted.
       TRUSTED_PROXY_CIDRS: "127.0.0.1/32,::1/128"
+      TRUSTED_PROXY_MODE: "overwrite"
       LLM_BASE_URL: ${LLM_BASE_URL}
       LLM_API_KEY: ${LLM_API_KEY}
       LLM_MODEL: ${LLM_MODEL:-deepseek-chat}

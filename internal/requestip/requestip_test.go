@@ -51,6 +51,38 @@ func TestClientIPSpoofIgnored(t *testing.T) {
 	}
 }
 
+func TestClientIPOverwritePrefersXFFOverRealIP(t *testing.T) {
+	t.Setenv("VERCEL", "")
+	ConfigureTrustedProxiesWithMode([]string{"10.0.0.0/8"}, "overwrite")
+	t.Cleanup(func() { ConfigureTrustedProxies(nil) })
+	r := req("10.1.2.3:443", "1.2.3.4", "203.0.113.10")
+	if got := ClientIP(r); got != "203.0.113.10" {
+		t.Fatalf("ClientIP = %q, want XFF-owned client", got)
+	}
+}
+
+func TestClientIPAppendSkipsTrustedHops(t *testing.T) {
+	t.Setenv("VERCEL", "")
+	ConfigureTrustedProxiesWithMode([]string{"10.0.0.0/8"}, "append")
+	t.Cleanup(func() { ConfigureTrustedProxies(nil) })
+	// Leftmost 198.51.100.1 is client-supplied spoof. The real client is
+	// 203.0.113.11; 10.0.0.2 is the trusted proxy that appended the peer.
+	r := req("10.0.0.2:443", "1.2.3.4", "198.51.100.1, 203.0.113.11, 10.0.0.2")
+	if got := ClientIP(r); got != "203.0.113.11" {
+		t.Fatalf("ClientIP = %q, want first untrusted hop from the right", got)
+	}
+}
+
+func TestClientIPAppendIgnoresRealIP(t *testing.T) {
+	t.Setenv("VERCEL", "")
+	ConfigureTrustedProxiesWithMode([]string{"10.0.0.0/8"}, "append")
+	t.Cleanup(func() { ConfigureTrustedProxies(nil) })
+	r := req("10.0.0.2:443", "1.2.3.4", "203.0.113.12, 10.0.0.2")
+	if got := ClientIP(r); got != "203.0.113.12" {
+		t.Fatalf("ClientIP = %q, want XFF client", got)
+	}
+}
+
 func TestRateKeyCanonicalizesIPv6(t *testing.T) {
 	cases := map[string]string{
 		"2001:db8::1":        "2001:db8::/64",

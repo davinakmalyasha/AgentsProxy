@@ -114,7 +114,10 @@ Add separate entries instead.
 | `ENV` | `staging` |
 | `ALLOW_REMOTE_DB` | `true` |
 | `DATABASE_URL` | staging `app_runtime` pooler, port `6543`, `?pgbouncer=true` |
-| `DATABASE_ADMIN_URL` | staging `postgres` direct, port `5432` |
+| `PLATFORM_DATABASE_URL` | staging `platform_admin` pooler, port `6543` |
+| `AGENCY_DATABASE_URL` | staging `agency_runtime` pooler, port `6543` |
+| `DATABASE_ADMIN_URL` | staging `postgres` direct, port `5432`; migration CLI only |
+| `TRUSTED_PROXY_MODE` | `overwrite` (or `append` for an appending proxy) |
 | `EXPECTED_DB_REF` | staging Supabase project ref (blocks a copied production DSN) |
 | `DB_USE_SIMPLE_PROTOCOL` | `true` |
 | `DB_POOL_MIN` / `DB_POOL_MAX` | `0` / `2` |

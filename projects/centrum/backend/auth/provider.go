@@ -51,7 +51,7 @@ func (p *Provider) Authenticate(ctx context.Context, tenantID, email string) (au
 		}
 		return tx.QueryRow(ctx,
 			`SELECT id::text, db_schema, vertical, features
-			   FROM public.clients WHERE tenant_id = $1`, tenantID).
+			   FROM private.tenant_lookup($1)`, tenantID).
 			Scan(&c.User.ClientID, &c.User.DBSchema, &c.User.Vertical,
 				&c.User.Features)
 	})
@@ -82,7 +82,7 @@ func (p *Provider) Profile(ctx context.Context, tenantID, userID string) (authap
 		}
 		return tx.QueryRow(ctx,
 			`SELECT id::text, db_schema, vertical, features
-			   FROM public.clients WHERE tenant_id = $1`, tenantID).
+			   FROM private.tenant_lookup($1)`, tenantID).
 			Scan(&u.ClientID, &u.DBSchema, &u.Vertical, &u.Features)
 	})
 	if errors.Is(err, pgx.ErrNoRows) ||
@@ -145,7 +145,7 @@ func (p *Provider) Register(ctx context.Context, tenantID string, in authapi.Reg
 		}
 		return tx.QueryRow(ctx,
 			`SELECT id::text, db_schema, vertical, features
-			   FROM public.clients WHERE tenant_id = $1`, tenantID).
+			   FROM private.tenant_lookup($1)`, tenantID).
 			Scan(&u.ClientID, &u.DBSchema, &u.Vertical, &u.Features)
 	})
 	if isUniqueViolation(err) {

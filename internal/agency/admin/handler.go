@@ -37,6 +37,12 @@ func NewHandler(store *Store, docStore *docs.Store, pool *pgxpool.Pool, logger *
 // RegisterRoutes mounts admin chi routes (mounted under /api/v1).
 // Cookie auth + role enforcement is applied by the caller via guard.
 func (h *Handler) RegisterRoutes(r chi.Router, guard func(http.Handler) http.Handler) {
+	// Machine API keys (SUPERADMIN, plaintext shown once).
+	r.With(guard).Get("/api-keys", h.listAPIKeys)
+	r.With(guard).Post("/api-keys", h.createAPIKey)
+	r.With(guard).Post("/api-keys/{id}/rotate", h.rotateAPIKey)
+	r.With(guard).Delete("/api-keys/{id}", h.revokeAPIKey)
+
 	// Users
 	r.With(guard).Get("/users", h.listUsers)
 	r.With(guard).Method("GET", "/users/{id}", http.HandlerFunc(h.getUser))

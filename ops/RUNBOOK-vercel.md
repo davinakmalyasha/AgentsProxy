@@ -40,17 +40,21 @@ Set in the dashboard, never in git.
 | `ENV` | `production` | Strict enum; production tightens CORS and rejects a wildcard origin. |
 | `RUN_MIGRATIONS` | `false` | **Must be false on Vercel.** Preview and production refuse to boot with it true. Production DDL runs through the manual `db-migrate` workflow. |
 | `DATABASE_URL` | Supavisor **6543** TX pooler | Transaction mode. Add `?pgbouncer=true`. Must connect as `app_runtime`; a superuser or BYPASSRLS role fails the boot check. |
+| `PLATFORM_DATABASE_URL` | Supavisor **6543**, `platform_admin` | NOBYPASSRLS admin/worker plane; required outside development. |
+| `AGENCY_DATABASE_URL` | Supavisor **6543**, `agency_runtime` | NOBYPASSRLS agency plane; required outside development. |
+| `DATABASE_ADMIN_URL` | unset on Vercel | Deploy-step credential only. The server opens it only when `RUN_MIGRATIONS=true`, which Vercel forbids. |
 | `DB_USE_SIMPLE_PROTOCOL` | `true` | 6543 is pgbouncer; no extended-query prepared statements. Required. |
 | `DB_POOL_MIN` | `0` | No warm connections — there is no long-lived process |
 | `DB_POOL_MAX` | `2` | **Per instance.** The default of 20 would let 20 concurrent lambdas open 400 connections into Supabase |
-| `TRUSTED_PROXY_CIDRS` | unset | Vercel overwrites `X-Forwarded-For`; `internal/api/clientip.go` trusts it when `VERCEL=1`, so per-visitor rate-limit buckets work without a CIDR list. Set this only for a self-managed proxy in front of a non-Vercel deploy. |
+| `TRUSTED_PROXY_CIDRS` | unset | Vercel overwrites `X-Forwarded-For` at its edge. Set only for a self-managed proxy in front of a non-Vercel deploy. |
+| `TRUSTED_PROXY_MODE` | `overwrite` | Explicit topology. Use `append` only for a proxy that appends the peer to XFF. |
 | `ALLOW_ORIGINS` | optional fallback only | CORS is normally DB-backed through `frontend_origins` + `origin_suffix_rules`. Keep this only as an emergency/debug fallback; `*` in prod defeats the `ENV=production` tightening. |
 | `ALLOW_REMOTE_DB` | unset | Staging only. Production is remote by definition; Preview carries no database at all. |
-| `DATABASE_ADMIN_URL` | direct **5432**, superuser | Admin endpoints (and `cmd/migrate`). Required when `ENV=production`. |
-| `EXPECTED_DB_REF` | production Supabase ref | Pins both DSNs to this project. A copied staging DSN fails boot. |
+| `EXPECTED_DB_REF` | production Supabase ref | Pins runtime, platform, agency and admin DSNs to this project. A copied staging DSN fails boot. |
 | `REDIS_URL` | `rediss://…` **in ap-southeast-1 (Singapore)** | Cache, quota, rate limits — every request pays 1–3 sequential Redis round trips, so a cross-region Upstash adds 100–500ms per request. Same-region (`sin1` ↔ ap-southeast-1) keeps them at ~1–2ms. |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | as `.env` | |
 | `ADMIN_API_KEY` | 64 hex chars | |
+| `MFA_ENCRYPTION_KEY` / `REQUIRE_OWNER_MFA` | base64 32-byte key / false initially | Deploy the key, let owners enroll, then enforce. Losing the key requires re-enrollment. |
 | `REPORT_WORKER_TOKEN` | 64 hex chars | Enables the deferred report worker endpoint (`POST /v1/internal/report-jobs/build`, migration 064). Must match the Supabase Vault secret `report_worker_token` used by the `report-jobs-tick` cron. Empty disables the endpoint (503). |
 | `SENTRY_DSN` | optional | Empty disables Sentry entirely |
 
@@ -128,7 +132,7 @@ Supabase-side delivery are required rather than optional.
 | Supabase pg_cron | `reaper-tick` | `*/5` | hands back orphaned claims (older than 10 min) |
 | Supabase pg_cron | `retention-tick` | `17 20` (03:17 WIB) | batched deletes: sessions 7d, sent reminders 90d, dead 30d, usage 400d, archived notify 14d, events 180d, report backstop |
 | Supabase pg_cron | `report-jobs-tick` | `* * * * *` | deferred report builds (064): probe-first (two indexed probes, no writes when idle), reaps stale `working` jobs, then posts ONE build to the backend worker. No-op until the Vault secrets `report_worker_url` + `report_worker_token` exist (see `ops/schedule-report-jobs.sql`). |
-| GitHub Actions | `backup.yml` | `0 18,0,6,12` (01/07/13/19 WIB) | pg_dump of `public`+`private`+`project_*` → artifact (30d) → restore-smoke into postgres:17 |
+| GitHub Actions | `backup.yml` | `0 */2` + `30 */2` | pg_dump → age encryption → S3 offsite + encrypted 7-day artifact → restore-smoke into postgres:17 |
 | GitHub Actions | `smoke.yml` | `*/30` | backend `/healthz`, Centrum API, DFD catalog (3 attempts each) |
 | GitHub Actions | `schema-check.yml` | `17 2` (09:17 WIB) | read-only `migrate check` against production |
 | GitHub Actions | `security.yml` | Mondays 06:17 | govulncheck + gitleaks |
@@ -153,13 +157,13 @@ Supabase-side delivery are required rather than optional.
   off-platform copy. RPO is up to 2 hours when the scheduler runs; GitHub
   schedules are best-effort. Supabase PITR (7-day retention) is available as
   a $100/month add-on but is not enabled.
-- Verify: `gh run list --workflow backup.yml --limit 3`, then download
-  `db-backup` and restore into a scratch database:
-  `psql <scratch> -f scripts/restore-roles.sql`, then
-  `gunzip -c *.sql.gz | psql <scratch> -v ON_ERROR_STOP=1`. The dump includes
-  ownership and ACLs; the roles must exist first. The smoke job does exactly
-  this on every run, connects as `app_runtime`, and asserts non-zero
-  `clients` and `project_centrum.sports_facilities` rows.
+- Verify: `gh run list --workflow backup.yml --limit 3`, then follow
+  `ops/BACKUP.md`. The workflow downloads the encrypted S3 object, verifies its
+  checksum, decrypts it with the environment-held age identity, restores into
+  a scratch database and deletes the plaintext. Never download a plaintext
+  GitHub artifact; only `db-backup-encrypted` is retained. The smoke job also
+  connects as `app_runtime` and asserts non-zero `private.tenant_lookup` and
+  `project_centrum.sports_facilities` rows.
 - Scheduled workflows are best-effort. `smoke.yml` now fails when the latest
   successful backup is more than four hours old, so missed dumps are visible.
   Enable Supabase PITR or an external scheduler if a guaranteed sub-2-hour

@@ -21,7 +21,7 @@
 //
 // DONE: Vercel/Supabase split / STANDARDS A, E
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import postgres from "npm:postgres";
+import postgres from "npm:postgres@3.4.7";
 
 /** Mirrors notify.maxAttempts (internal/notify/queue.go). */
 const MAX_ATTEMPTS = 3;

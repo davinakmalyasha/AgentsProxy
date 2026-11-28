@@ -12,7 +12,8 @@
 # back and verifies it.
 #
 # Secrets (GitHub `production` environment):
-#   PROD_DATABASE_ADMIN_URL, VERCEL_TOKEN
+#   PROD_SCHEMA_READER_URL, VERCEL_TOKEN
+# The write-capable PROD_DATABASE_ADMIN_URL belongs only to db-migrate.
 # Optional:
 #   VERCEL_AUTOMATION_BYPASS_SECRET — for deployment-protection on staged URLs
 # Variables:
@@ -83,14 +84,14 @@ jobs:
         env:
           ENV: production
           EXPECTED_DB_REF: ${{ vars.PROD_DB_REF }}
-          DATABASE_URL: ${{ secrets.PROD_DATABASE_ADMIN_URL }}
-          DATABASE_ADMIN_URL: ${{ secrets.PROD_DATABASE_ADMIN_URL }}
+          DATABASE_URL: ${{ secrets.PROD_SCHEMA_READER_URL }}
+          DATABASE_ADMIN_URL: ${{ secrets.PROD_SCHEMA_READER_URL }}
           ALLOW_ORIGINS: https://dfdagency.vercel.app
           LLM_API_KEY: deploy-unused
           ADMIN_API_KEY: deploy-unused
         run: |
           set -euo pipefail
-          test -n "$DATABASE_ADMIN_URL" || { echo "PROD_DATABASE_ADMIN_URL is not set"; exit 1; }
+          test -n "$DATABASE_ADMIN_URL" || { echo "PROD_SCHEMA_READER_URL is not set"; exit 1; }
           go run ./cmd/migrate check
 
   deploy:
@@ -112,10 +113,8 @@ jobs:
           go-version: "1.27"
           cache: true
 
-      - name: Install Vercel CLI
-        run: |
-          npm install --global vercel@66.6.0
-          vercel --version
+      - name: Install Vercel CLI (checksum-pinned)
+        run: bash scripts/install-vercel-cli.sh
 
       - name: Build production artifact
         env:

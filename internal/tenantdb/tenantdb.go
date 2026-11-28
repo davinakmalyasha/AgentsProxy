@@ -120,7 +120,7 @@ func WithActiveTx(ctx context.Context, pool *pgxpool.Pool, tenantID string, fn f
 // public fallback.
 func Lookup(ctx context.Context, pool *pgxpool.Pool, tenantID string) (schema, status string, err error) {
 	err = pool.QueryRow(ctx,
-		`SELECT db_schema, status FROM public.clients WHERE tenant_id = $1`,
+		`SELECT db_schema, status FROM private.tenant_lookup($1)`,
 		tenantID).Scan(&schema, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", ErrUnknownTenant
@@ -252,7 +252,7 @@ func withSchemaTxOnce(ctx context.Context, pool *pgxpool.Pool, tenantID, schema 
 	if err := tx.QueryRow(ctx,
 		`SELECT set_config('app.tenant_id', $1, true),
 		        set_config('search_path', $2, true),
-		        COALESCE((SELECT status FROM public.clients WHERE tenant_id = $1), '')`,
+		        COALESCE((SELECT status FROM private.tenant_lookup($1)), '')`,
 		tenantID, schema).Scan(&setTenant, &setSchema, &status); err != nil {
 		_ = tx.Rollback(ctx)
 		return fmt.Errorf("set tenant context: %w", err)

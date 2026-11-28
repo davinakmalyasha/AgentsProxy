@@ -2,7 +2,7 @@
 //
 // Flow: owner asks in the app → export_report_excel Tool builds a .xlsx
 // under durable report storage → mints a 32-byte download token in Redis
-// (30 min TTL, tenant-scoped) → returns an
+// (10 min one-time TTL, tenant-scoped) → returns an
 // "XLSX:/v1/reports/{token}.xlsx" marker the LLM presents as a link.
 //
 // DONE: WS2 (xlsx via chat)
@@ -34,7 +34,7 @@ import (
 var ReportRDB *redis.Client
 
 const (
-	reportTTL         = 30 * time.Minute
+	reportTTL         = 10 * time.Minute
 	reportTokenPrefix = "rpt:"
 	MaxReportDays     = 370
 )
@@ -56,6 +56,7 @@ var (
 type reportTicket struct {
 	Tenant string `json:"tenant"`
 	File   string `json:"file"` // opaque object key in the active ReportStorage
+	JTI    string `json:"jti"`  // token hash; stable revocation/audit identity
 }
 
 // ---- marker (agent reply â†” channels) ----
@@ -87,14 +88,14 @@ func lookupTicket(ctx context.Context, token string) (reportTicket, error) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	raw, err := ReportRDB.Get(rctx, reportTokenPrefix+token).Result()
+	raw, err := ReportRDB.GetDel(rctx, reportTokenPrefix+token).Result()
 	if err != nil {
-		return t, fmt.Errorf("expired or unknown link")
+		return t, fmt.Errorf("expired, unknown, or already-used link")
 	}
 	if err := json.Unmarshal([]byte(raw), &t); err != nil {
 		return t, fmt.Errorf("bad ticket")
 	}
-	if !tenantRe.MatchString(t.Tenant) {
+	if !tenantRe.MatchString(t.Tenant) || t.JTI != reportTokenHash(token) {
 		return t, fmt.Errorf("bad ticket")
 	}
 	return t, nil
@@ -602,7 +603,7 @@ func reportTokenHash(token string) string {
 }
 
 // MintReportToken binds an object key to a download token: Redis holds the
-// hot ticket (30 min TTL), Postgres holds the manifest row the sweeper
+// hot ticket (10 min one-time TTL), Postgres holds the manifest row the sweeper
 // uses to reclaim the object. On manifest failure the ticket is revoked
 // and the object removed so no orphan survives.
 //
@@ -621,7 +622,7 @@ func MintReportToken(ctx context.Context, pool *pgxpool.Pool, tenant, objectKey 
 		return "", err
 	}
 	token := hex.EncodeToString(rb[:])
-	t := reportTicket{Tenant: SafeTenant(tenant), File: objectKey}
+	t := reportTicket{Tenant: SafeTenant(tenant), File: objectKey, JTI: reportTokenHash(token)}
 	b, _ := json.Marshal(t)
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -637,7 +638,7 @@ func MintReportToken(ctx context.Context, pool *pgxpool.Pool, tenant, objectKey 
 		// downloads (deferred job links) and a transient DB failure must
 		// not destroy a file other valid links still reference. An
 		// object whose very first mint failed may be left behind; the
-		// 30-minute re-mint path (066 upsert) and the storage backstop
+		// 10-minute re-mint path (066 upsert) and the storage backstop
 		// make that far cheaper than a broken download.
 		return "", err
 	}

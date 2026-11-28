@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Multi-stage build → ~15MB static binary.
 # Stage 1: build
-FROM golang:1.27.4-alpine AS build
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
 WORKDIR /src
 
 # Cache deps separately.
@@ -16,9 +16,9 @@ ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}
 RUN go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o /out/server ./cmd/server
 
 # Stage 2: runtime
-# Base tags are mutable; pin by digest in a release pipeline. Kept as a
-# readable tag here so a local build never breaks on a stale digest.
-FROM gcr.io/distroless/static:nonroot
+# Runtime base is digest-pinned so a compromised/mutated tag cannot change
+# the bytes shipped in a release.
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/server /server
 EXPOSE 8080
 USER nonroot:nonroot
