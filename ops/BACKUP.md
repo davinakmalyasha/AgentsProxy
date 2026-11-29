@@ -98,6 +98,20 @@ and OIDC role are being provisioned. The job emits a warning annotation. Set
 `BACKUP_S3_BUCKET` and `BACKUP_AWS_ROLE_ARN` to switch to the offsite copy
 without any code change.
 
+### Restore sequence
+
+Restoring a dump is three commands, in this order:
+
+```sh
+psql "$TARGET" -f scripts/restore-roles.sql
+gunzip -c backup.sql.gz | psql "$TARGET" -v ON_ERROR_STOP=1
+psql "$TARGET" -f scripts/restore-grants.sql
+```
+
+`restore-grants.sql` re-applies schema USAGE for the definer roles. Without it,
+a `pg_dump` schema-ACL reset can leave `registry_reader` unable to read
+`public.clients` from `private.tenant_lookup`.
+
 ## 4. Test
 
 Run `.github/workflows/backup.yml` with **Run workflow** on `main`. The run is

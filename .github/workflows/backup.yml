@@ -239,6 +239,7 @@ jobs:
           psql "$DSN" -q -c 'CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA ext'
           psql "$DSN" -v ON_ERROR_STOP=1 -q -f scripts/restore-roles.sql
           gunzip -c backups/db-backup.sql.gz | grep -vE '^(CREATE|COMMENT ON|ALTER) EXTENSION' | psql "$DSN" -v ON_ERROR_STOP=1 -q
+          psql "$DSN" -v ON_ERROR_STOP=1 -q -f scripts/restore-grants.sql
           mig=$(psql "$DSN" -tAc "select count(*) from schema_migrations where version like '%.sql'")
           echo "migrations recorded in dump: $mig"
           test "$mig" -ge 50
