@@ -157,10 +157,15 @@ func (h *handler) listProducts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]productResp, 0, limit+1)
+	truncated := false
+	// One row past the cap detects truncation without a second COUNT.
+	// `truncated` is reported rather than implied: a silently shortened
+	// product list looks complete, and the POS would show a catalogue
+	// that is missing items with no way to tell.
 	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
 		`SELECT id::text, tenant_id, name, category, price, cost_price, track_stock, stock, low_stock_threshold, is_active, created_at
 		   FROM sports_kantin_products WHERE tenant_id=$1 ORDER BY name LIMIT $2`,
-		[]any{idn.TenantID(), limit},
+		[]any{idn.TenantID(), limit + 1},
 		func(rows pgx.Rows) error {
 			for rows.Next() {
 				var p productResp
@@ -171,6 +176,12 @@ func (h *handler) listProducts(w http.ResponseWriter, r *http.Request) {
 				}
 				p.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
 				out = append(out, p)
+				if len(out) > limit {
+					// The probe row. Drop it and stop.
+					out = out[:limit]
+					truncated = true
+					break
+				}
 			}
 			return rows.Err()
 		})
@@ -178,7 +189,10 @@ func (h *handler) listProducts(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	records.WriteJSON(w, http.StatusOK, map[string]any{"items": out})
+	if out == nil {
+		out = []productResp{}
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{"items": out, "truncated": truncated})
 }
 
 func (h *handler) getProduct(w http.ResponseWriter, r *http.Request) {
@@ -913,6 +927,7 @@ func (h *handler) listSales(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := make([]saleResp, 0, limit+1)
+	truncated := false
 	// Single-statement read: no writes, so no Tx framing (BEGIN/set_config/
 	// COMMIT ≈ 3 wasted RTT). One round trip on the production pool.
 	sql := `SELECT s.id::text, s.tenant_id, s.total, s.method, s.customer_name, s.note,
@@ -949,12 +964,18 @@ COALESCE(s.recorded_by::text, ''), COALESCE(u.full_name, ''),
 			idx++
 		}
 	}
-	sql += fmt.Sprintf(" ORDER BY s.created_at DESC LIMIT %d", limit)
 	// Voided sales are listed, not hidden. They are excluded from money
 	// arithmetic elsewhere; this screen exists precisely to show what
 	// happened, so filtering them out here would hide the correction
 	// the owner needs to see. The join is what turns recorded_by into
-	// a name the owner can read.
+	// a name the owner can read. The probe row below counts them too:
+	// they are rows on the page, not a separate category.
+	//
+	// One row past the cap detects truncation without a second COUNT.
+	// `truncated` is reported rather than implied, because a capped
+	// ledger that looks complete is a wrong money total presented as
+	// final.
+	sql += fmt.Sprintf(" ORDER BY s.created_at DESC LIMIT %d", limit+1)
 	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), sql, args, func(rows pgx.Rows) error {
 		for rows.Next() {
 			var s saleResp
@@ -965,6 +986,12 @@ COALESCE(s.recorded_by::text, ''), COALESCE(u.full_name, ''),
 			}
 			s.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
 			out = append(out, s)
+			if len(out) > limit {
+				// The probe row. Drop it and stop.
+				out = out[:limit]
+				truncated = true
+				break
+			}
 		}
 		return rows.Err()
 	})
@@ -972,7 +999,10 @@ COALESCE(s.recorded_by::text, ''), COALESCE(u.full_name, ''),
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	records.WriteJSON(w, http.StatusOK, map[string]any{"items": out})
+	if out == nil {
+		out = []saleResp{}
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{"items": out, "truncated": truncated})
 }
 
 func (h *handler) getSale(w http.ResponseWriter, r *http.Request) {

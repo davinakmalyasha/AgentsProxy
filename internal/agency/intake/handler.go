@@ -74,7 +74,7 @@ func (h *Handler) createOrder(w http.ResponseWriter, r *http.Request) {
 		response.ValidationError(w, "Invalid order", fields)
 		return
 	}
-	order, err := h.store.CreateOrder(r.Context(), req, strings.TrimSpace(r.Header.Get("X-Idempotency-Key")), &actor.UserID)
+	order, err := h.store.CreateOrder(r.Context(), req, idempotencyKey(r), &actor.UserID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.ValidationError(w, "Package not found", map[string]string{"packageId": "unknown package"})
@@ -96,6 +96,15 @@ func (h *Handler) createOrder(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+// idempotencyKey reads the standard Idempotency-Key header first and keeps the
+// legacy X-Idempotency-Key fallback used by older clients.
+func idempotencyKey(r *http.Request) string {
+	if key := strings.TrimSpace(r.Header.Get("Idempotency-Key")); key != "" {
+		return key
+	}
+	return strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+}
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
