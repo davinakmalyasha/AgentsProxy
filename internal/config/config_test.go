@@ -287,7 +287,7 @@ func baseEnv(t *testing.T) {
 	t.Setenv("AGENCY_DATABASE_URL", "postgres://agency_runtime@localhost:5432/db")
 	t.Setenv("AUTH_DATABASE_URL", "postgres://auth_runtime@localhost:5432/db")
 	t.Setenv("DATABASE_ADMIN_URL", "")
-	t.Setenv("LLM_API_KEY", "x-0123456789-abcdefghij")
+	t.Setenv("LLM_API_KEY", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 	t.Setenv("ADMIN_API_KEY", "x")
 	// Non-development deployments require TLS cache traffic; tests that
 	// flip ENV inherit a valid URL and override it only when testing the

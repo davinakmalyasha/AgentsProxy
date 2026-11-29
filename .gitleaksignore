@@ -1,0 +1,4 @@
+# Historical false positive: high-entropy test fixture in the pre-release
+# hardening commit. The value was a fake LLM key, never a live credential;
+# it is replaced with low-entropy test data in the current tree.
+db8a2d9fabbd4fb2ddac8fea021af07d10a6df7b:internal/config/config_test.go:generic-api-key:287
