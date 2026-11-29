@@ -104,6 +104,20 @@ func TestLeastPrivilegeRoleMatrix(t *testing.T) {
 	assertDenied("platform_admin", `SELECT id FROM public.tenant_records LIMIT 1`)
 	assertDenied("platform_admin", `SELECT id FROM public.users LIMIT 1`)
 	assertAllowed("platform_admin", `SELECT project_slug FROM public.project_migrations LIMIT 1`)
+	// The hourly janitor runs the fixed-cutoff definer as platform_admin and
+	// must be able to purge the post-101 tables granted in migration 112.
+	assertAllowed("platform_admin", `SELECT private.maintenance_tick_v2()`)
+	var canPurgeCapabilities, canPurgeQuotaReservations bool
+	if err := admin.QueryRow(ctx,
+		`SELECT has_table_privilege('maintenance_owner','public.staff_mfa_enrollment_capabilities','DELETE'),
+		        has_table_privilege('maintenance_owner','public.quota_reservations','DELETE')`,
+	).Scan(&canPurgeCapabilities, &canPurgeQuotaReservations); err != nil {
+		t.Fatal(err)
+	}
+	if !canPurgeCapabilities || !canPurgeQuotaReservations {
+		t.Errorf("maintenance_owner lacks DELETE on a post-101 table: capabilities=%v quota=%v",
+			canPurgeCapabilities, canPurgeQuotaReservations)
+	}
 
 	// Agency runtime owns only the agency plane.
 	assertAllowed("agency_runtime", `SELECT id FROM public.users LIMIT 1`)

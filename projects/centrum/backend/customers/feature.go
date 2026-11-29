@@ -49,6 +49,25 @@ type handler struct {
 	pool *pgxpool.Pool
 }
 
+// optionalText distinguishes "key absent" from an explicit JSON null.
+// encoding/json sets a pointer to nil for both, so *string cannot tell
+// them apart: {"notes":null} decoded as "no change" and clearing a note
+// was a silent no-op. UnmarshalJSON runs only when the key is present,
+// so a present null reads as "clear" while an absent key changes nothing.
+type optionalText struct {
+	Present bool
+	Value   string
+}
+
+func (o *optionalText) UnmarshalJSON(b []byte) error {
+	o.Present = true
+	if string(b) == "null" {
+		o.Value = ""
+		return nil
+	}
+	return json.Unmarshal(b, &o.Value)
+}
+
 type customerResp struct {
 	ID          string `json:"id"`
 	TenantID    string `json:"tenant_id"`
@@ -117,12 +136,22 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	// the output, not the work. Match by FK first (023), falling back to
 	// the legacy name/phone match for pre-FK rows; COUNT(DISTINCT) so a
 	// booking matching on both never double-counts.
-	truncated := false
-	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
-		`WITH page AS (
+	//
+	// ?phone=<normalized> is an exact match on the canonical number the
+	// storage trigger enforces. It narrows the CTE BEFORE the LIMIT: the
+	// connector forwards it, and filtering the returned page instead
+	// made a customer beyond the first 200 read as "not found".
+	phone := strings.TrimSpace(r.URL.Query().Get("phone"))
+	sql := `WITH page AS (
 		   SELECT id, tenant_id, name, phone, no_show_count, notes, created_at
 		     FROM sports_customers
-		    WHERE tenant_id = $1 AND deleted_at IS NULL
+		    WHERE tenant_id = $1 AND deleted_at IS NULL`
+	args := []any{idn.TenantID(), limit + 1}
+	if phone != "" {
+		sql += " AND phone = $3"
+		args = append(args, phone)
+	}
+	sql += `
 		    ORDER BY name
 		    LIMIT $2
 		 )
@@ -135,8 +164,9 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		              OR b.customer_name = p.name
 		              OR (p.phone <> '' AND b.customer_phone = p.phone))
 		  GROUP BY p.id, p.tenant_id, p.name, p.phone, p.no_show_count, p.notes, p.created_at
-		  ORDER BY p.name`,
-		[]any{idn.TenantID(), limit + 1},
+		  ORDER BY p.name`
+	truncated := false
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), sql, args,
 		func(rows pgx.Rows) error {
 			for rows.Next() {
 				var c customerResp
@@ -251,9 +281,9 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	var req struct {
-		Name  *string `json:"name"`
-		Phone *string `json:"phone"`
-		Notes *string `json:"notes"`
+		Name  *string      `json:"name"`
+		Phone *string      `json:"phone"`
+		Notes optionalText `json:"notes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		records.WriteJSONError(w, http.StatusBadRequest, "invalid json")
@@ -272,9 +302,11 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		args = append(args, *req.Phone)
 		idx++
 	}
-	if req.Notes != nil {
+	if req.Notes.Present {
 		sets = append(sets, "notes = $"+strconv.Itoa(idx))
-		args = append(args, *req.Notes)
+		// The column is NOT NULL DEFAULT '', so explicit null clears it
+		// to the empty string. Scans stay string-typed everywhere else.
+		args = append(args, req.Notes.Value)
 		idx++
 	}
 	if len(sets) == 0 {

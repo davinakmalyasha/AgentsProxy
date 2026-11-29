@@ -119,7 +119,13 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, username, email, role 
 		u    ManagedUser
 		lead pgtype.Int8
 	)
-	err := s.pool.QueryRow(ctx, `UPDATE users SET `+joinComma(sets)+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	err = tx.QueryRow(ctx, `UPDATE users SET `+joinComma(sets)+
 		` WHERE id = $`+itoa(len(args))+` AND deleted_at IS NULL
 		RETURNING id, username, email, role, lead_id, created_at, updated_at`, args...,
 	).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &lead, &u.CreatedAt, &u.UpdatedAt)
@@ -127,6 +133,20 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, username, email, role 
 		return nil, err
 	}
 	u.LeadID = int8Ptr(lead)
+
+	// The client portal grants access through orders.user_id only. Linking a
+	// lead in the back office must also attach its still-unowned historical
+	// orders, otherwise the newly linked client sees an empty portal. Never
+	// overwrite an order that already belongs to another user.
+	if !clearLead && leadID != nil {
+		if _, err := tx.Exec(ctx, `UPDATE orders SET user_id = $1
+			WHERE lead_id = $2 AND user_id IS NULL AND deleted_at IS NULL`, id, *leadID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return &u, nil
 }
 

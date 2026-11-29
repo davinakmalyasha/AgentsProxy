@@ -27,6 +27,20 @@ type LeadOrder struct {
 	CreatedAt   time.Time `json:"createdAt"`
 }
 
+// validLeadStatuses mirrors the leads.status CHECK constraint in migration
+// 068. The UI must use these values; PROPOSAL_SENT is not a stored status.
+var validLeadStatuses = map[string]struct{}{
+	"NEW":         {},
+	"CONTACTED":   {},
+	"CLOSED_WON":  {},
+	"CLOSED_LOST": {},
+}
+
+func validLeadStatus(status string) bool {
+	_, ok := validLeadStatuses[status]
+	return ok
+}
+
 // ListLeads returns leads newest first with a total count.
 func (s *Store) ListLeads(ctx context.Context, limit, offset int) ([]AdminLead, int64, error) {
 	var total int64
@@ -94,6 +108,9 @@ func (s *Store) GetLead(ctx context.Context, id int64) (*AdminLead, error) {
 
 // UpdateLeadStatus sets the lead status.
 func (s *Store) UpdateLeadStatus(ctx context.Context, id int64, status string) (*AdminLead, error) {
+	if !validLeadStatus(status) {
+		return nil, errBadRequest("Unknown lead status")
+	}
 	var (
 		l   AdminLead
 		biz pgtype.Text

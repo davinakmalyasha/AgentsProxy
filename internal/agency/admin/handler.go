@@ -300,9 +300,7 @@ func (h *Handler) updateLeadStatus(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
-	switch body.Status {
-	case "NEW", "CONTACTED", "CLOSED_WON", "CLOSED_LOST":
-	default:
+	if !validLeadStatus(body.Status) {
 		response.ValidationError(w, "Invalid status", map[string]string{"status": "unknown status"})
 		return
 	}
@@ -354,8 +352,8 @@ func (h *Handler) getOrder(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) updateOrderStatus(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var body struct {
-		Status     string  `json:"status"`
-		HandoffURL *string `json:"handoffUrl"`
+		Status     string          `json:"status"`
+		HandoffURL json.RawMessage `json:"handoffUrl"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -366,7 +364,17 @@ func (h *Handler) updateOrderStatus(w http.ResponseWriter, r *http.Request) {
 		response.ValidationError(w, "Invalid status", map[string]string{"status": "unknown status"})
 		return
 	}
-	updated, err := h.store.UpdateOrderStatus(r.Context(), id, body.Status, body.HandoffURL)
+	// Absent handoffUrl means "leave it alone"; an explicit null clears it.
+	handoffURL, handoffSet, err := parseOptionalString(body.HandoffURL)
+	if err != nil {
+		response.ValidationError(w, "Invalid order", map[string]string{"handoffUrl": "must be a string or null"})
+		return
+	}
+	updated, err := h.store.UpdateOrderStatus(r.Context(), id, OrderStatusUpdate{
+		Status:        body.Status,
+		HandoffURL:    handoffURL,
+		SetHandoffURL: handoffSet,
+	})
 	if err != nil {
 		writeErr(w, h.logger, err)
 		return
@@ -728,6 +736,22 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	return true
+}
+
+// parseOptionalString distinguishes an absent JSON field (nil raw, set=false)
+// from an explicit null (set=true, value=nil) and a string value.
+func parseOptionalString(raw json.RawMessage) (*string, bool, error) {
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	if string(raw) == "null" {
+		return nil, true, nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, true, err
+	}
+	return &value, true, nil
 }
 
 func writeErr(w http.ResponseWriter, logger *slog.Logger, err error) {

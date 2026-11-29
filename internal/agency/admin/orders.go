@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -45,6 +46,7 @@ type OrderPackage struct {
 type OrderProject struct {
 	ID    int64  `json:"id"`
 	Title string `json:"title"`
+	Slug  string `json:"slug"`
 }
 
 // ListOrders returns orders newest first with a total count.
@@ -57,7 +59,7 @@ func (s *Store) ListOrders(ctx context.Context, limit, offset int) ([]AdminOrder
 			o.brief_data, o.created_at, o.current_step, o.handoff_url,
 			l.id, l.name, l.whatsapp, l.business_name,
 			p.id, p.name,
-			pr.id, pr.title,
+			pr.id, pr.title, pr.slug,
 			(SELECT count(*) FROM order_notes n WHERE n.order_id = o.id AND n.is_deleted = FALSE)
 		FROM orders o
 		JOIN leads l ON l.id = o.lead_id
@@ -80,11 +82,12 @@ func (s *Store) ListOrders(ctx context.Context, limit, offset int) ([]AdminOrder
 			biz     pgtype.Text
 			prID    pgtype.Int8
 			prTitle pgtype.Text
+			prSlug  pgtype.Text
 		)
 		if err := rows.Scan(&o.ID, &idem, &amount, &o.Status, &brief, &o.CreatedAt, &o.CurrentStep, &handoff,
 			&o.Lead.ID, &o.Lead.Name, &o.Lead.Whatsapp, &biz,
 			&o.Package.ID, &o.Package.Name,
-			&prID, &prTitle, &o.NotesCount); err != nil {
+			&prID, &prTitle, &prSlug, &o.NotesCount); err != nil {
 			return nil, 0, err
 		}
 		o.IdempotencyKey = textPtr(idem)
@@ -96,6 +99,9 @@ func (s *Store) ListOrders(ctx context.Context, limit, offset int) ([]AdminOrder
 			o.Project = &OrderProject{ID: prID.Int64}
 			if prTitle.Valid {
 				o.Project.Title = prTitle.String
+			}
+			if prSlug.Valid {
+				o.Project.Slug = prSlug.String
 			}
 		}
 		out = append(out, o)
@@ -123,8 +129,19 @@ type OrderPayment struct {
 	PaidAt        *time.Time `json:"paidAt"`
 }
 
+// orderQuerier is the read subset shared by *pgxpool.Pool and pgx.Tx so the
+// detail builder can be reused inside the status-update transaction.
+type orderQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // GetOrder returns the admin order detail.
 func (s *Store) GetOrder(ctx context.Context, id string) (*AdminOrderDetail, error) {
+	return getOrder(ctx, s.pool, id)
+}
+
+func getOrder(ctx context.Context, q orderQuerier, id string) (*AdminOrderDetail, error) {
 	var (
 		d       AdminOrderDetail
 		idem    pgtype.Text
@@ -136,7 +153,7 @@ func (s *Store) GetOrder(ctx context.Context, id string) (*AdminOrderDetail, err
 		prTitle pgtype.Text
 		prSlug  pgtype.Text
 	)
-	err := s.pool.QueryRow(ctx, `SELECT o.id, o.idempotency_key, o.total_amount, o.status,
+	err := q.QueryRow(ctx, `SELECT o.id, o.idempotency_key, o.total_amount, o.status,
 			o.brief_data, o.created_at, o.current_step, o.handoff_url,
 			l.id, l.name, l.whatsapp, l.business_name,
 			p.id, p.name,
@@ -164,10 +181,14 @@ func (s *Store) GetOrder(ctx context.Context, id string) (*AdminOrderDetail, err
 		if prTitle.Valid {
 			title = prTitle.String
 		}
-		d.Project = &OrderProject{ID: prID.Int64, Title: title}
+		slug := ""
+		if prSlug.Valid {
+			slug = prSlug.String
+		}
+		d.Project = &OrderProject{ID: prID.Int64, Title: title, Slug: slug}
 	}
 
-	payRows, err := s.pool.Query(ctx, `SELECT id, payment_method, payment_status, paid_at FROM payments
+	payRows, err := q.Query(ctx, `SELECT id, payment_method, payment_status, paid_at FROM payments
 		WHERE order_id = $1 ORDER BY created_at`, id)
 	if err != nil {
 		return nil, err
@@ -184,7 +205,10 @@ func (s *Store) GetOrder(ctx context.Context, id string) (*AdminOrderDetail, err
 		p.PaidAt = timePtr(paid)
 		d.Payments = append(d.Payments, p)
 	}
-	return &d, payRows.Err()
+	if err := payRows.Err(); err != nil {
+		return nil, err
+	}
+	return &d, nil
 }
 
 // stepForStatus maps status to the tracker step.
@@ -203,29 +227,46 @@ func stepForStatus(status string) int {
 	}
 }
 
-// UpdateOrderStatus sets status, handoff URL, and the derived step.
-func (s *Store) UpdateOrderStatus(ctx context.Context, id, status string, handoffURL *string) (map[string]any, error) {
-	var out struct {
-		ID          string    `json:"id"`
-		Status      string    `json:"status"`
-		HandoffURL  *string   `json:"handoffUrl"`
-		CurrentStep int       `json:"currentStep"`
-		UpdatedAt   time.Time `json:"updatedAt"`
-	}
-	var handoff pgtype.Text
-	err := s.pool.QueryRow(ctx, `UPDATE orders SET status = $1, handoff_url = $2, current_step = $3
-		WHERE id = $4 AND deleted_at IS NULL
-		RETURNING id, status, handoff_url, current_step, updated_at`,
-		status, handoffURL, stepForStatus(status), id,
-	).Scan(&out.ID, &out.Status, &handoff, &out.CurrentStep, &out.UpdatedAt)
+// OrderStatusUpdate carries a validated status change. HandoffURL is only
+// applied when SetHandoffURL is true so a list-page status toggle cannot wipe
+// an existing handoff link. Pointer nil + SetHandoffURL clears the column.
+type OrderStatusUpdate struct {
+	Status        string
+	HandoffURL    *string
+	SetHandoffURL bool
+}
+
+// UpdateOrderStatus sets status, an explicitly supplied handoff URL, and the
+// derived step, then returns the same full detail shape as GET /orders/{id}.
+// The write and read run in one transaction so the response always describes
+// the committed update.
+func (s *Store) UpdateOrderStatus(ctx context.Context, id string, upd OrderStatusUpdate) (*AdminOrderDetail, error) {
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out.HandoffURL = textPtr(handoff)
-	return map[string]any{
-		"id": out.ID, "status": out.Status, "handoffUrl": out.HandoffURL,
-		"currentStep": out.CurrentStep, "updatedAt": out.UpdatedAt,
-	}, nil
+	defer tx.Rollback(ctx)
+
+	var updatedID string
+	err = tx.QueryRow(ctx, `UPDATE orders SET
+			status = $1,
+			handoff_url = CASE WHEN $2 THEN $3::text ELSE handoff_url END,
+			current_step = $4
+		WHERE id = $5 AND deleted_at IS NULL
+		RETURNING id`,
+		upd.Status, upd.SetHandoffURL, upd.HandoffURL, stepForStatus(upd.Status), id,
+	).Scan(&updatedID)
+	if err != nil {
+		return nil, err
+	}
+	detail, err := getOrder(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return detail, nil
 }
 
 // SoftDeleteOrder soft-deletes an order.

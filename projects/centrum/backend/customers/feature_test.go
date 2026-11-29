@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -299,5 +300,125 @@ func TestCustomers_TombstoneDelete(t *testing.T) {
 	if r := doReq(t, h.router, "DELETE", "/customers/"+id, "tok-cu-a", ""); r.StatusCode != 404 {
 		t.Errorf("re-delete status=%d want 404", r.StatusCode)
 		readAll(t, r)
+	}
+}
+
+// TestCustomers_NoteSetAndClear: PATCH must distinguish an absent notes
+// field from an explicit null. A single *string decoded both the same
+// way, so {"notes":null} read as "absent" and clearing a note silently
+// kept the old text.
+func TestCustomers_NoteSetAndClear(t *testing.T) {
+	h := setup(t)
+
+	resp := doReq(t, h.router, "POST", "/customers", "tok-cu-a",
+		`{"name":"Note Taker","phone":"+6283333","notes":"catatan awal"}`)
+	if resp.StatusCode != 201 {
+		t.Fatalf("create status=%d body=%s", resp.StatusCode, readAll(t, resp))
+	}
+	id, _ := readJSON(t, resp)["id"].(string)
+
+	notes := func() string {
+		r := doReq(t, h.router, "GET", "/customers/"+id, "tok-cu-a", "")
+		if r.StatusCode != 200 {
+			t.Fatalf("get status=%d body=%s", r.StatusCode, readAll(t, r))
+		}
+		n, _ := readJSON(t, r)["notes"].(string)
+		return n
+	}
+	if got := notes(); got != "catatan awal" {
+		t.Fatalf("notes=%q want %q after create", got, "catatan awal")
+	}
+
+	// Set a new value.
+	if r := doReq(t, h.router, "PATCH", "/customers/"+id, "tok-cu-a",
+		`{"notes":"catatan baru"}`); r.StatusCode != 200 {
+		t.Fatalf("set notes status=%d body=%s", r.StatusCode, readAll(t, r))
+	}
+	if got := notes(); got != "catatan baru" {
+		t.Errorf("notes=%q want %q after PATCH", got, "catatan baru")
+	}
+
+	// Explicit null clears it.
+	if r := doReq(t, h.router, "PATCH", "/customers/"+id, "tok-cu-a",
+		`{"notes":null}`); r.StatusCode != 200 {
+		t.Fatalf("clear notes status=%d body=%s", r.StatusCode, readAll(t, r))
+	}
+	if got := notes(); got != "" {
+		t.Errorf("notes=%q want empty after explicit null (clear)", got)
+	}
+
+	// Absent notes is not a clear: an unrelated PATCH keeps the note.
+	if r := doReq(t, h.router, "PATCH", "/customers/"+id, "tok-cu-a",
+		`{"notes":"tetap ada"}`); r.StatusCode != 200 {
+		t.Fatalf("re-set notes status=%d body=%s", r.StatusCode, readAll(t, r))
+	}
+	if r := doReq(t, h.router, "PATCH", "/customers/"+id, "tok-cu-a",
+		`{"name":"Note Taker 2"}`); r.StatusCode != 200 {
+		t.Fatalf("rename status=%d body=%s", r.StatusCode, readAll(t, r))
+	}
+	if got := notes(); got != "tetap ada" {
+		t.Errorf("notes=%q want %q when the field is absent", got, "tetap ada")
+	}
+}
+
+// TestCustomers_PhoneFilterBeyondFirstPage: ?phone must narrow the SQL page,
+// not the returned list. The connector forwards it; filtering the response
+// left a customer beyond the default 200 rows looking like "not found".
+func TestCustomers_PhoneFilterBeyondFirstPage(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	table := testutil.Table(h.schemaA, "sports_customers")
+
+	// 205 customers sort before the target, so the target is row 206 and
+	// falls outside the default 200-row page.
+	if _, err := h.adminPool.Exec(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, name, phone)
+		 SELECT 'cu-a', 'AAA ' || lpad(i::text, 3, '0'), '+62811' || lpad(i::text, 7, '0')
+		   FROM generate_series(1, 205) AS i`, table)); err != nil {
+		t.Fatal(err)
+	}
+	const targetPhone = "+628990001111"
+	var targetID string
+	if err := h.adminPool.QueryRow(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, name, phone)
+		 VALUES ('cu-a','ZZZ Target',$1) RETURNING id::text`, table), targetPhone).Scan(&targetID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline: default page is capped, and the target is not on it.
+	base := readJSON(t, doReq(t, h.router, "GET", "/customers", "tok-cu-a", ""))
+	items, _ := base["items"].([]any)
+	if len(items) != 200 || base["truncated"] != true {
+		t.Fatalf("unfiltered items=%d truncated=%v, want 200/true", len(items), base["truncated"])
+	}
+	for _, it := range items {
+		if it.(map[string]any)["id"] == targetID {
+			t.Fatal("target on the first page; test does not prove beyond-page filtering")
+		}
+	}
+
+	// Exact phone finds it without raising the limit.
+	mf := readJSON(t, doReq(t, h.router, "GET",
+		"/customers?phone="+url.QueryEscape(targetPhone), "tok-cu-a", ""))
+	fitems, _ := mf["items"].([]any)
+	if len(fitems) != 1 {
+		t.Fatalf("filtered items=%d want 1", len(fitems))
+	}
+	row := fitems[0].(map[string]any)
+	if row["id"] != targetID {
+		t.Errorf("filtered id=%v want %s", row["id"], targetID)
+	}
+	if row["phone"] != targetPhone {
+		t.Errorf("filtered phone=%v want %s", row["phone"], targetPhone)
+	}
+	if mf["truncated"] != false {
+		t.Errorf("filtered truncated=%v want false", mf["truncated"])
+	}
+
+	// A number nobody owns is an empty page, not the unfiltered page.
+	mn := readJSON(t, doReq(t, h.router, "GET", "/customers?phone=%2B628990009999", "tok-cu-a", ""))
+	if nitems, _ := mn["items"].([]any); len(nitems) != 0 {
+		t.Errorf("unknown phone items=%d want 0", len(nitems))
 	}
 }

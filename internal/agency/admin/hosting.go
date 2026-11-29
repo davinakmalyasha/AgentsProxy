@@ -2,6 +2,9 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -25,6 +28,121 @@ type Hosting struct {
 	LastNotifiedAt   *time.Time `json:"lastNotifiedAt"`
 	CreatedAt        time.Time  `json:"createdAt"`
 	UpdatedAt        time.Time  `json:"updatedAt"`
+}
+
+const hostingDateLayout = "2006-01-02"
+
+// UnmarshalJSON accepts both the date input value (YYYY-MM-DD) and RFC3339
+// timestamps for the date fields. The previous plain time.Time fields only
+// accepted RFC3339, so every browser <input type="date"> create failed 400.
+// Parsed values are normalized to UTC midnight of the calendar date.
+func (h *Hosting) UnmarshalJSON(data []byte) error {
+	type hostingAlias Hosting
+	aux := struct {
+		*hostingAlias
+		HostingStartDate json.RawMessage `json:"hostingStartDate"`
+		HostingEndDate   json.RawMessage `json:"hostingEndDate"`
+		DomainEndDate    json.RawMessage `json:"domainEndDate"`
+	}{hostingAlias: (*hostingAlias)(h)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+
+	start, err := parseRequiredHostingDate(aux.HostingStartDate)
+	if err != nil {
+		return fmt.Errorf("hostingStartDate: %w", err)
+	}
+	end, err := parseRequiredHostingDate(aux.HostingEndDate)
+	if err != nil {
+		return fmt.Errorf("hostingEndDate: %w", err)
+	}
+	domainEnd, err := parseOptionalHostingDate(aux.DomainEndDate)
+	if err != nil {
+		return fmt.Errorf("domainEndDate: %w", err)
+	}
+	h.HostingStartDate = start
+	h.HostingEndDate = end
+	h.DomainEndDate = domainEnd
+	return nil
+}
+
+func parseRequiredHostingDate(raw json.RawMessage) (time.Time, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return time.Time{}, nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return time.Time{}, fmt.Errorf("must be a date string")
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, nil
+	}
+	return parseHostingDate(value)
+}
+
+func parseOptionalHostingDate(raw json.RawMessage) (*time.Time, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, fmt.Errorf("must be a date string")
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	t, err := parseHostingDate(value)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func parseHostingDate(value string) (time.Time, error) {
+	if t, err := time.Parse(hostingDateLayout, value); err == nil {
+		y, m, d := t.Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), nil
+	}
+	if t, err := time.Parse(time.RFC3339, value); err == nil {
+		y, m, d := t.Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC), nil
+	}
+	return time.Time{}, fmt.Errorf("must be YYYY-MM-DD or RFC3339")
+}
+
+// normalizeHostingDateFields applies the same date parsing to the partial
+// update body, which arrives as a generic map and would otherwise pass a
+// YYYY-MM-DD string straight to pgx for a timestamptz column.
+func normalizeHostingDateFields(fields map[string]any) error {
+	for _, key := range []string{"hostingStartDate", "hostingEndDate", "domainEndDate"} {
+		raw, ok := fields[key]
+		if !ok {
+			continue
+		}
+		if raw == nil {
+			continue
+		}
+		value, ok := raw.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a date string", key)
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			if key == "domainEndDate" {
+				fields[key] = nil
+				continue
+			}
+			return fmt.Errorf("%s is required", key)
+		}
+		t, err := parseHostingDate(value)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		fields[key] = t
+	}
+	return nil
 }
 
 // ListHosting returns entries newest first.
@@ -100,6 +218,9 @@ func (s *Store) CreateHosting(ctx context.Context, h Hosting) (*Hosting, error) 
 
 // UpdateHosting applies a partial update.
 func (s *Store) UpdateHosting(ctx context.Context, id int64, fields map[string]any) (*Hosting, error) {
+	if err := normalizeHostingDateFields(fields); err != nil {
+		return nil, errBadRequest(err.Error())
+	}
 	allowed := map[string]string{
 		"domain": "domain", "clientName": "client_name", "clientWhatsapp": "client_whatsapp",
 		"clientEmail": "client_email", "hostingProvider": "hosting_provider",

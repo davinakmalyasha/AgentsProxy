@@ -135,6 +135,10 @@ var validBookingStatuses = map[string]bool{
 	"completed": true, "cancelled": true, "no_show": true,
 }
 
+var validPaymentStatuses = map[string]bool{
+	"unpaid": true, "partial": true, "paid": true,
+}
+
 // validTransitions is the authoritative state machine for a booking.
 // Hoisted to package scope so the PATCH handler and cancellableFrom
 // below are driven by the same table — previously it was a local, which
@@ -521,8 +525,12 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 
 // list returns bookings for a date and/or facility (the daily
 // schedule view). Status filter: ?status=a,b (default confirmed for
-// backward compat), plus repeatable ?status.neq= to exclude. ?limit
-// bounds the rows (default 500, max 2000). ?id= narrows to one booking.
+// backward compat), plus repeatable ?status.neq= to exclude.
+// ?payment_status=unpaid,partial and ?recurring_series_id=<uuid> narrow
+// the page server-side (the connector forwards them; dropping them made
+// the client filter only the first page and miss older matching rows).
+// ?limit bounds the rows (default 500, max 2000). ?id= narrows to one
+// booking.
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	idn := records.RequireIdentity(w, r)
 	if idn == nil {
@@ -588,6 +596,34 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		exclude = append(exclude, ex)
+	}
+	// ?payment_status=unpaid,partial — CSV, validated like ?status. The
+	// connector forwards it, and it must run in SQL rather than on the
+	// returned page: unpaid rows are often older than the newest 500, so
+	// filtering client-side made them unreachable.
+	var paymentStatuses []string
+	if ps := strings.TrimSpace(q.Get("payment_status")); ps != "" {
+		for _, part := range strings.Split(ps, ",") {
+			part = strings.ToLower(strings.TrimSpace(part))
+			if part == "" {
+				continue
+			}
+			if !validPaymentStatuses[part] {
+				records.WriteJSONError(w, http.StatusBadRequest, "invalid payment_status")
+				return
+			}
+			paymentStatuses = append(paymentStatuses, part)
+		}
+	}
+	// ?recurring_series_id=<uuid> — the subscription's generated slots.
+	// Applied in SQL before LIMIT for the same reason: a series started
+	// long ago falls outside the first page entirely.
+	seriesID := strings.TrimSpace(q.Get("recurring_series_id"))
+	if seriesID != "" {
+		if _, err := uuid.Parse(seriesID); err != nil {
+			records.WriteJSONError(w, http.StatusBadRequest, "recurring_series_id must be a uuid")
+			return
+		}
 	}
 	limit := 500
 	if l := strings.TrimSpace(q.Get("limit")); l != "" {
@@ -660,6 +696,20 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if facilityID != "" {
 		sql += fmt.Sprintf(" AND b.facility_id = $%d::uuid", idx)
 		args = append(args, facilityID)
+		idx++
+	}
+	if len(paymentStatuses) > 0 {
+		placeholders := make([]string, 0, len(paymentStatuses))
+		for _, st := range paymentStatuses {
+			placeholders = append(placeholders, fmt.Sprintf("$%d", idx))
+			args = append(args, st)
+			idx++
+		}
+		sql += fmt.Sprintf(" AND b.payment_status IN (%s)", strings.Join(placeholders, ","))
+	}
+	if seriesID != "" {
+		sql += fmt.Sprintf(" AND b.recurring_series_id = $%d::uuid", idx)
+		args = append(args, seriesID)
 		idx++
 	}
 	// Order newest-first unless the caller is reading one day, which is

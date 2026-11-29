@@ -621,3 +621,186 @@ func TestKantin_MovementsEndpoint(t *testing.T) {
 		t.Errorf("ka-b saw %d movements, want 0", len(itemsB))
 	}
 }
+
+// TestKantin_ProductsTruncated: the product list must say when the cap cut
+// it short. It used to return at most `limit` rows and nothing else, so a
+// capped catalogue was indistinguishable from a complete one.
+func TestKantin_ProductsTruncated(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, name := range []string{"Trunc A", "Trunc B", "Trunc C"} {
+		seedProduct(t, ctx, h.adminPool, "ka-a", name, 1000, 1)
+	}
+
+	// Exactly at the limit: complete, so truncated=false.
+	resp := doReq(t, h.router, "GET", "/kantin/products?limit=3", "tok-ka-a", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("products status=%d body=%s", resp.StatusCode, readAll(t, resp))
+	}
+	m := readJSON(t, resp)
+	items, _ := m["items"].([]any)
+	if len(items) != 3 {
+		t.Errorf("items=%d want 3", len(items))
+	}
+	if m["truncated"] != false {
+		t.Errorf("truncated=%v want false at the boundary", m["truncated"])
+	}
+
+	// One row short of the data: the probe row reports truncation.
+	resp2 := doReq(t, h.router, "GET", "/kantin/products?limit=2", "tok-ka-a", "")
+	if resp2.StatusCode != 200 {
+		t.Fatalf("products status=%d body=%s", resp2.StatusCode, readAll(t, resp2))
+	}
+	m2 := readJSON(t, resp2)
+	items2, _ := m2["items"].([]any)
+	if len(items2) != 2 {
+		t.Errorf("items=%d want 2", len(items2))
+	}
+	if m2["truncated"] != true {
+		t.Errorf("truncated=%v want true when more rows exist", m2["truncated"])
+	}
+}
+
+// TestKantin_SalesTruncated: the sales ledger reports the same boundary.
+// It silently capped at 100, so a dashboard summing the page could present
+// a partial total as final.
+func TestKantin_SalesTruncated(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	p := seedProduct(t, ctx, h.adminPool, "ka-a", "Trunc Sale", 5000, 10)
+	for i := 0; i < 3; i++ {
+		resp := doReq(t, h.router, "POST", "/kantin/sales", "tok-ka-a",
+			`{"items":[{"product_id":"`+p+`","qty":1}]}`)
+		if resp.StatusCode != 201 {
+			t.Fatalf("sale #%d status=%d body=%s", i+1, resp.StatusCode, readAll(t, resp))
+		}
+		readAll(t, resp)
+	}
+
+	// Exactly at the limit: complete.
+	resp := doReq(t, h.router, "GET", "/kantin/sales?limit=3", "tok-ka-a", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("sales status=%d body=%s", resp.StatusCode, readAll(t, resp))
+	}
+	m := readJSON(t, resp)
+	items, _ := m["items"].([]any)
+	if len(items) != 3 {
+		t.Errorf("items=%d want 3", len(items))
+	}
+	if m["truncated"] != false {
+		t.Errorf("truncated=%v want false at the boundary", m["truncated"])
+	}
+
+	// One short of the data: truncated.
+	resp2 := doReq(t, h.router, "GET", "/kantin/sales?limit=2", "tok-ka-a", "")
+	if resp2.StatusCode != 200 {
+		t.Fatalf("sales status=%d body=%s", resp2.StatusCode, readAll(t, resp2))
+	}
+	m2 := readJSON(t, resp2)
+	items2, _ := m2["items"].([]any)
+	if len(items2) != 2 {
+		t.Errorf("items=%d want 2", len(items2))
+	}
+	if m2["truncated"] != true {
+		t.Errorf("truncated=%v want true when more rows exist", m2["truncated"])
+	}
+}
+
+// TestKantin_VoidedSaleListed: a soft-voided sale stays in the history
+// with its voided_at, and the cap counts it like any other row. The
+// frontend aggregates filter voided sales out of money; the backend must
+// not, or the correction disappears from the screen that explains it.
+func TestKantin_VoidedSaleListed(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	p := seedProduct(t, ctx, h.adminPool, "ka-a", "Void List", 5000, 10)
+
+	resp := doReq(t, h.router, "POST", "/kantin/sales", "tok-ka-a",
+		`{"items":[{"product_id":"`+p+`","qty":2}]}`)
+	if resp.StatusCode != 201 {
+		t.Fatalf("sale status=%d body=%s", resp.StatusCode, readAll(t, resp))
+	}
+	id, _ := readJSON(t, resp)["id"].(string)
+
+	stock := func() int {
+		var s int
+		if err := h.adminPool.QueryRow(ctx,
+			`SELECT stock FROM sports_kantin_products WHERE id=$1::uuid`, p).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if got := stock(); got != 8 {
+		t.Fatalf("stock after sale = %d, want 8", got)
+	}
+	if r := doReq(t, h.router, "POST", "/kantin/sales/"+id+"/void", "tok-ka-a", ""); r.StatusCode != 200 {
+		t.Fatalf("void status=%d body=%s", r.StatusCode, readAll(t, r))
+	}
+	if got := stock(); got != 10 {
+		t.Errorf("stock after void = %d, want 10 (restored once)", got)
+	}
+	// A repeat void is refused and must not restore a second time.
+	if r := doReq(t, h.router, "POST", "/kantin/sales/"+id+"/void", "tok-ka-a", ""); r.StatusCode != 409 {
+		t.Errorf("repeat void status=%d want 409", r.StatusCode)
+		readAll(t, r)
+	}
+	if got := stock(); got != 10 {
+		t.Errorf("stock after repeat void = %d, want 10 (restored exactly once)", got)
+	}
+
+	// The one-row page contains the voided sale, marked.
+	m := readJSON(t, doReq(t, h.router, "GET", "/kantin/sales?limit=1", "tok-ka-a", ""))
+	items, _ := m["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("items=%d want 1 (voided sale still listed)", len(items))
+	}
+	row, _ := items[0].(map[string]any)
+	if row["id"] != id {
+		t.Errorf("listed id=%v want %s", row["id"], id)
+	}
+	if v, _ := row["voided_at"].(string); v == "" {
+		t.Error("voided sale listed without voided_at")
+	}
+	if m["truncated"] != false {
+		t.Errorf("truncated=%v want false with one sale", m["truncated"])
+	}
+
+	// A second, live sale makes the cap bite. The count includes the
+	// voided row: with limit=1 two rows exist, so truncated must be true.
+	second := doReq(t, h.router, "POST", "/kantin/sales", "tok-ka-a",
+		`{"items":[{"product_id":"`+p+`","qty":1}]}`)
+	if second.StatusCode != 201 {
+		t.Fatalf("second sale status=%d body=%s", second.StatusCode, readAll(t, second))
+	}
+	readAll(t, second)
+	m2 := readJSON(t, doReq(t, h.router, "GET", "/kantin/sales?limit=1", "tok-ka-a", ""))
+	if items2, _ := m2["items"].([]any); len(items2) != 1 {
+		t.Errorf("items=%d want 1", len(items2))
+	}
+	if m2["truncated"] != true {
+		t.Errorf("truncated=%v want true (voided row counts toward the cap)", m2["truncated"])
+	}
+
+	// Both rows on the same page; the voided one still carries voided_at.
+	m3 := readJSON(t, doReq(t, h.router, "GET", "/kantin/sales?limit=2", "tok-ka-a", ""))
+	items3, _ := m3["items"].([]any)
+	if len(items3) != 2 {
+		t.Fatalf("items=%d want 2", len(items3))
+	}
+	var foundVoided bool
+	for _, it := range items3 {
+		r := it.(map[string]any)
+		if r["id"] == id {
+			foundVoided = true
+			if v, _ := r["voided_at"].(string); v == "" {
+				t.Error("voided sale lost voided_at in the full page")
+			}
+		}
+	}
+	if !foundVoided {
+		t.Error("voided sale missing from the full page")
+	}
+}

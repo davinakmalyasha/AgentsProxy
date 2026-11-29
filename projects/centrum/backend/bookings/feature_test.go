@@ -621,6 +621,161 @@ func TestBookings_CancelWithNote(t *testing.T) {
 	readAll(t, respC)
 }
 
+// TestBookings_ListFiltersBeyondFirstPage: payment_status and
+// recurring_series_id are server-side filters. The connector forwards both,
+// but the handler dropped them, so the client filtered only the returned
+// page and older matching rows read as absent. The filler rows are newer
+// than every target, so the targets are unreachable without the SQL filter.
+func TestBookings_ListFiltersBeyondFirstPage(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	fac := seedFacility(t, ctx, h.adminPool, h.schemaA, "bk-a")
+	table := testutil.Table(h.schemaA, "sports_bookings")
+	// recurring_series_id is a real FK, so the series row must exist.
+	var series string
+	if err := h.adminPool.QueryRow(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, facility_id, customer_name, weekday, start_time, end_time, start_date)
+		 VALUES ('bk-a',$1::uuid,'Series Target',5,'10:00','11:00','2026-05-01') RETURNING id::text`,
+		testutil.Table(h.schemaA, "sports_recurring_series")), fac).Scan(&series); err != nil {
+		t.Fatal(err)
+	}
+
+	// 510 newer, paid rows fill the default 500-row page.
+	if _, err := h.adminPool.Exec(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, facility_id, date, start_time, end_time,
+		                 customer_name, status, price, payment_status)
+		 SELECT 'bk-a', $1::uuid, DATE '2027-01-01' + i,
+		        '10:00', '11:00', 'Filler ' || i, 'confirmed', 50000, 'paid'
+		   FROM generate_series(1, 510) AS i`, table), fac); err != nil {
+		t.Fatal(err)
+	}
+
+	insert := func(date, name, status, payment, seriesArg string) string {
+		t.Helper()
+		var id string
+		var err error
+		if seriesArg == "" {
+			err = h.adminPool.QueryRow(ctx, fmt.Sprintf(
+				`INSERT INTO %s (tenant_id, facility_id, date, start_time, end_time,
+				                 customer_name, status, price, payment_status)
+				 VALUES ('bk-a',$1::uuid,$2,'10:00','11:00',$3,$4,50000,$5)
+				 RETURNING id::text`, table),
+				fac, date, name, status, payment).Scan(&id)
+		} else {
+			err = h.adminPool.QueryRow(ctx, fmt.Sprintf(
+				`INSERT INTO %s (tenant_id, facility_id, date, start_time, end_time,
+				                 customer_name, status, price, payment_status, recurring_series_id)
+				 VALUES ('bk-a',$1::uuid,$2,'10:00','11:00',$3,$4,50000,$5,$6::uuid)
+				 RETURNING id::text`, table),
+				fac, date, name, status, payment, seriesArg).Scan(&id)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	partialID := insert("2026-05-01", "Target Partial", "confirmed", "partial", series)
+	unpaidID := insert("2026-05-02", "Target Unpaid", "confirmed", "unpaid", series)
+	paidID := insert("2026-05-03", "Target Paid", "confirmed", "paid", series)
+	cancelledID := insert("2026-05-04", "Target Cancelled", "cancelled", "partial", series)
+
+	itemsOf := func(m map[string]any) []any {
+		items, _ := m["items"].([]any)
+		return items
+	}
+	idsOf := func(m map[string]any) map[string]bool {
+		set := map[string]bool{}
+		for _, it := range itemsOf(m) {
+			set[it.(map[string]any)["id"].(string)] = true
+		}
+		return set
+	}
+
+	// Baseline: the default page is the 500 newest rows and excludes all
+	// targets, so the filter assertions below prove server-side narrowing.
+	base := readJSON(t, doReq(t, h.router, "GET", "/bookings", "tok-bk-a", ""))
+	if got := len(itemsOf(base)); got != 500 {
+		t.Fatalf("unfiltered items=%d want 500", got)
+	}
+	if base["truncated"] != true {
+		t.Errorf("unfiltered truncated=%v want true", base["truncated"])
+	}
+	for _, id := range []string{partialID, unpaidID, paidID, cancelledID} {
+		if idsOf(base)[id] {
+			t.Fatalf("target %s on the first page; test does not prove beyond-page filtering", id)
+		}
+	}
+
+	// CSV payment_status filter: both states match, in SQL.
+	m := readJSON(t, doReq(t, h.router, "GET", "/bookings?payment_status=unpaid,partial&limit=10", "tok-bk-a", ""))
+	set := idsOf(m)
+	if len(itemsOf(m)) != 2 || !set[partialID] || !set[unpaidID] {
+		t.Errorf("payment_status=unpaid,partial = %v, want exactly partial+unpaid targets", set)
+	}
+
+	// A single value composes with the default status=confirmed, which
+	// keeps the cancelled partial row out.
+	m1 := readJSON(t, doReq(t, h.router, "GET", "/bookings?payment_status=partial&limit=10", "tok-bk-a", ""))
+	if set1 := idsOf(m1); len(itemsOf(m1)) != 1 || !set1[partialID] {
+		t.Errorf("payment_status=partial = %v, want only the confirmed partial target", set1)
+	}
+
+	// Series filter reaches all of the series' confirmed rows.
+	ms := readJSON(t, doReq(t, h.router, "GET", "/bookings?recurring_series_id="+series+"&limit=10", "tok-bk-a", ""))
+	setS := idsOf(ms)
+	if len(itemsOf(ms)) != 3 || !setS[partialID] || !setS[unpaidID] || !setS[paidID] {
+		t.Errorf("recurring_series_id = %v, want the 3 confirmed series rows", setS)
+	}
+	if setS[cancelledID] {
+		t.Error("cancelled series row leaked past the default status filter")
+	}
+
+	// limit+1 still detects truncation with filters applied.
+	m2 := readJSON(t, doReq(t, h.router, "GET", "/bookings?recurring_series_id="+series+"&limit=2", "tok-bk-a", ""))
+	if got := len(itemsOf(m2)); got != 2 || m2["truncated"] != true {
+		t.Errorf("series limit=2 items=%d truncated=%v, want 2/true", got, m2["truncated"])
+	}
+	m3 := readJSON(t, doReq(t, h.router, "GET", "/bookings?recurring_series_id="+series+"&limit=3", "tok-bk-a", ""))
+	if got := len(itemsOf(m3)); got != 3 || m3["truncated"] != false {
+		t.Errorf("series limit=3 items=%d truncated=%v, want 3/false", got, m3["truncated"])
+	}
+
+	// Both filters plus status and a date range compose.
+	mc := readJSON(t, doReq(t, h.router, "GET",
+		"/bookings?recurring_series_id="+series+"&payment_status=unpaid,partial&status=confirmed&from=2026-05-02&to=2026-05-04",
+		"tok-bk-a", ""))
+	if setC := idsOf(mc); len(itemsOf(mc)) != 1 || !setC[unpaidID] {
+		t.Errorf("combined filters = %v, want only the unpaid target in the range", setC)
+	}
+
+	// Explicit cancelled status still reaches the cancelled series row.
+	mx := readJSON(t, doReq(t, h.router, "GET",
+		"/bookings?recurring_series_id="+series+"&payment_status=partial&status=cancelled",
+		"tok-bk-a", ""))
+	if setX := idsOf(mx); len(itemsOf(mx)) != 1 || !setX[cancelledID] {
+		t.Errorf("combined cancelled filters = %v, want only the cancelled target", setX)
+	}
+}
+
+// TestBookings_ListFilterValidation: unknown payment states and a malformed
+// series id are 400s, never a silently ignored filter or a 500 from ::uuid.
+func TestBookings_ListFilterValidation(t *testing.T) {
+	h := setup(t)
+	for _, tc := range []struct{ name, query string }{
+		{"bad payment_status", "payment_status=bogus"},
+		{"one bad payment_status in CSV", "payment_status=unpaid,bogus"},
+		{"bad recurring_series_id", "recurring_series_id=not-a-uuid"},
+	} {
+		resp := doReq(t, h.router, "GET", "/bookings?"+tc.query, "tok-bk-a", "")
+		if resp.StatusCode != 400 {
+			t.Errorf("%s status=%d want 400 (body=%s)", tc.name, resp.StatusCode, readAll(t, resp))
+			continue
+		}
+		readAll(t, resp)
+	}
+}
+
 // TestBookings_Validation: outside facility hours → 400.
 func TestBookings_Validation(t *testing.T) {
 	h := setup(t)
