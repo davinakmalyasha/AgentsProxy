@@ -19,9 +19,8 @@
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_runtime') THEN
-    CREATE ROLE auth_runtime LOGIN;
+    CREATE ROLE auth_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
   END IF;
-  ALTER ROLE auth_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
 END $$;
 
 -- Let the migration/test administrator assume the role for privilege probes,
