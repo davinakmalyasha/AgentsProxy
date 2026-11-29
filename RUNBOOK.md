@@ -250,6 +250,13 @@ the optional boot-migration path on long-lived hosts). The server verifies
 the exact four serving role names and rejects superuser, BYPASSRLS,
 CREATEROLE, CREATEDB, or replication attributes before it starts.
 
+The audited alternative to the SQL editor is `db-migrate.yml` with
+`command=provision-roles`. It reads `PROVISION_PLATFORM_ADMIN_PASSWORD`,
+`PROVISION_AGENCY_RUNTIME_PASSWORD`, `PROVISION_AUTH_RUNTIME_PASSWORD`, and
+`PROVISION_SCHEMA_READER_PASSWORD` from the `production` environment, refuses
+empty or short values, and runs the same `ALTER ROLE` statements. Remove those
+secrets after the values are stored in the password manager and Vercel.
+
 ### 5b. Environment safety (enforced before any DB connection)
 
 * `ENV=development` + any non-loopback database host → boot fails. A

@@ -43,6 +43,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       s3_key: ${{ steps.offsite.outputs.s3_key }}
+      mode: ${{ steps.encrypt.outputs.mode }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -75,6 +76,7 @@ jobs:
         id: encrypt
         env:
           BACKUP_AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
+          BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
         run: |
           set -euo pipefail
           test -n "$BACKUP_AGE_RECIPIENT" || { echo "BACKUP_AGE_RECIPIENT is required"; exit 1; }
@@ -91,8 +93,15 @@ jobs:
           (cd backups && sha256sum "$(basename "$enc")" > "$(basename "$enc").sha256")
           echo "raw=$raw" >> "$GITHUB_OUTPUT"
           echo "enc=$enc" >> "$GITHUB_OUTPUT"
+          if [ -n "$BACKUP_S3_BUCKET" ]; then
+            echo "mode=s3" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=artifact" >> "$GITHUB_OUTPUT"
+            echo "::warning::BACKUP_S3_BUCKET is not configured; keeping the encrypted dump as a 90-day GitHub artifact instead of the offsite S3 copy"
+          fi
 
       - name: Configure AWS via GitHub OIDC
+        if: steps.encrypt.outputs.mode == 's3'
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: ${{ vars.BACKUP_AWS_ROLE_ARN }}
@@ -100,6 +109,7 @@ jobs:
 
       - name: Upload encrypted backup offsite
         id: offsite
+        if: steps.encrypt.outputs.mode == 's3'
         env:
           BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
           BACKUP_S3_PREFIX: ${{ vars.BACKUP_S3_PREFIX }}
@@ -136,7 +146,9 @@ jobs:
           path: |
             backups/*.sql.gz.age
             backups/*.sql.gz.age.sha256
-          retention-days: 7
+          # Without S3 this artifact is the only recovery point, so keep it
+          # for the full 90-day window the runbook allows.
+          retention-days: ${{ steps.encrypt.outputs.mode == 's3' && 7 || 90 }}
           if-no-files-found: error
 
   restore-smoke:
@@ -162,32 +174,7 @@ jobs:
         with:
           ref: main
 
-      - name: Configure AWS via GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
-        with:
-          role-to-assume: ${{ vars.BACKUP_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.BACKUP_AWS_REGION }}
-
-      - name: Download and decrypt
-        env:
-          BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
-          BACKUP_AGE_IDENTITY: ${{ secrets.BACKUP_AGE_IDENTITY }}
-        run: |
-          set -euo pipefail
-          test -n "$BACKUP_AGE_IDENTITY" || { echo "BACKUP_AGE_IDENTITY is required"; exit 1; }
-          key='${{ needs.dump.outputs.s3_key }}'
-          test -n "$key" || { echo "missing backup key"; exit 1; }
-          mkdir -p backups
-          aws s3 cp "s3://$BACKUP_S3_BUCKET/$key" "backups/$(basename "$key")" --only-show-errors
-          aws s3 cp "s3://$BACKUP_S3_BUCKET/$key.sha256" "backups/$(basename "$key").sha256" --only-show-errors
-          (cd backups && sha256sum -c "$(basename "$key").sha256")
-          printf '%s' "$BACKUP_AGE_IDENTITY" > /tmp/backup-age-key
-          chmod 600 /tmp/backup-age-key
-          trap 'rm -f /tmp/backup-age-key backups/db-backup.sql.gz' EXIT
-          age -d -i /tmp/backup-age-key -o backups/db-backup.sql.gz "backups/$(basename "$key")"
-          ls -lh backups/db-backup.sql.gz
-
-      - name: Install PostgreSQL 17 client
+      - name: Install PostgreSQL 17 client and age
         run: |
           set -euo pipefail
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor > /tmp/pgdg.gpg
@@ -196,7 +183,50 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client-17
+          sudo apt-get install -y -qq postgresql-client-17 age
+          age --version
+
+      - name: Configure AWS via GitHub OIDC
+        if: needs.dump.outputs.mode == 's3'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ vars.BACKUP_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.BACKUP_AWS_REGION }}
+
+      - name: Download encrypted backup from S3
+        if: needs.dump.outputs.mode == 's3'
+        env:
+          BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
+        run: |
+          set -euo pipefail
+          key='${{ needs.dump.outputs.s3_key }}'
+          test -n "$key" || { echo "missing backup key"; exit 1; }
+          mkdir -p backups
+          aws s3 cp "s3://$BACKUP_S3_BUCKET/$key" "backups/$(basename "$key")" --only-show-errors
+          aws s3 cp "s3://$BACKUP_S3_BUCKET/$key.sha256" "backups/$(basename "$key").sha256" --only-show-errors
+
+      - name: Download encrypted backup artifact
+        if: needs.dump.outputs.mode == 'artifact'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: db-backup-encrypted
+          path: backups
+
+      - name: Verify and decrypt
+        env:
+          BACKUP_AGE_IDENTITY: ${{ secrets.BACKUP_AGE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          test -n "$BACKUP_AGE_IDENTITY" || { echo "BACKUP_AGE_IDENTITY is required"; exit 1; }
+          mapfile -t files < <(find backups -maxdepth 1 -type f -name '*.sql.gz.age')
+          test "${#files[@]}" -eq 1 || { echo "expected one encrypted dump, found ${#files[@]}"; exit 1; }
+          enc="${files[0]}"
+          (cd backups && sha256sum -c "$(basename "$enc").sha256")
+          printf '%s' "$BACKUP_AGE_IDENTITY" > /tmp/backup-age-key
+          chmod 600 /tmp/backup-age-key
+          trap 'rm -f /tmp/backup-age-key backups/db-backup.sql.gz' EXIT
+          age -d -i /tmp/backup-age-key -o backups/db-backup.sql.gz "$enc"
+          ls -lh backups/db-backup.sql.gz
 
       - name: Restore + sanity
         run: |

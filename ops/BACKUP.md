@@ -88,6 +88,16 @@ BACKUP_AGE_IDENTITY=<private age identity>
 `BACKUP_DATABASE_URL` must use the `backup_reader` role created by migration
 062. Do not reuse the migration/admin credential.
 
+### Interim mode: no S3 bucket yet
+
+If `BACKUP_S3_BUCKET` is unset, the workflow still encrypts the dump with the
+age recipient and keeps it as a **90-day encrypted GitHub artifact**, and the
+restore smoke downloads that artifact instead of S3. This is an intentional
+degraded mode: it keeps encrypted, restorable backups running while the bucket
+and OIDC role are being provisioned. The job emits a warning annotation. Set
+`BACKUP_S3_BUCKET` and `BACKUP_AWS_ROLE_ARN` to switch to the offsite copy
+without any code change.
+
 ## 4. Test
 
 Run `.github/workflows/backup.yml` with **Run workflow** on `main`. The run is
