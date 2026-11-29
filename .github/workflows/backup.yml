@@ -224,7 +224,8 @@ jobs:
           (cd backups && sha256sum -c "$(basename "$enc").sha256")
           printf '%s' "$BACKUP_AGE_IDENTITY" > /tmp/backup-age-key
           chmod 600 /tmp/backup-age-key
-          trap 'rm -f /tmp/backup-age-key backups/db-backup.sql.gz' EXIT
+          # Keep the decrypted dump for the restore step; that step removes it.
+          trap 'rm -f /tmp/backup-age-key' EXIT
           age -d -i /tmp/backup-age-key -o backups/db-backup.sql.gz "$enc"
           ls -lh backups/db-backup.sql.gz
 
