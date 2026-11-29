@@ -11,6 +11,7 @@
 # Restores:
 #   psql "$DATABASE_ADMIN_URL" -f scripts/restore-roles.sql
 #   gunzip -c backup.sql.gz | psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1
+#   psql "$DATABASE_ADMIN_URL" -f scripts/restore-grants.sql
 #
 # DONE: PRD §H (backup) / STANDARDS §H
 
