@@ -11,6 +11,7 @@ import (
 	"fmt"
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	"github.com/davinakmalyasha/agents-proxy/internal/toolctx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -30,6 +31,9 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 			}
 			if err := json.Unmarshal(args, &p); err != nil || p.MemberID == "" {
 				return "error: member_id and amount required"
+			}
+			if p.ApprovalID == "" {
+				p.ApprovalID = toolctx.ApprovalID(ctx)
 			}
 			if p.Amount <= 0 {
 				return "error: amount must be > 0"

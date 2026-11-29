@@ -29,7 +29,15 @@ on:
           - status
           - check
           - plan
-        default: apply
+        default: status
+      phase:
+        description: "all = every migration; expand = backward-compatible; contract = post-deploy only"
+        type: choice
+        options:
+          - all
+          - expand
+          - contract
+        default: expand
 
 permissions:
   contents: read
@@ -68,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$DATABASE_ADMIN_URL" || { echo "PROD_DATABASE_ADMIN_URL is not set"; exit 1; }
-          go run ./cmd/migrate "${{ inputs.command }}"
+          go run ./cmd/migrate "${{ inputs.command }}" --phase "${{ inputs.phase }}"
 
       - name: Verify ledger is clean after apply
         if: inputs.command == 'apply'
@@ -80,7 +88,13 @@ jobs:
           ALLOW_ORIGINS: https://dfdagency.vercel.app
           LLM_API_KEY: migrate-unused
           ADMIN_API_KEY: migrate-unused
-        run: go run ./cmd/migrate check
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.phase }}" == "contract" ]]; then
+            go run ./cmd/migrate check --phase all
+          else
+            go run ./cmd/migrate check --phase "${{ inputs.phase }}"
+          fi
 
       - name: Show ledger
         env:

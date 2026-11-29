@@ -42,6 +42,13 @@ const allMigrationLockID = 734560
 // backfilled on the first run (trust-on-first-use), so the rollout does not
 // require a manual data migration.
 func Migrate(ctx context.Context, pool *Pool) error {
+	return MigratePhase(ctx, pool, MigrationPhaseAll)
+}
+
+// MigratePhase applies only the selected platform phase. Checksums for every
+// embedded file are still verified, including deferred contract migrations,
+// so an expand run cannot hide drift in the later contract.
+func MigratePhase(ctx context.Context, pool *Pool, phase MigrationPhase) error {
 	entries, err := migrationsFS.ReadDir("migrations")
 	if err != nil {
 		return fmt.Errorf("read migrations: %w", err)
@@ -154,6 +161,9 @@ func Migrate(ctx context.Context, pool *Pool) error {
 	}
 
 	for _, name := range pending {
+		if !PhaseIncludes(phase, name, true) {
+			continue
+		}
 		if _, err := bootTx.Exec(ctx, string(bodies[name])); err != nil {
 			_ = bootTx.Rollback(ctx)
 			return fmt.Errorf("apply %s: %w", name, err)

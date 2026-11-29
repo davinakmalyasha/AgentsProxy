@@ -1,17 +1,22 @@
-// DONE: PRD 6.1, 6.2 (usage row + quota cache incr) / STANDARDS A
+// DONE: PRD 6.1, 6.2 (usage ledger + durable quota finalization) / STANDARDS A
 package usage
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/quota"
-	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
 )
+
+// ErrUsageUnknown means the provider returned no authoritative token counts.
+// The caller must leave the durable reservation active rather than record $0
+// or release an estimate for a call that may already have spent tokens.
+var ErrUsageUnknown = errors.New("provider usage is unknown")
 
 // Per-million-token prices (USD), set from config at boot (main.go).
 // The estimate reported to every tenant; a provider swap changes the
@@ -21,61 +26,31 @@ var (
 	CostOutPerMtok = 0.28
 )
 
-// Record inserts a usage row (synchronous, source of truth) and
-// best-effort increments the monthly quota cache in Redis.
-//
-// The insert is one definer RPC (migration 089): the old BEGIN/set_config/
-// INSERT/COMMIT sequence was four round trips for one row. The definer is
-// owned by the role that may write usage and granted EXECUTE only to
-// app_runtime; the FK and CHECK constraints still validate every value.
-//
-// The counter write is one atomic Lua call (INCRBY + creator-set
-// EXPIREAT): the old read-the-result-then-EXPIRE split misdetected
-// creation whenever the pre-existing value happened to equal the
-// delta, leaking immortal keys — and the 30s-vs-31d dual TTL meant a
-// repopulated key silently became a 30-second key, forcing a full
-// month SUM on the next request.
+// Record appends usage for a deliberately non-reserved caller. The row remains
+// authoritative; Redis is rebuilt from the complete PostgreSQL monthly
+// aggregate after the insert and is never incremented from a one-row seed.
 func Record(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID, model, kind string, tokensIn, tokensOut int) error {
-	// Last line of defense: provider counts are untrusted input. A
-	// negative value here would decrement the monthly quota counter and
-	// issue a negative cost. The DB CHECK constraint added in migration
-	// 099 enforces the same invariant server-side.
 	tokensIn, tokensOut = clampTokens(tokensIn, tokensOut)
 	if err := recordDB(ctx, db, clientID, model, kind, tokensIn, tokensOut); err != nil {
 		return err
 	}
-	if rdb != nil {
-		if _, err := redisx.IncrByExpireAtRun(ctx, rdb,
-			quota.MonthKey(clientID), int64(tokensIn+tokensOut), quota.MonthExpiry()); err != nil {
-			// INCRBY creates the key if it is absent. After a Redis
-			// restart that would freeze the counter at this one row and
-			// hide all earlier usage until month end. Delete it so the
-			// next Check rebuilds from PostgreSQL.
-			slog.Warn("quota cache incr failed; invalidating cache key", "err", err, "client_id", clientID)
-			_ = rdb.Del(ctx, quota.MonthKey(clientID)).Err()
-		}
-	}
+	// Cache rebuild failure cannot turn a committed usage row into a failed
+	// metering call (which could invite a duplicate retry).
+	quota.RefreshCache(ctx, db, rdb, clientID, time.Now())
 	return nil
 }
 
-// RecordWithReservation records the authoritative usage row and atomically
-// replaces this call's reservation with the actual token count. If either
-// step fails the caller MUST leave the reservation in place; over-counting
-// is recoverable, under-counting is not.
-func RecordWithReservation(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID, model, kind string, tokensIn, tokensOut, reserved int) error {
+// RecordWithReservation finalizes one reserved provider call. The usage INSERT
+// and active->committed reservation transition happen in one PostgreSQL RPC.
+// A Redis failure is only a cache failure and never deletes/refunds another
+// request's durable reservation.
+func RecordWithReservation(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, res quota.Reservation, model, kind string, tokensIn, tokensOut int) error {
 	tokensIn, tokensOut = clampTokens(tokensIn, tokensOut)
-	if err := recordDB(ctx, db, clientID, model, kind, tokensIn, tokensOut); err != nil {
-		return err
+	if tokensIn == 0 && tokensOut == 0 {
+		return ErrUsageUnknown
 	}
-	if rdb == nil {
-		return nil
-	}
-	if err := quota.CommitUsage(ctx, rdb, clientID, tokensIn+tokensOut, reserved); err != nil {
-		slog.Warn("quota commit failed; invalidating cache key", "err", err, "client_id", clientID)
-		_ = rdb.Del(ctx, quota.MonthKey(clientID)).Err()
-		return err
-	}
-	return nil
+	return quota.CommitReservation(ctx, db, rdb, res, model, kind,
+		tokensIn, tokensOut, EstimateCost(tokensIn, tokensOut))
 }
 
 func recordDB(ctx context.Context, db *pgxpool.Pool, clientID, model, kind string, tokensIn, tokensOut int) error {

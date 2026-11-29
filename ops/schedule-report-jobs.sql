@@ -5,14 +5,16 @@
 -- or stale working rows); steady state takes no row locks and writes no WAL.
 --
 -- Setup per environment (once):
---   select vault.create_secret('https://agents-proxy-nine.vercel.app',
---                              'report_worker_url');
+--   select vault.create_secret('<https-backend-origin>', 'report_worker_url');
 --   select vault.create_secret('<REPORT_WORKER_TOKEN>', 'report_worker_token');
 -- The token must match the backend env REPORT_WORKER_TOKEN. While either
 -- secret is missing the tick is a no-op (RETURN 0) — never an open call.
 --
 -- The tick also reaps 'working' jobs orphaned by a crashed worker
 -- (10-minute window) back to pending, mirroring reap_stale_claims.
+-- Expired rows are never reaped into a claimable state.
+--
+-- Verify locally: psql "$DATABASE_ADMIN_URL" -f ops/verify-schedule-report-jobs.sql
 
 CREATE OR REPLACE FUNCTION private.tick_report_jobs()
 RETURNS integer
@@ -28,25 +30,29 @@ BEGIN
   -- no writes, no row locks. The reap below runs only when a probe finds
   -- work. Semantics match the old reap-first order: stale 'working' rows
   -- are still converted to pending before the build decision.
-  IF NOT EXISTS (SELECT 1 FROM public.report_jobs WHERE status = 'pending')
+  IF NOT EXISTS (SELECT 1 FROM public.report_jobs WHERE status = 'pending' AND expires_at > pg_catalog.now())
      AND NOT EXISTS (SELECT 1 FROM public.report_jobs
-                      WHERE status = 'working'
+                      WHERE status = 'working' AND expires_at > pg_catalog.now()
                         AND claimed_at < pg_catalog.now() - interval '10 minutes') THEN
     RETURN 0;
   END IF;
 
   UPDATE public.report_jobs
      SET status = 'pending', claimed_at = NULL, updated_at = pg_catalog.now()
-   WHERE status = 'working'
+   WHERE status = 'working' AND expires_at > pg_catalog.now()
      AND claimed_at < pg_catalog.now() - interval '10 minutes';
 
-  IF NOT EXISTS (SELECT 1 FROM public.report_jobs WHERE status = 'pending') THEN
+  IF NOT EXISTS (SELECT 1 FROM public.report_jobs WHERE status = 'pending' AND expires_at > pg_catalog.now()) THEN
     RETURN 0;
   END IF;
 
   SELECT decrypted_secret INTO v_url FROM vault.decrypted_secrets WHERE name = 'report_worker_url';
   SELECT decrypted_secret INTO v_tok FROM vault.decrypted_secrets WHERE name = 'report_worker_token';
-  IF v_url IS NULL OR v_tok IS NULL OR v_url = '' OR v_tok = '' THEN
+  v_url := btrim(v_url);
+  -- Missing/misconfigured secrets fail closed. Only an HTTPS origin is
+  -- accepted; a path, query, fragment, userinfo or whitespace is rejected.
+  IF v_url IS NULL OR v_tok IS NULL OR length(v_tok) < 32
+     OR v_url !~ '^https://[^[:space:]/?#@]+$' THEN
     RETURN 0;
   END IF;
 
@@ -65,6 +71,7 @@ END;
 $$;
 ALTER FUNCTION private.tick_report_jobs() OWNER TO postgres;
 REVOKE ALL ON FUNCTION private.tick_report_jobs() FROM PUBLIC;
+-- pg_cron executes the schedule as its owner; no PUBLIC invoke path remains.
 
 SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname = 'report-jobs-tick';
 SELECT cron.schedule('report-jobs-tick', '* * * * *', $$SELECT private.tick_report_jobs()$$);

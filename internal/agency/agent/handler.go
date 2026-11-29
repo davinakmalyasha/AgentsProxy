@@ -65,8 +65,11 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/articles", h.listArticles)
 	r.Post("/articles", h.createArticle)
 	r.Patch("/articles/{id}", h.updateArticle)
+}
 
-	r.Post("/whatsapp/send", h.whatsappSend)
+// WhatsAppSend is mounted separately with an explicit comms:send guard.
+func (h *Handler) WhatsAppSend(w http.ResponseWriter, r *http.Request) {
+	h.whatsappSend(w, r)
 }
 
 func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {

@@ -104,7 +104,7 @@ DATABASE_ADMIN_URL="$BENCH_ADMIN_URL" \
 LLM_API_KEY=bench-unused \
 ADMIN_API_KEY=bench-unused \
 ALLOW_ORIGINS='*' \
-go run ./cmd/migrate apply >/dev/null
+go run ./cmd/migrate apply --phase all >/dev/null
 
 SEED_OUT=$(go run ./cmd/benchseed \
     -admin-url "$BENCH_ADMIN_URL" \

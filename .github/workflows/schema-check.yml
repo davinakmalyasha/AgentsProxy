@@ -21,8 +21,8 @@ permissions:
 
 jobs:
   check:
-    # Read-only, but it still carries the production admin DSN. Never run a
-    # branch-supplied checkout with that credential.
+    # Read-only and carries only the schema_reader credential. Still never
+    # run a branch-supplied checkout with a production secret.
     if: github.ref == 'refs/heads/main'
     environment: production
     runs-on: ubuntu-latest
@@ -46,4 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$DATABASE_ADMIN_URL" || { echo "PROD_SCHEMA_READER_URL is not set"; exit 1; }
-          go run ./cmd/migrate check
+          # Expand is the rolling-release gate; applied contract migrations
+          # are still checksum/drift checked, but a deferred 111 does not
+          # page during the expand window.
+          go run ./cmd/migrate check --phase expand

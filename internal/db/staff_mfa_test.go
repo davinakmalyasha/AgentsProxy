@@ -45,14 +45,15 @@ func TestStaffMFADefinerLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Release()
-	if _, err := c.Exec(ctx, "SET ROLE app_runtime"); err != nil {
+	if _, err := c.Exec(ctx, "SET ROLE auth_runtime"); err != nil {
 		t.Fatal(err)
 	}
 	defer c.Exec(context.Background(), "RESET ROLE")
 
+	ciphertextInput := make([]byte, 48)
 	if _, err := c.Exec(ctx,
 		`SELECT private.staff_mfa_upsert($1,'user-1',$2::bytea,'["recovery-hash"]'::jsonb,false,NULL)`,
-		tenant, []byte{1, 2, 3}); err != nil {
+		tenant, ciphertextInput); err != nil {
 		t.Fatal(err)
 	}
 	var enabled pgtype.Timestamptz
@@ -62,13 +63,13 @@ func TestStaffMFADefinerLifecycle(t *testing.T) {
 		Scan(&enabled, &ciphertext); err != nil {
 		t.Fatal(err)
 	}
-	if enabled.Valid || len(ciphertext) != 3 {
+	if enabled.Valid || len(ciphertext) != 48 {
 		t.Fatalf("pending enrollment = enabled:%v ciphertext:%v", enabled.Valid, ciphertext)
 	}
 
 	if _, err := c.Exec(ctx,
 		`SELECT private.staff_mfa_upsert($1,'user-1',$2::bytea,'["recovery-hash"]'::jsonb,true,100)`,
-		tenant, []byte{1, 2, 3}); err != nil {
+		tenant, ciphertextInput); err != nil {
 		t.Fatal(err)
 	}
 	var ok bool

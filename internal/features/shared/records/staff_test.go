@@ -61,7 +61,7 @@ func TestRecords_StaffSession(t *testing.T) {
 		_, _ = h.admin.Exec(context.Background(), `DELETE FROM staff_sessions WHERE token_hash = $1`, hash)
 	})
 
-	auth := authapi.New(h.pool, h.rdb)
+	auth := authapi.New(h.pool, h.rdb, h.admin)
 	auth.RegisterProvider("tenant-a", staffProvider{user: authapi.User{
 		ID: userID, TenantID: "tenant-a", Email: "staff@test.dev", Role: "owner",
 		ClientID: clientID, Vertical: "fnb", Features: []string{"records"},

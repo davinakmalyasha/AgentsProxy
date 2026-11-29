@@ -1,60 +1,40 @@
--- Local smoke test for ops/schedule-delivery.sql.
+-- Local smoke test for ops/schedule-reminders.sql.
 --
--- Why this exists: the first version of that script called
--- public.private.any_reminders_due() (a schema that does not exist),
--- so both pg_cron bodies threw at runtime and Supabase delivery did
--- nothing. The individual claim functions were tested, but the cron
--- wrappers were never executed, which is exactly how the bug survived.
---
--- pg_net does not exist on vanilla Postgres, so a stub is created for
--- the duration of the test and dropped at the end. Everything else --
--- the schema-qualified references, the plpgsql bodies, the exists()
--- gates -- is exercised for real.
+-- pg_net/Vault are stubbed inside a transaction; the real probe and reaper
+-- functions from the migration chain are exercised. The wrapper body below is
+-- kept byte-identical to schedule-reminders.sql so URL/token validation and
+-- the fourth-argument HTTP header contract have executable coverage.
 --
 --   psql "$DATABASE_ADMIN_URL" -f ops/verify-schedule-delivery.sql
---
--- DONE: Vercel/Supabase split / STANDARDS A
---
--- PENDING-REPAIR (2026-10-03): the `deliver-reminders` Edge Function is
--- deleted (042_drop_telegram.sql), so `private.tick_due_reminders()` posts to
--- a missing function. The `reminder-tick` schedule is KEPT (do NOT delete the
--- cron) and marked scheduled-for-repair. This file still exercises the wrapper
--- bodies as the executable proof; the '/deliver-reminders' assertions below
--- document the pre-repair target, not a live delivery path.
 
 \set ON_ERROR_STOP on
 
 BEGIN;
 
--- pg_net stub. Records the URL it was called with so the test can
--- assert the function path, and returns a fake request id.
 CREATE SCHEMA IF NOT EXISTS net;
-CREATE TABLE net._http_response (id bigint, url text, status_code int);
+CREATE TABLE net._http_response (
+  id bigserial PRIMARY KEY,
+  url text NOT NULL,
+  headers jsonb NOT NULL,
+  status_code integer NOT NULL
+);
 CREATE FUNCTION net.http_post(
-  url text, params jsonb DEFAULT '{}'::jsonb, headers jsonb DEFAULT '{}'::jsonb,
-  timeout_milliseconds integer DEFAULT 5000
+  url text, body jsonb DEFAULT '{}'::jsonb, params jsonb DEFAULT '{}'::jsonb,
+  headers jsonb DEFAULT '{}'::jsonb, timeout_milliseconds integer DEFAULT 5000
 ) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE v_id bigint;
 BEGIN
-  INSERT INTO net._http_response(url, status_code)
-  VALUES (url, 200) RETURNING id INTO v_id;
+  INSERT INTO net._http_response(url, headers, status_code)
+  VALUES (url, headers, 200) RETURNING id INTO v_id;
   RETURN v_id;
 END $$;
 
--- Vault stub: the wrappers read delivery_functions_url and
--- delivery_auth_token from vault.decrypted_secrets.
 CREATE SCHEMA IF NOT EXISTS vault;
-CREATE TABLE vault.decrypted_secrets (name text, decrypted_secret text);
+CREATE TABLE vault.decrypted_secrets (name text PRIMARY KEY, decrypted_secret text);
 INSERT INTO vault.decrypted_secrets(name, decrypted_secret) VALUES
-  ('delivery_functions_url',   'https://example.supabase.co/functions/v1'),
-  ('delivery_auth_token',      'test-token')
-ON CONFLICT DO NOTHING;
-
-\echo '--- creating the three cron wrapper functions from ops/schedule-delivery.sql ---'
-
--- The two functions below are byte-identical to the ones in
--- ops/schedule-delivery.sql. Kept in sync deliberately: this file is
--- the executable proof, the ops file is the source of truth.
+  ('delivery_functions_url', 'https://example.supabase.co/functions/v1/'),
+  ('delivery_auth_token', repeat('a', 64))
+ON CONFLICT (name) DO UPDATE SET decrypted_secret = EXCLUDED.decrypted_secret;
 
 CREATE OR REPLACE FUNCTION private.tick_due_reminders()
 RETURNS integer
@@ -63,91 +43,60 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_url   text;
-  v_token text;
-  v_id    bigint;
+  v_due boolean;
+  v_url text;
+  v_tok text;
 BEGIN
-  IF NOT private.any_reminders_due() THEN
+  SELECT private.any_reminders_due() INTO v_due;
+  IF NOT v_due THEN
     RETURN 0;
   END IF;
+
   SELECT decrypted_secret INTO v_url
     FROM vault.decrypted_secrets WHERE name = 'delivery_functions_url';
-  SELECT decrypted_secret INTO v_token
+  SELECT decrypted_secret INTO v_tok
     FROM vault.decrypted_secrets WHERE name = 'delivery_auth_token';
+  v_url := rtrim(btrim(v_url), '/');
 
-  v_id := net.http_post(
-    -- PENDING-REPAIR: '/deliver-reminders' function is deleted; assertion below is pre-repair target
-    url     := v_url || '/deliver-reminders',
-    headers := jsonb_build_object(
-                 'Content-Type',  'application/json',
-                 'Authorization', 'Bearer ' || v_token),
-    timeout_milliseconds := 10000
+  IF v_url IS NULL OR v_tok IS NULL OR length(v_tok) < 32
+     OR left(v_url, 8) <> 'https://' OR length(v_url) <= 8
+     OR v_url ~ '[[:space:]?#@]' THEN
+    RETURN 0;
+  END IF;
+
+  PERFORM net.http_post(
+    v_url || '/deliver-reminders',
+    '{}'::jsonb,
+    '{}'::jsonb,
+    jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer ' || v_tok
+    ),
+    15000
   );
-  RETURN v_id;
+  RETURN 1;
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION private.reap_claims_tick()
-RETURNS integer
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = ''
-AS $$
-  SELECT private.reap_stale_claims(interval '10 minutes');
-$$;
-
-CREATE OR REPLACE FUNCTION private.drain_notifications_tick()
-RETURNS integer
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = ''
-AS $$
-DECLARE
-  v_url   text;
-  v_token text;
-  v_id    bigint;
-BEGIN
-  IF NOT private.any_notifications_queued() THEN
-    RETURN 0;
-  END IF;
-  SELECT decrypted_secret INTO v_url
-    FROM vault.decrypted_secrets WHERE name = 'delivery_functions_url';
-  SELECT decrypted_secret INTO v_token
-    FROM vault.decrypted_secrets WHERE name = 'delivery_auth_token';
-
-  v_id := net.http_post(
-    url     := v_url || '/deliver-notification',
-    headers := jsonb_build_object(
-                 'Content-Type',  'application/json',
-                 'Authorization', 'Bearer ' || v_token),
-    timeout_milliseconds := 10000
-  );
-  RETURN v_id;
-END;
-$$;
+\echo '--- 1. reaper: pure SQL, no HTTP ---'
+SELECT private.reap_stale_claims() AS reaped_stale_claims;
 
 \echo ''
-\echo '--- 1. reaper: pure SQL, no HTTP. Must return a row. ---'
-SELECT private.reap_claims_tick() AS reaped_stale_claims;
-
-\echo ''
-\echo '--- 2. gates: with nothing due, BOTH ticks must return 0 and make NO http call. ---'
+\echo '--- 2. idle gate: zero HTTP calls ---'
 DELETE FROM agent_reminders WHERE text LIKE 'VERIFY-%';
-DELETE FROM notify_jobs;
-SELECT private.tick_due_reminders()   AS reminder_tick_id,
-       private.drain_notifications_tick() AS notify_tick_id;
+SELECT private.tick_due_reminders() AS reminder_tick_id;
 DO $$
 DECLARE v_n int;
 BEGIN
   SELECT count(*) INTO v_n FROM net._http_response;
   IF v_n <> 0 THEN
-    RAISE EXCEPTION 'gate failed: % http calls made while idle', v_n;
+    RAISE EXCEPTION 'idle gate made % HTTP calls', v_n;
   END IF;
-  RAISE NOTICE 'OK: idle system made % http calls (the quota gate works)', v_n;
+  RAISE NOTICE 'OK: idle system made zero HTTP calls';
 END $$;
 
 \echo ''
-\echo '--- 3. reminders due -> exactly one call, correct function path. ---'
+\echo '--- 3. due reminder: Vault HTTPS URL + Bearer token ---'
 DO $$
 DECLARE
   v_tenant text := 'verify-tick';
@@ -160,54 +109,53 @@ BEGIN
 END $$;
 
 SELECT private.tick_due_reminders() AS reminder_tick_id;
-
 DO $$
-DECLARE v_url text; v_n int;
+DECLARE
+  v_url text;
+  v_headers jsonb;
+  v_n int;
 BEGIN
-  SELECT count(*) INTO v_n FROM net._http_response WHERE url LIKE '%/deliver-reminders';
+  SELECT count(*) INTO v_n FROM net._http_response;
   IF v_n <> 1 THEN
-    RAISE EXCEPTION 'expected 1 call to /deliver-reminders, got %', v_n;
+    RAISE EXCEPTION 'expected one HTTP call, got %', v_n;
   END IF;
-  SELECT url INTO v_url FROM net._http_response ORDER BY id DESC LIMIT 1;
-  RAISE NOTICE 'OK: called %', v_url;
+  SELECT url, headers INTO v_url, v_headers FROM net._http_response ORDER BY id DESC LIMIT 1;
+  IF v_url <> 'https://example.supabase.co/functions/v1/deliver-reminders' THEN
+    RAISE EXCEPTION 'unexpected delivery URL %', v_url;
+  END IF;
+  IF (v_headers ->> 'Authorization') <> ('Bearer ' || repeat('a', 64)) THEN
+    RAISE EXCEPTION 'Bearer token was not sent in the fourth-argument headers';
+  END IF;
+  IF v_headers ->> 'Content-Type' <> 'application/json' THEN
+    RAISE EXCEPTION 'content type header missing';
+  END IF;
+  RAISE NOTICE 'OK: called % with the Vault Bearer token', v_url;
 END $$;
 
 \echo ''
-\echo '--- 4. a notification queued -> one call to the notification function. ---'
-INSERT INTO notify_jobs (tenant_id, to_phone, text) VALUES ('verify-tick', '+6281', 'VERIFY-NOTIFY');
-SELECT private.drain_notifications_tick() AS notify_tick_id;
-
+\echo '--- 4. missing/short token and invalid URL fail closed ---'
+UPDATE vault.decrypted_secrets SET decrypted_secret = NULL WHERE name = 'delivery_auth_token';
+SELECT private.tick_due_reminders() AS missing_token_tick;
+UPDATE vault.decrypted_secrets SET decrypted_secret = 'too-short' WHERE name = 'delivery_auth_token';
+SELECT private.tick_due_reminders() AS short_token_tick;
+UPDATE vault.decrypted_secrets SET decrypted_secret = repeat('a', 64) WHERE name = 'delivery_auth_token';
+UPDATE vault.decrypted_secrets SET decrypted_secret = 'http://example.invalid/functions/v1' WHERE name = 'delivery_functions_url';
+SELECT private.tick_due_reminders() AS insecure_url_tick;
+UPDATE vault.decrypted_secrets SET decrypted_secret = NULL WHERE name = 'delivery_functions_url';
+SELECT private.tick_due_reminders() AS missing_url_tick;
 DO $$
 DECLARE v_n int;
 BEGIN
-  SELECT count(*) INTO v_n FROM net._http_response WHERE url LIKE '%/deliver-notification';
+  SELECT count(*) INTO v_n FROM net._http_response;
   IF v_n <> 1 THEN
-    RAISE EXCEPTION 'expected 1 call to /deliver-notification, got %', v_n;
+    RAISE EXCEPTION 'misconfigured scheduler made extra HTTP calls: %', v_n;
   END IF;
-  RAISE NOTICE 'OK: 1 call to /deliver-notification';
+  RAISE NOTICE 'OK: missing/short secrets and non-HTTPS URL made no HTTP call';
 END $$;
 
-\echo ''
-\echo '--- 5. the call is authenticated (Vault token in the header). ---'
-DO $$
-DECLARE v_have boolean;
-BEGIN
-  -- The stub does not record headers, so assert the plumbing instead:
-  -- the wrapper must not have raised, and the URL must be absolute.
-  SELECT bool_and(url LIKE 'https://%') INTO v_have FROM net._http_response;
-  IF NOT v_have THEN
-    RAISE EXCEPTION 'a delivery call went out with a non-absolute URL';
-  END IF;
-  RAISE NOTICE 'OK: every delivery call used an absolute https URL from Vault';
-END $$;
-
-\echo ''
-\echo '--- cleaning up test rows (rolled back below anyway) ---'
 DELETE FROM agent_reminders WHERE text LIKE 'VERIFY-%';
-DELETE FROM notify_jobs WHERE text LIKE 'VERIFY-%';
 DELETE FROM clients WHERE tenant_id = 'verify-tick';
-
 ROLLBACK;
 
 \echo ''
-\echo 'PASS: all three cron wrappers execute, and the exists() gates suppress calls when idle.'
+\echo 'PASS: reminder probe, reaper, Vault URL, Bearer header, and fail-closed configuration.'

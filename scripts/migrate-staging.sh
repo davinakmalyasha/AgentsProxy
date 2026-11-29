@@ -31,4 +31,4 @@ case "$DATABASE_ADMIN_URL" in
 esac
 
 echo "[staging] applying platform + project migrations"
-go run ./cmd/migrate
+go run ./cmd/migrate apply --phase expand

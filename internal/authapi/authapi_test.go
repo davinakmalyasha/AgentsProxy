@@ -146,6 +146,7 @@ func setup(t *testing.T) (*Auth, *pgxpool.Pool, *fakeProvider, context.Context) 
 	cleanup := func() {
 		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer ccancel()
+		_, _ = pool.Exec(cctx, `DELETE FROM public.auth_audit_log WHERE tenant_id=$1`, tenant)
 		_, _ = pool.Exec(cctx, `DELETE FROM public.clients WHERE tenant_id=$1`, tenant)
 	}
 	cleanup()

@@ -1,5 +1,4 @@
--- 102_registry_and_definer_scope.sql — the runtime loses direct access to
--- the tenant registry.
+-- 102_registry_and_definer_scope.sql — expand the tenant-registry boundary.
 --
 -- app_runtime used to hold SELECT on public.clients so every request could
 -- resolve a token or tenant slug. That put the whole registry — names,
@@ -12,8 +11,9 @@
 -- the routing/serving columns and never token_hash. platform_admin keeps
 -- direct registry access for provisioning and boot audits.
 --
--- Additive until the final REVOKE, which is intentionally last: the
--- binary that ships with this migration already calls the definers.
+-- This is the additive/expand half. The old binary still reads clients
+-- directly, so the policy and SELECT grant remain until the post-deploy
+-- contract migration (111) runs after every old instance is drained.
 
 GRANT SELECT ON public.clients TO registry_reader;
 
@@ -96,9 +96,7 @@ TO app_runtime;
 
 GRANT EXECUTE ON FUNCTION private.tenant_registry() TO platform_admin, schema_reader;
 
--- The runtime reads the registry only through the definers above.
-DROP POLICY IF EXISTS clients_read_runtime ON public.clients;
-REVOKE SELECT ON public.clients FROM app_runtime;
-
+-- Keep the legacy policy/grant during the rolling compatibility window.
+-- 111_registry_contract.sql removes them after the new binary is live.
 COMMENT ON TABLE public.clients IS
-  'Tenant registry. app_runtime resolves it only through private.client_by_token/tenant_lookup; platform_admin owns provisioning.';
+  'Tenant registry. New binaries resolve through private.client_by_token/tenant_lookup; direct app_runtime access is removed by contract migration 111.';

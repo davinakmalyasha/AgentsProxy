@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
@@ -28,7 +29,21 @@ func approvalOwner(r *http.Request, auth *authapi.Auth) (*authapi.User, bool) {
 	if err != nil || u.Role != clientctx.RoleOwner {
 		return nil, false
 	}
+	recent, err := auth.SessionRecent(r.Context(), tok)
+	if err != nil || !recent {
+		return nil, false
+	}
 	return u, true
+}
+
+func (h *AgentChat) approvalPool() *pgxpool.Pool {
+	if h != nil && h.PlatformPool != nil {
+		return h.PlatformPool
+	}
+	if h != nil {
+		return h.Pool
+	}
+	return nil
 }
 
 // Approvals lists pending/approved capabilities for the caller's tenant.
@@ -38,7 +53,12 @@ func (h *AgentChat) Approvals(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "owner session required")
 		return
 	}
-	rows, err := h.Pool.Query(r.Context(),
+	pool := h.approvalPool()
+	if pool == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "approval store unavailable")
+		return
+	}
+	rows, err := pool.Query(r.Context(),
 		`SELECT id::text, tool_name, user_id, session_id, args, status, expires_at, created_at
 		   FROM private.agent_approval_list($1)`, u.TenantID)
 	if err != nil {
@@ -98,8 +118,13 @@ func (h *AgentChat) DecideApproval(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "decision must be approved or denied")
 		return
 	}
+	pool := h.approvalPool()
+	if pool == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "approval store unavailable")
+		return
+	}
 	var changed bool
-	if err := h.Pool.QueryRow(r.Context(),
+	if err := pool.QueryRow(r.Context(),
 		`SELECT private.agent_approval_decide($1::uuid,$2,$3,$4)`,
 		id, u.TenantID, u.Email, req.Decision).Scan(&changed); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal")

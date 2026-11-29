@@ -339,6 +339,14 @@ func (s *Store) CreateSignup(ctx context.Context, username, email, passwordHash,
 	return id, err
 }
 
+// DeleteSignup removes a pending signup after a delivery failure so a
+// transient mail outage does not squat the address for the full TTL.
+func (s *Store) DeleteSignup(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx,
+		`DELETE FROM signup_requests WHERE id = $1 AND consumed_at IS NULL`, id)
+	return err
+}
+
 // VerifySignup checks a code and atomically creates the CLIENT. It returns
 // (user, tokenVersion, ok, locked). A username race is resolved by trying
 // deterministic suffixes inside the same transaction.
@@ -455,22 +463,36 @@ func (s *Store) ResendSignup(ctx context.Context, signupID int64, secret, codeHa
 }
 
 // ChangePassword verifies the current password, sets the new hash, bumps the
-// token version so other sessions die, and returns the new version.
+// token version so other sessions die, and returns the new version. The read
+// and write share one row-locked transaction: two concurrent requests cannot
+// both validate the old password and then overwrite each other's new hash.
 func (s *Store) ChangePassword(ctx context.Context, userID int64, currentPassword, newHash string) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
 	var hash string
-	if err := s.pool.QueryRow(ctx, `SELECT password_hash FROM users
-		WHERE id = $1 AND deleted_at IS NULL`, userID).Scan(&hash); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT password_hash FROM users
+		WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, userID).Scan(&hash); err != nil {
 		return 0, err
 	}
 	if !SecureCompare(currentPassword, hash) {
 		return 0, errWrongPassword
 	}
 	var version int
-	err := s.pool.QueryRow(ctx, `UPDATE users
+	if err := tx.QueryRow(ctx, `UPDATE users
 		SET password_hash = $1, password_login_enabled = true,
 		    token_version = token_version + 1
-		WHERE id = $2 RETURNING token_version`, newHash, userID).Scan(&version)
-	return version, err
+		WHERE id = $2 AND password_hash = $3 RETURNING token_version`,
+		newHash, userID, hash).Scan(&version); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return version, nil
 }
 
 // TokenVersion returns the current session version for re-issue.

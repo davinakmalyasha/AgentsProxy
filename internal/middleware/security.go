@@ -4,19 +4,39 @@
 package middleware
 
 import (
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
 // ForceHTTPS redirects a request that did not arrive over TLS at a trusted
-// edge. The old implementation only looked for an explicit
-// X-Forwarded-Proto=http, so a direct plain-HTTP request without that header
-// was served. XFP=https is trusted only from a configured proxy (or Vercel);
-// a direct client cannot spoof it. The loopback compose healthcheck is
-// exempted so it can still probe /healthz.
-func ForceHTTPS() func(http.Handler) http.Handler {
+// edge. XFP=https is trusted only from a configured proxy (or Vercel); a
+// direct client cannot spoof it. The loopback compose healthcheck is exempted.
+//
+// allowedHosts is the canonical public-host allowlist. With no explicit list,
+// only loopback hosts may receive a redirect: reflecting an arbitrary Host
+// header would turn this middleware into an open redirect. Deployments that
+// want direct-origin redirects must pass their public API hostname(s).
+func ForceHTTPS(allowedHosts ...string) func(http.Handler) http.Handler {
+	return ForceHTTPSMode("overwrite", allowedHosts...)
+}
+
+// ForceHTTPSMode uses the trusted proxy topology when reading
+// X-Forwarded-Proto. In append mode the proxy appends the real hop, so the
+// rightmost value is authoritative; the leftmost value is client-controlled.
+func ForceHTTPSMode(mode string, allowedHosts ...string) func(http.Handler) http.Handler {
+	appendMode := strings.EqualFold(strings.TrimSpace(mode), "append")
+	allowed := make(map[string]struct{}, len(allowedHosts))
+	for _, raw := range allowedHosts {
+		if host, ok := canonicalHTTPSHost(raw); ok {
+			allowed[host] = struct{}{}
+		}
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.TLS != nil {
@@ -28,14 +48,89 @@ func ForceHTTPS() func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if trusted && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			if trusted && forwardedProtoHTTPS(r.Header.Get("X-Forwarded-Proto"), appendMode) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			target := "https://" + r.Host + r.URL.RequestURI()
-			http.Redirect(w, r, target, http.StatusPermanentRedirect)
+			host, ok := canonicalHTTPSHost(r.Host)
+			if !ok {
+				http.Error(w, "invalid host", http.StatusBadRequest)
+				return
+			}
+			if len(allowed) == 0 {
+				if !loopbackRedirectHost(host) {
+					http.Error(w, "HTTPS redirect host is not configured", http.StatusBadRequest)
+					return
+				}
+			} else if _, ok := allowed[host]; !ok {
+				http.Error(w, "HTTPS redirect host is not allowed", http.StatusBadRequest)
+				return
+			}
+			requestURI := r.URL.RequestURI()
+			if !strings.HasPrefix(requestURI, "/") {
+				requestURI = "/"
+			}
+			http.Redirect(w, r, "https://"+host+requestURI, http.StatusPermanentRedirect)
 		})
 	}
+}
+
+func forwardedProtoHTTPS(raw string, appendMode bool) bool {
+	parts := strings.Split(raw, ",")
+	if appendMode {
+		// The trusted proxy appended its observation; later values are more
+		// trustworthy than client-supplied leftmost hops.
+		return strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "https")
+	}
+	return strings.EqualFold(strings.TrimSpace(parts[0]), "https")
+}
+
+func canonicalHTTPSHost(raw string) (string, bool) {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "/\\@?#,%") {
+		return "", false
+	}
+	for _, b := range []byte(raw) {
+		if b <= 0x20 || b == 0x7f {
+			return "", false
+		}
+	}
+	u, err := url.Parse("https://" + raw)
+	if err != nil || u.Host != raw || u.Hostname() == "" || u.User != nil ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.Contains(host, "%") {
+		return "", false
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", false
+		}
+		if n == 443 {
+			port = ""
+		}
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return host, true
+}
+
+func loopbackRedirectHost(host string) bool {
+	ipHost := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		ipHost = h
+	}
+	if strings.EqualFold(ipHost, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(strings.Trim(ipHost, "[]"))
+	return err == nil && ip.Unmap().IsLoopback()
 }
 
 // SecurityHeaders stamps the hardening headers on every response

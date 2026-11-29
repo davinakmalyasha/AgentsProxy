@@ -42,13 +42,15 @@ Set in the dashboard, never in git.
 | `DATABASE_URL` | Supavisor **6543** TX pooler | Transaction mode. Add `?pgbouncer=true`. Must connect as `app_runtime`; a superuser or BYPASSRLS role fails the boot check. |
 | `PLATFORM_DATABASE_URL` | Supavisor **6543**, `platform_admin` | NOBYPASSRLS admin/worker plane; required outside development. |
 | `AGENCY_DATABASE_URL` | Supavisor **6543**, `agency_runtime` | NOBYPASSRLS agency plane; required outside development. |
+| `AUTH_DATABASE_URL` | Supavisor **6543**, `auth_runtime` | NOBYPASSRLS staff-session/MFA plane; required outside development. |
+| `PUBLIC_API_HOST` | `agents-proxy-nine.vercel.app` | Canonical bare host for direct-origin HTTPS redirects. |
 | `DATABASE_ADMIN_URL` | unset on Vercel | Deploy-step credential only. The server opens it only when `RUN_MIGRATIONS=true`, which Vercel forbids. |
 | `DB_USE_SIMPLE_PROTOCOL` | `true` | 6543 is pgbouncer; no extended-query prepared statements. Required. |
 | `DB_POOL_MIN` | `0` | No warm connections — there is no long-lived process |
 | `DB_POOL_MAX` | `2` | **Per instance.** The default of 20 would let 20 concurrent lambdas open 400 connections into Supabase |
 | `TRUSTED_PROXY_CIDRS` | unset | Vercel overwrites `X-Forwarded-For` at its edge. Set only for a self-managed proxy in front of a non-Vercel deploy. |
 | `TRUSTED_PROXY_MODE` | `overwrite` | Explicit topology. Use `append` only for a proxy that appends the peer to XFF. |
-| `ALLOW_ORIGINS` | optional fallback only | CORS is normally DB-backed through `frontend_origins` + `origin_suffix_rules`. Keep this only as an emergency/debug fallback; `*` in prod defeats the `ENV=production` tightening. |
+| `ALLOW_ORIGINS` | explicit HTTPS origin CSV | Production rejects `*`; DB-backed origin rules are added to this static list. |
 | `ALLOW_REMOTE_DB` | unset | Staging only. Production is remote by definition; Preview carries no database at all. |
 | `EXPECTED_DB_REF` | production Supabase ref | Pins runtime, platform, agency and admin DSNs to this project. A copied staging DSN fails boot. |
 | `REDIS_URL` | `rediss://…` **in ap-southeast-1 (Singapore)** | Cache, quota, rate limits — every request pays 1–3 sequential Redis round trips, so a cross-region Upstash adds 100–500ms per request. Same-region (`sin1` ↔ ap-southeast-1) keeps them at ~1–2ms. |
@@ -65,7 +67,7 @@ Vercel Git auto-deploy (`vercel.json` sets `git.deploymentEnabled.main =
 false`). A merge to `main` runs CI; a successful CI run triggers the deploy
 workflow, which:
 
-1. runs `cmd/migrate check` against production (read-only hard gate);
+1. runs `cmd/migrate check --phase expand` against production (read-only hard gate);
 2. builds a production artifact and deploys it with `--prod --skip-domain`
    so the alias does not move yet;
 3. runs `cmd/smoke` against the staged URL (version, Centrum public reads,
@@ -85,7 +87,9 @@ The deploy workflow never applies DDL. Production DDL remains a separate,
 auditable step:
 
 ```bash
-gh workflow run db-migrate.yml -f command=apply
+gh workflow run db-migrate.yml -f command=apply -f phase=expand
+# After the new backend is live and old instances are drained:
+gh workflow run db-migrate.yml -f command=apply -f phase=contract
 ```
 
 Run it from `main` (the workflow always checks out `main`). The workflow is
@@ -97,13 +101,14 @@ migration, verifies the ledger is clean, then prints both ledgers. Never run
 credentials and `ENV=development` refuses them.
 
 Required deploy configuration: `VERCEL_TOKEN` (project-scoped is enough
-because promotion uses the REST API), `PROD_DATABASE_ADMIN_URL`, and
-`VERCEL_AUTOMATION_BYPASS_SECRET` as `production` environment secrets;
-`VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, and `PROD_DB_REF` as variables. The
+because promotion uses the REST API), `PROD_SCHEMA_READER_URL`,
+`PROD_DATABASE_ADMIN_URL`, and `VERCEL_AUTOMATION_BYPASS_SECRET` as
+`production` environment secrets; `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`,
+`PROD_DB_REF`, and `MIN_COMPATIBLE_SHA` as variables. The
 bypass secret is required while deployment protection covers staged URLs.
 
 A dashboard redeploy bypasses the gate. Use it only as break-glass, after
-running `cmd/migrate check` against production.
+running `cmd/migrate check --phase expand` against production (or `--phase all` after the contract release).
 
 Fluid Compute defaults to a 300s cap on every plan (Hobby maximum).
 It comfortably covers one agent turn (`adkrunner.TurnTimeout` 80s +
@@ -112,7 +117,8 @@ It comfortably covers one agent turn (`adkrunner.TurnTimeout` 80s +
 ## What you will feel
 
 - **1–3s cold start per request.** Each inbound request boots a fresh
-  process: Sentry init, config, two PG pools, Redis.
+  process: Sentry init, config, four serving PG pools (tenant, platform,
+  agency, auth), Redis.
   If `Fluid Active CPU` ever becomes the constraint, the lever
   is that boot work, not the request path.
 - **No migration check on cold start.** `RUN_MIGRATIONS=false` means boot

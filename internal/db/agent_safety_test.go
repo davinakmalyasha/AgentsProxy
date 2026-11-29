@@ -89,12 +89,24 @@ func TestAgentApprovalCapabilityLifecycle(t *testing.T) {
 		t.Fatalf("wrong args = %q want mismatch", got)
 	}
 	var changed bool
+	if _, err := c.Exec(ctx, "RESET ROLE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, "SET ROLE platform_admin"); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.QueryRow(ctx,
 		`SELECT private.agent_approval_decide($1::uuid,$2,'approver@example.com','approved')`, id, tenant).Scan(&changed); err != nil {
 		t.Fatal(err)
 	}
 	if !changed {
 		t.Fatal("approval decision failed")
+	}
+	if _, err := c.Exec(ctx, "RESET ROLE"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, "SET ROLE app_runtime"); err != nil {
+		t.Fatal(err)
 	}
 	if got := consume(id, hash); got != "ok" {
 		t.Fatalf("approved consume = %q want ok", got)

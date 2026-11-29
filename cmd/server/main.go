@@ -106,7 +106,7 @@ func main() {
 	slog.Info("config loaded", "summary", cfg.String())
 	phase("config", cfgStart)
 
-	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	bootCtx, bootCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer bootCancel()
 
 	// Runtime pool connects with the (potentially non-superuser)
@@ -148,7 +148,9 @@ func main() {
 			slog.Error("db admin connect", "err", err)
 			os.Exit(1)
 		}
-		if err := db.MigrateAll(bootCtx, adminPool); err != nil {
+		// Boot migrations are expand-only. Contract migrations require an
+		// explicit post-deploy operator step after old instances drain.
+		if err := db.MigrateAllPhase(bootCtx, adminPool, db.MigrationPhaseExpand); err != nil {
 			adminPool.Close()
 			slog.Error("migrate", "err", err)
 			os.Exit(1)
@@ -195,6 +197,22 @@ func main() {
 	defer agencyPool.Close()
 	phase("agency_pool", agencyStart)
 
+	// auth_runtime is intentionally separate from app_runtime: tenant SQL
+	// must never be able to invoke MFA mutation definers for arbitrary users.
+	authStart := time.Now()
+	authPool, err := db.NewPoolWithOptions(bootCtx, cfg.AuthDatabaseURL, db.NewPoolOptions{
+		MinConns:          cfg.DBPoolMin,
+		MaxConns:          cfg.DBPoolMax,
+		UseSimpleProtocol: cfg.DBSimpleProtocol,
+		ApplicationName:   "agentsproxy/" + cfg.Env + "-auth",
+	})
+	if err != nil {
+		slog.Error("db auth connect", "err", err)
+		os.Exit(1)
+	}
+	defer authPool.Close()
+	phase("auth_pool", authStart)
+
 	// Production must not run tenant traffic as a role that can bypass
 	// RLS. This runs after migrations (so a virgin self-hosted database
 	// has the roles) but before Redis, the router, or any request.
@@ -202,12 +220,14 @@ func main() {
 		for _, p := range []struct {
 			name string
 			pool *pgxpool.Pool
+			want string
 		}{
-			{"DATABASE_URL", pool},
-			{"PLATFORM_DATABASE_URL", platformPool},
-			{"AGENCY_DATABASE_URL", agencyPool},
+			{"DATABASE_URL", pool, "app_runtime"},
+			{"PLATFORM_DATABASE_URL", platformPool, "platform_admin"},
+			{"AGENCY_DATABASE_URL", agencyPool, "agency_runtime"},
+			{"AUTH_DATABASE_URL", authPool, "auth_runtime"},
 		} {
-			role, err := db.VerifyRuntimeRole(bootCtx, p.pool)
+			role, err := db.VerifyExactRole(bootCtx, p.pool, p.want)
 			if err != nil {
 				slog.Error("runtime role check", "dsn", p.name, "err", err)
 				os.Exit(1)
@@ -453,7 +473,7 @@ func main() {
 		slog.Info("agency worker disabled (JWT_SECRET unset or BACKGROUND_TICKERS=false)")
 	}
 
-	authH := authapi.New(pool, rdb)
+	authH := authapi.New(pool, rdb, authPool)
 	authH.LoginRatePerMinute = cfg.LoginRateLimitPerMinute
 	authH.LoginLockoutFailures = cfg.LoginLockoutFailures
 	authH.LoginLockout = time.Duration(cfg.LoginLockoutMinutes) * time.Minute
@@ -493,7 +513,7 @@ func main() {
 	}
 
 	// Retention janitor. The actual deletes live in
-	// private.maintenance_tick() (migration 101), owned by
+	// private.maintenance_tick_v2() (migrations 101/110), owned by
 	// maintenance_owner: platform_admin can run the fixed-cutoff purge but
 	// cannot DELETE audit history directly. Hourly, best-effort. The same
 	// gate as every loop: without it the janitor fires once per cold start
@@ -506,7 +526,7 @@ func main() {
 			runJanitor := func() {
 				cctx, ccancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer ccancel()
-				if _, err := platformPool.Exec(cctx, `SELECT private.maintenance_tick()`); err != nil {
+				if _, err := platformPool.Exec(cctx, `SELECT private.maintenance_tick_v2()`); err != nil {
 					slog.Warn("janitor maintenance tick", "err", err)
 				}
 				if _, err := platformPool.Exec(cctx, `SELECT private.agent_approval_retention()`); err != nil {

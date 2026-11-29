@@ -67,6 +67,8 @@ type Handler struct {
 	notifier       Notifier
 	signupEnabled  bool
 	frontendURL    string
+	proxyMode      string
+	allowedOrigin  func(string) bool
 }
 
 // NewHandler builds an auth handler.
@@ -74,10 +76,18 @@ func NewHandler(store *Store, pool *pgxpool.Pool, logger *slog.Logger, jwtSecret
 	return &Handler{store: store, pool: pool, logger: logger, jwtSecret: jwtSecret, jwtTTL: jwtTTL, secure: secure, env: env, googleClientID: googleClientID, frontendURL: frontendURL, notifier: notifier, signupEnabled: signupEnabled}
 }
 
+// WithSameOriginPolicy supplies the trusted-proxy mode and the same
+// multi-frontend allowlist used by CORS.
+func (h *Handler) WithSameOriginPolicy(proxyMode string, allowed func(string) bool) *Handler {
+	h.proxyMode = proxyMode
+	h.allowedOrigin = allowed
+	return h
+}
+
 // RegisterRoutes mounts auth chi routes (mounted under /api/v1/auth).
 func (h *Handler) RegisterRoutes(r chi.Router, loginLimiter *ratelimit.RateLimiter) {
 	cookieGuard := platformauth.CookieAuth(h.jwtSecret, h.pool, h.jwtTTL, h.secure)
-	sameOrigin := platformauth.SameOrigin(h.frontendURL)
+	sameOrigin := platformauth.SameOriginWith(h.frontendURL, h.proxyMode, h.allowedOrigin)
 	r.Get("/config", h.config)
 	// Login/register set cookies and must not be triggerable from a
 	// same-site attacker form. Non-browser clients send no Origin.
@@ -107,7 +117,7 @@ func (h *Handler) signupAvailable() bool {
 	if !h.signupEnabled {
 		return false
 	}
-	if strings.EqualFold(h.env, "production") {
+	if !strings.EqualFold(h.env, "development") {
 		return h.notifier != nil && h.notifier.ResendConfigured()
 	}
 	return true
@@ -202,6 +212,9 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.deliverCode(r.Context(), email, "Your DFD verification code", code, "signup"); err != nil {
+		if delErr := h.store.DeleteSignup(r.Context(), signupID); delErr != nil {
+			h.logger.ErrorContext(r.Context(), "signup cleanup failed", "error", delErr)
+		}
 		h.logger.ErrorContext(r.Context(), "signup email failed", "error", err)
 		response.Fail(w, http.StatusBadGateway, "Could not send the verification email — use Google or WhatsApp us", "SIGNUP_EMAIL_FAILED")
 		return

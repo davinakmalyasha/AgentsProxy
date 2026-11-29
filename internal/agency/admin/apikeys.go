@@ -57,6 +57,12 @@ func validAPIKeyCIDRs(raw []string) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid CIDR %q", value)
 			}
+			if p.Addr().Is4In6() {
+				if p.Bits() <= 96 {
+					return nil, fmt.Errorf("CIDR %q trusts every IPv4 address", value)
+				}
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
 			if p.Bits() == 0 {
 				return nil, fmt.Errorf("CIDR %q trusts every address", value)
 			}
@@ -66,7 +72,7 @@ func validAPIKeyCIDRs(raw []string) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("invalid CIDR %q", value)
 			}
-			out = append(out, a.String())
+			out = append(out, a.Unmap().String())
 		}
 	}
 	return out, nil
@@ -212,7 +218,7 @@ func (h *Handler) rotateAPIKey(w http.ResponseWriter, r *http.Request) {
 	if err := tx.QueryRow(r.Context(),
 		`SELECT name, scopes, allowed_cidrs,
 		        GREATEST(1, LEAST(365, CEIL(EXTRACT(EPOCH FROM (expires_at-now()))/86400)::int))
-		   FROM api_keys WHERE id=$1::uuid AND revoked_at IS NULL
+		   FROM api_keys WHERE id=$1::uuid AND revoked_at IS NULL AND expires_at > now()
 		   FOR UPDATE`, id).
 		Scan(&name, &scopes, &cidrs, &days); err != nil {
 		if err == pgx.ErrNoRows {

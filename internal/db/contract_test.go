@@ -65,17 +65,21 @@ func TestContractLegacyObjectsAreGone(t *testing.T) {
 			projectSelect, dbSchema, tenantSelect, statusSelect, verticalSelect, featuresSelect, tokenSelect)
 	}
 
-	var runtimeCreate, runtimeResolve bool
+	var runtimeCreate, runtimeResolve, authCreate, authResolve bool
 	if err := pool.QueryRow(ctx, `
 		SELECT has_function_privilege('app_runtime',
 		         'private.staff_session_create(text,uuid,text,timestamp with time zone)','EXECUTE'),
 		       has_function_privilege('app_runtime',
-		         'private.staff_session_resolve(text)','EXECUTE')
-	`).Scan(&runtimeCreate, &runtimeResolve); err != nil {
+		         'private.staff_session_resolve(text)','EXECUTE'),
+		       has_function_privilege('auth_runtime',
+		         'private.staff_session_create(text,uuid,text,timestamp with time zone)','EXECUTE'),
+		       has_function_privilege('auth_runtime',
+		         'private.staff_session_resolve_v2(text)','EXECUTE')
+	`).Scan(&runtimeCreate, &runtimeResolve, &authCreate, &authResolve); err != nil {
 		t.Fatal(err)
 	}
-	if !runtimeCreate || !runtimeResolve {
-		t.Fatalf("app_runtime session privileges create=%v resolve=%v", runtimeCreate, runtimeResolve)
+	if runtimeCreate || runtimeResolve || !authCreate || !authResolve {
+		t.Fatalf("session privileges app=(%v,%v) auth=(%v,%v)", runtimeCreate, runtimeResolve, authCreate, authResolve)
 	}
 }
 

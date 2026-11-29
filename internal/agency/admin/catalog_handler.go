@@ -14,47 +14,47 @@ import (
 )
 
 // RegisterCatalogRoutes mounts hosting, catalog, dashboard, audit, and
-// settings chi routes (mounted under /api/v1). The dashboard uses
-// dashboardGuard (any authenticated role); everything else uses guard.
-func (h *Handler) RegisterCatalogRoutes(r chi.Router, guard func(http.Handler) http.Handler, dashboardGuard func(http.Handler) http.Handler) {
+// settings chi routes (mounted under /api/v1). Content routes use
+// contentGuard (SUPERADMIN + EDITOR); finance, hosting, audit, settings,
+// webhooks, and the agency dashboard remain superadmin-only.
+func (h *Handler) RegisterCatalogRoutes(r chi.Router, superGuard, contentGuard func(http.Handler) http.Handler) {
 	// Hosting
-	r.With(guard).Method("GET", "/hosting", http.HandlerFunc(h.listHosting))
-	r.With(guard).Method("POST", "/hosting", http.HandlerFunc(h.createHosting))
-	r.With(guard).Method("GET", "/hosting/stats", http.HandlerFunc(h.hostingStats))
-	r.With(guard).Method("GET", "/hosting/{id}", http.HandlerFunc(h.getHosting))
-	r.With(guard).Method("PUT", "/hosting/{id}", http.HandlerFunc(h.updateHosting))
-	r.With(guard).Method("DELETE", "/hosting/{id}", http.HandlerFunc(h.deleteHosting))
+	r.With(superGuard).Method("GET", "/hosting", http.HandlerFunc(h.listHosting))
+	r.With(superGuard).Method("POST", "/hosting", http.HandlerFunc(h.createHosting))
+	r.With(superGuard).Method("GET", "/hosting/stats", http.HandlerFunc(h.hostingStats))
+	r.With(superGuard).Method("GET", "/hosting/{id}", http.HandlerFunc(h.getHosting))
+	r.With(superGuard).Method("PUT", "/hosting/{id}", http.HandlerFunc(h.updateHosting))
+	r.With(superGuard).Method("DELETE", "/hosting/{id}", http.HandlerFunc(h.deleteHosting))
 
-	// Packages / projects / articles / promos (admin CRUD). Reads reuse the
-	// public catalog endpoints, exactly like the original frontend.
-	r.With(guard).Method("POST", "/packages", http.HandlerFunc(h.createPackage))
-	r.With(guard).Method("PATCH", "/packages/{id}", http.HandlerFunc(h.updatePackage))
-	r.With(guard).Method("DELETE", "/packages/{id}", http.HandlerFunc(h.deletePackage))
-	r.With(guard).Method("POST", "/projects", http.HandlerFunc(h.createProject))
-	r.With(guard).Method("PUT", "/projects/{id}", http.HandlerFunc(h.updateProject))
-	r.With(guard).Method("DELETE", "/projects/{id}", http.HandlerFunc(h.deleteProject))
-	r.With(guard).Method("POST", "/projects/{projectId}/images", http.HandlerFunc(h.addProjectImage))
-	r.With(guard).Method("DELETE", "/projects/{projectId}/images/{imageId}", http.HandlerFunc(h.deleteProjectImage))
-	r.With(guard).Method("POST", "/articles", http.HandlerFunc(h.createArticle))
-	r.With(guard).Method("PUT", "/articles/{id}", http.HandlerFunc(h.updateArticle))
-	r.With(guard).Method("DELETE", "/articles/{id}", http.HandlerFunc(h.deleteArticle))
-	r.With(guard).Method("GET", "/promos", http.HandlerFunc(h.listPromosAdmin))
-	r.With(guard).Method("POST", "/promos", http.HandlerFunc(h.createPromo))
-	r.With(guard).Method("PUT", "/promos/{id}", http.HandlerFunc(h.updatePromo))
-	r.With(guard).Method("DELETE", "/promos/{id}", http.HandlerFunc(h.deletePromo))
+	// Packages / projects / articles / promos (content management).
+	r.With(contentGuard).Method("POST", "/packages", http.HandlerFunc(h.createPackage))
+	r.With(contentGuard).Method("PATCH", "/packages/{id}", http.HandlerFunc(h.updatePackage))
+	r.With(contentGuard).Method("DELETE", "/packages/{id}", http.HandlerFunc(h.deletePackage))
+	r.With(contentGuard).Method("POST", "/projects", http.HandlerFunc(h.createProject))
+	r.With(contentGuard).Method("PUT", "/projects/{id}", http.HandlerFunc(h.updateProject))
+	r.With(contentGuard).Method("DELETE", "/projects/{id}", http.HandlerFunc(h.deleteProject))
+	r.With(contentGuard).Method("POST", "/projects/{projectId}/images", http.HandlerFunc(h.addProjectImage))
+	r.With(contentGuard).Method("DELETE", "/projects/{projectId}/images/{imageId}", http.HandlerFunc(h.deleteProjectImage))
+	r.With(contentGuard).Method("POST", "/articles", http.HandlerFunc(h.createArticle))
+	r.With(contentGuard).Method("PUT", "/articles/{id}", http.HandlerFunc(h.updateArticle))
+	r.With(contentGuard).Method("DELETE", "/articles/{id}", http.HandlerFunc(h.deleteArticle))
+	r.With(contentGuard).Method("GET", "/promos", http.HandlerFunc(h.listPromosAdmin))
+	r.With(contentGuard).Method("POST", "/promos", http.HandlerFunc(h.createPromo))
+	r.With(contentGuard).Method("PUT", "/promos/{id}", http.HandlerFunc(h.updatePromo))
+	r.With(contentGuard).Method("DELETE", "/promos/{id}", http.HandlerFunc(h.deletePromo))
 
 	// Settings
-	r.With(guard).Method("PUT", "/settings", http.HandlerFunc(h.updateSettings))
+	r.With(superGuard).Method("PUT", "/settings", http.HandlerFunc(h.updateSettings))
 
-	// Dashboard + audit (dashboard: any authenticated role).
-	r.With(dashboardGuard).Method("GET", "/dashboard", http.HandlerFunc(h.dashboard))
-	r.With(guard).Method("GET", "/audit", http.HandlerFunc(h.auditList))
-	r.With(guard).Method("GET", "/admin/audit", http.HandlerFunc(h.auditList))
+	// Dashboard + audit remain agency-wide SUPERADMIN surfaces.
+	r.With(superGuard).Method("GET", "/dashboard", http.HandlerFunc(h.dashboard))
+	r.With(superGuard).Method("GET", "/audit", http.HandlerFunc(h.auditList))
+	r.With(superGuard).Method("GET", "/admin/audit", http.HandlerFunc(h.auditList))
 
 	// Webhook subscriptions (agent push delivery).
-	r.With(guard).Method("GET", "/webhooks", http.HandlerFunc(h.listWebhooks))
-	r.With(guard).Method("POST", "/webhooks", http.HandlerFunc(h.createWebhook))
-	r.With(guard).Method("DELETE", "/webhooks/{id}", http.HandlerFunc(h.deleteWebhook))
+	r.With(superGuard).Method("GET", "/webhooks", http.HandlerFunc(h.listWebhooks))
+	r.With(superGuard).Method("POST", "/webhooks", http.HandlerFunc(h.createWebhook))
+	r.With(superGuard).Method("DELETE", "/webhooks/{id}", http.HandlerFunc(h.deleteWebhook))
 }
 
 // ---------------------------------------------------------------------------

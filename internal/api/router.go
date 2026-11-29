@@ -62,7 +62,7 @@ func NewRouter(d Deps) http.Handler {
 	// request arrives; this catches a misconfigured direct origin. It
 	// runs after SecurityHeaders so the redirect carries HSTS too.
 	if d.Cfg.Env == "production" {
-		r.Use(middleware.ForceHTTPS())
+		r.Use(middleware.ForceHTTPSMode(d.Cfg.TrustedProxyMode, d.Cfg.PublicAPIHost))
 	}
 	r.Use(middleware.RequestID())
 	r.Use(middleware.Logging())
@@ -118,6 +118,7 @@ func NewRouter(d Deps) http.Handler {
 		// Stricter per-IP limit for anon client chat to deter waste (20/min/IP)
 		agentH := &AgentChat{
 			Pool:         d.Pool,
+			PlatformPool: platformPool,
 			RDB:          d.Redis,
 			Auth:         d.Auth,
 			ADK:          d.ADK,
@@ -286,6 +287,9 @@ func NewRouter(d Deps) http.Handler {
 		JWTTTL:             d.Cfg.AgencyJWTTTL,
 		SecureCookie:       d.Cfg.SecureCookies(),
 		FrontendURL:        d.Cfg.AgencyFrontend,
+		AllowOrigins:       d.Cfg.AllowOrigins,
+		Origins:            d.Origins,
+		TrustedProxyMode:   d.Cfg.TrustedProxyMode,
 		AgencyWhatsapp:     d.Cfg.AgencyWhatsapp,
 		GoogleClientID:     d.Cfg.GoogleClientID,
 		ResendKey:          d.Cfg.ResendAPIKey,

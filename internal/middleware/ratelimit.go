@@ -2,6 +2,7 @@
 package middleware
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"log/slog"
@@ -128,9 +129,8 @@ func Allow(ctx context.Context, rdb *redis.Client, perMinute int, scope, key str
 
 // localAllow is the outage fallback. One fixed-window counter per
 // (scope, key) with a one-minute reset, swept opportunistically. The map
-// is capped so a spoofed-key flood cannot turn the fallback itself into
-// a memory DoS; at the cap the table is cleared, which briefly resets
-// counters but never allows more than one extra window.
+// is capped with an LRU eviction so a spoofed-key flood cannot turn the
+// fallback itself into a memory DoS or reset every active counter at once.
 const (
 	localBucketMax = 100_000
 	localBucketTTL = time.Minute
@@ -139,11 +139,13 @@ const (
 type localBucket struct {
 	count int
 	reset time.Time
+	elem  *list.Element
 }
 
 var (
 	localMu      sync.Mutex
 	localBuckets = map[string]*localBucket{}
+	localOrder   list.List // front = most recently used
 	localSwept   time.Time
 )
 
@@ -164,6 +166,7 @@ func localAllow(scope, key string, perMinute int) bool {
 	if now.Sub(localSwept) > localBucketTTL {
 		for k, b := range localBuckets {
 			if now.After(b.reset) {
+				localOrder.Remove(b.elem)
 				delete(localBuckets, k)
 			}
 		}
@@ -172,11 +175,22 @@ func localAllow(scope, key string, perMinute int) bool {
 	k := scope + "\x00" + key
 	b := localBuckets[k]
 	if b == nil || now.After(b.reset) {
+		if b != nil {
+			localOrder.Remove(b.elem)
+			delete(localBuckets, k)
+		}
 		if len(localBuckets) >= localBucketMax {
-			localBuckets = map[string]*localBucket{}
+			oldest := localOrder.Back()
+			if oldest != nil {
+				localOrder.Remove(oldest)
+				delete(localBuckets, oldest.Value.(string))
+			}
 		}
 		b = &localBucket{reset: now.Add(localBucketTTL)}
+		b.elem = localOrder.PushFront(k)
 		localBuckets[k] = b
+	} else {
+		localOrder.MoveToFront(b.elem)
 	}
 	b.count++
 	return b.count <= perMinute

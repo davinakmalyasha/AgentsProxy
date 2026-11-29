@@ -9,6 +9,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -36,6 +37,11 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 	// One ticket lookup serves both the quarantine fence and the load.
 	tenant, filename, data, err := agentstools.ResolveTicket(r.Context(), token)
 	if err != nil {
+		if errors.Is(err, agentstools.ErrReportTicketStore) || agentstools.ReportLoadRetryable(err) {
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusServiceUnavailable, "laporan sementara tidak tersedia — coba lagi")
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "link kadaluarsa atau tidak dikenal — minta lagi ke aplikasi")
 		return
 	}
@@ -95,13 +101,15 @@ func sweepOnce(pool *pgxpool.Pool) {
 // to the same directory the tools write (agentstools.ReportsDir).
 var reportsRoot = agentstools.ReportsDir
 
-// sweepOldReports deletes report files older than 1h (best-effort).
+// sweepOldReports is a legacy backstop for local files that predate the
+// manifest. Deferred job links live for seven days, so an age-only sweep must
+// never delete a referenced object before then.
 func sweepOldReports() {
 	entries, err := os.ReadDir(reportsRoot)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().Add(-1 * time.Hour)
+	cutoff := time.Now().Add(-8 * 24 * time.Hour)
 	for _, tenant := range entries {
 		if !tenant.IsDir() {
 			continue

@@ -47,6 +47,11 @@ type Deps struct {
 	JWTTTL       time.Duration
 	SecureCookie bool
 	FrontendURL  string
+	// AllowOrigins/Origins/TrustedProxyMode let cookie-mutation origin checks
+	// use the same multi-frontend policy as CORS.
+	AllowOrigins     []string
+	Origins          *middleware.DBResolver
+	TrustedProxyMode string
 
 	AgencyWhatsapp string
 
@@ -91,7 +96,15 @@ func NewRouter(d Deps) chi.Router {
 	contentH.RegisterRoutes(r.With(agencyauth.OptionalCookieAuth(d.JWTSecret, d.Pool)))
 
 	cookieAuth := agencyauth.CookieAuth(d.JWTSecret, d.Pool, d.JWTTTL, d.SecureCookie)
-	sameOrigin := agencyauth.SameOrigin(d.FrontendURL)
+	originAllowed := func(origin string) bool {
+		for _, allowed := range d.AllowOrigins {
+			if allowed == "*" || allowed == origin {
+				return true
+			}
+		}
+		return d.Origins != nil && d.Origins.Allowed(origin)
+	}
+	sameOrigin := agencyauth.SameOriginWith(d.FrontendURL, d.TrustedProxyMode, originAllowed)
 	cookieMutationAuth := func(next http.Handler) http.Handler {
 		return sameOrigin(cookieAuth(next))
 	}
@@ -101,7 +114,8 @@ func NewRouter(d Deps) chi.Router {
 	intakeH.RegisterRoutes(r, ratelimit.NewRateLimiter(d.Redis, 3, time.Hour, "intake"), cookieMutationAuth)
 
 	// Human auth.
-	authH := authmod.NewHandler(authmod.NewStore(d.Pool), d.Pool, logger, d.JWTSecret, d.JWTTTL, d.SecureCookie, d.Env, d.GoogleClientID, d.FrontendURL, notifier, d.SignupEnabled)
+	authH := authmod.NewHandler(authmod.NewStore(d.Pool), d.Pool, logger, d.JWTSecret, d.JWTTTL, d.SecureCookie, d.Env, d.GoogleClientID, d.FrontendURL, notifier, d.SignupEnabled).
+		WithSameOriginPolicy(d.TrustedProxyMode, originAllowed)
 	r.Route("/auth", func(r chi.Router) {
 		authH.RegisterRoutes(r, ratelimit.NewRateLimiter(d.Redis, 5, 15*time.Minute, "auth"))
 	})
@@ -114,12 +128,18 @@ func NewRouter(d Deps) chi.Router {
 	clientGuard := func(next http.Handler) http.Handler {
 		return sameOrigin(cookieAuth(agencyauth.RequireRole("CLIENT", "SUPERADMIN")(next)))
 	}
+	// EDITOR is a content manager only: articles, packages, projects, and
+	// promos. Finance, hosting, settings, audit, webhooks, and client orders
+	// remain SUPERADMIN-only.
+	contentGuard := func(next http.Handler) http.Handler {
+		return sameOrigin(cookieAuth(agencyauth.RequireRole("SUPERADMIN", "EDITOR")(next)))
+	}
 
-	// Back-office admin (SUPERADMIN). The dashboard is an agency-wide
-	// financial aggregate, so it must never be mounted with a broader guard.
+	// Back-office admin. The dashboard is an agency-wide financial
+	// aggregate, so it must never be mounted with a broader guard.
 	adminH := admin.NewHandler(admin.NewStore(d.Pool), docsStore, d.Pool, logger, d.FrontendURL)
 	adminH.RegisterRoutes(r, superGuard)
-	adminH.RegisterCatalogRoutes(r, superGuard, superGuard)
+	adminH.RegisterCatalogRoutes(r, superGuard, contentGuard)
 
 	// Client portal.
 	clientH := client.NewHandler(client.NewStore(d.Pool), docsStore, d.Pool, logger, notifier, d.FrontendURL)
@@ -130,7 +150,10 @@ func NewRouter(d Deps) chi.Router {
 	// Machine agent API (bearer key, scope agent).
 	r.Route("/agent", func(r chi.Router) {
 		r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
-		agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier).RegisterRoutes(r)
+		agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
+		agentH.RegisterRoutes(r)
+		r.With(agencyauth.APIKeyAuth(d.Pool, "agent", "comms:send")).
+			Post("/whatsapp/send", http.HandlerFunc(agentH.WhatsAppSend))
 	})
 
 	// Misc: upload, WhatsApp stubs, AI stub (SUPERADMIN).
@@ -138,7 +161,7 @@ func NewRouter(d Deps) chi.Router {
 		SupabaseURL:        d.SupabaseURL,
 		SupabaseServiceKey: d.SupabaseServiceKey,
 		SupabaseBucket:     d.SupabaseBucket,
-	}).RegisterRoutes(r, superGuard)
+	}).RegisterRoutes(r, superGuard, contentGuard)
 
 	return r
 }
@@ -152,7 +175,10 @@ func NewAgentRouter(d Deps) chi.Router {
 	r.Use(middleware.LimitJSONBody(1 << 20))
 	notifier := notify.New(logger, d.AgencyWhatsapp).WithResend(d.ResendKey, d.ResendFrom)
 	r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
-	agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier).RegisterRoutes(r)
+	agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
+	agentH.RegisterRoutes(r)
+	r.With(agencyauth.APIKeyAuth(d.Pool, "agent", "comms:send")).
+		Post("/whatsapp/send", http.HandlerFunc(agentH.WhatsAppSend))
 	return r
 }
 

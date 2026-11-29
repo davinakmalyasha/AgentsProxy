@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
+	platformauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/db"
 )
 
@@ -55,6 +57,84 @@ func TestGoogleClientPasswordIsNotDerivable(t *testing.T) {
 	}
 	if SecureCompare("unusable-"+user.Username, hash) {
 		t.Fatal("derivable Google placeholder still authenticates")
+	}
+}
+
+func TestChangePasswordSerializesConcurrentOldPasswordChecks(t *testing.T) {
+	pool, ctx := hardeningDB(t)
+	store := NewStore(pool)
+	email := fmt.Sprintf("password-race-%d@example.invalid", time.Now().UnixNano())
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE email = $1`, email)
+	})
+	oldHash, err := platformauth.HashPassword("old-password-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHashA, err := platformauth.HashPassword("new-password-a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newHashB, err := platformauth.HashPassword("new-password-b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var userID int64
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO users (username, email, password_hash, role)
+		 VALUES ($1, $2, $3, 'CLIENT') RETURNING id`,
+		fmt.Sprintf("password-race-%d", time.Now().UnixNano()), email, oldHash).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		hash    string
+		version int
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	var wg sync.WaitGroup
+	for _, hash := range []string{newHashA, newHashB} {
+		wg.Add(1)
+		go func(hash string) {
+			defer wg.Done()
+			<-start
+			version, err := store.ChangePassword(ctx, userID, "old-password-1", hash)
+			results <- result{hash: hash, version: version, err: err}
+		}(hash)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var winner string
+	successes := 0
+	for res := range results {
+		if res.err == nil {
+			successes++
+			winner = res.hash
+			if res.version != 1 {
+				t.Errorf("successful version=%d, want 1", res.version)
+			}
+			continue
+		}
+		if res.err != errWrongPassword {
+			t.Errorf("concurrent change error=%v, want errWrongPassword", res.err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("successful changes=%d, want exactly 1", successes)
+	}
+	var finalHash string
+	var version int
+	if err := pool.QueryRow(ctx,
+		`SELECT password_hash, token_version FROM users WHERE id=$1`, userID).
+		Scan(&finalHash, &version); err != nil {
+		t.Fatal(err)
+	}
+	if finalHash != winner || version != 1 {
+		t.Fatalf("final password/version do not match the single winner")
 	}
 }
 

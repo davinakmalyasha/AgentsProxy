@@ -22,7 +22,9 @@ age-keygen -o agents-proxy-backup-key.txt
 
 Never commit the private identity. `BACKUP_AGE_IDENTITY` is a **production
 environment secret** used only by the restore-smoke job. `BACKUP_AGE_RECIPIENT`
-is a public value and can be an environment variable.
+is the inline `age1...` public recipient (not a recipients-file path) and can
+be an environment variable. The workflow passes it with `age -r`; `-R` is for
+recipient files and would make encryption fail.
 
 ## 2. Create the bucket
 

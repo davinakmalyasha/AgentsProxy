@@ -78,3 +78,22 @@ func HasScopeForMethod(scopes []string, required, method string) bool {
 	}
 	return HasScope(scopes, "agent:write")
 }
+
+// HasAgentToolScopes checks an explicit per-tool capability list. The legacy
+// "agent" grant stands in for agent:read/agent:write for compatibility, but
+// never for a separate capability such as comms:send.
+func HasAgentToolScopes(scopes, required []string) bool {
+	for _, scope := range required {
+		scope = strings.TrimSpace(scope)
+		if strings.HasPrefix(scope, "agent:") {
+			if !HasScope(scopes, "agent") && !HasScope(scopes, scope) {
+				return false
+			}
+			continue
+		}
+		if !HasScope(scopes, scope) {
+			return false
+		}
+	}
+	return true
+}

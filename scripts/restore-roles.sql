@@ -10,6 +10,7 @@
 --   app_runtime     LOGIN  NOBYPASSRLS  tenant traffic
 --   platform_admin  LOGIN  NOBYPASSRLS  admin REST / report + maintenance RPCs
 --   agency_runtime  LOGIN  NOBYPASSRLS  DFD agency plane
+--   auth_runtime    LOGIN  NOBYPASSRLS  staff session/MFA plane
 --   schema_reader   LOGIN  NOBYPASSRLS  read-only migration/drift checks
 --   auth_definer    NOLOGIN BYPASSRLS  session directory
 --   delivery_worker NOLOGIN BYPASSRLS  notification definers
@@ -17,6 +18,7 @@
 --   report_definer  NOLOGIN BYPASSRLS  report manifest
 --   report_worker   NOLOGIN BYPASSRLS  deferred report job transitions
 --   quota_reader    NOLOGIN BYPASSRLS  month_tokens definer
+--   quota_owner     NOLOGIN BYPASSRLS  durable reservation ledger
 --   money_reader    NOLOGIN BYPASSRLS  range_summary definer
 --   registry_reader NOLOGIN BYPASSRLS  clients lookup definers
 --   approval_owner  NOLOGIN BYPASSRLS  mutating-tool approval capabilities
@@ -37,6 +39,9 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agency_runtime') THEN
     CREATE ROLE agency_runtime LOGIN;
   END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_runtime') THEN
+    CREATE ROLE auth_runtime LOGIN;
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'schema_reader') THEN
     CREATE ROLE schema_reader LOGIN;
   END IF;
@@ -54,6 +59,9 @@ BEGIN
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quota_reader') THEN
     CREATE ROLE quota_reader NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quota_owner') THEN
+    CREATE ROLE quota_owner NOLOGIN;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'money_reader') THEN
     CREATE ROLE money_reader NOLOGIN;
@@ -108,6 +116,7 @@ END $$;
 ALTER ROLE app_runtime      LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE platform_admin   LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE agency_runtime   LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE auth_runtime     LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE schema_reader    LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE auth_definer     NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE delivery_worker  NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
@@ -115,6 +124,7 @@ ALTER ROLE delivery_caller  LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATERO
 ALTER ROLE report_definer   NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE report_worker    NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE quota_reader     NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE quota_owner      NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE money_reader     NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE registry_reader  NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE approval_owner   NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;

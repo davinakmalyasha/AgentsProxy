@@ -43,14 +43,16 @@ func NewHandler(logger *slog.Logger, cfg Config) *Handler {
 	}
 }
 
-// RegisterRoutes mounts misc chi routes (mounted under /api/v1, SUPERADMIN-guarded).
-func (h *Handler) RegisterRoutes(r chi.Router, guard func(http.Handler) http.Handler) {
-	r.With(guard).Post("/upload", h.upload)
-	r.With(guard).Get("/whatsapp/status", h.waStatus)
-	r.With(guard).Get("/whatsapp/qr", h.waQR)
-	r.With(guard).Post("/whatsapp/start", h.waStart)
-	r.With(guard).Post("/whatsapp/logout", h.waLogout)
-	r.With(guard).Post("/ai/generate-copy", h.aiCopy)
+// RegisterRoutes mounts misc chi routes (mounted under /api/v1). Media upload
+// and AI copy are content-management actions; WhatsApp admin remains
+// SUPERADMIN-only.
+func (h *Handler) RegisterRoutes(r chi.Router, superGuard, contentGuard func(http.Handler) http.Handler) {
+	r.With(contentGuard).Post("/upload", h.upload)
+	r.With(superGuard).Get("/whatsapp/status", h.waStatus)
+	r.With(superGuard).Get("/whatsapp/qr", h.waQR)
+	r.With(superGuard).Post("/whatsapp/start", h.waStart)
+	r.With(superGuard).Post("/whatsapp/logout", h.waLogout)
+	r.With(contentGuard).Post("/ai/generate-copy", h.aiCopy)
 }
 
 // ---------------------------------------------------------------------------
@@ -64,7 +66,7 @@ var allowedExt = map[string]bool{
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.SupabaseURL == "" || h.cfg.SupabaseServiceKey == "" {
 		response.Fail(w, http.StatusNotImplemented,
-			"Media storage is not configured — set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY",
+			"Media storage is not configured — set SUPABASE_URL and SUPABASE_STORAGE_KEY",
 			"NOT_CONFIGURED")
 		return
 	}

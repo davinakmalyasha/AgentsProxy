@@ -33,7 +33,7 @@ BEGIN
   IF v_fn_url IS NULL THEN
     RAISE EXCEPTION
       'vault secret delivery_functions_url is missing. Create it first:
-         select vault.create_secret(''<project-ref>.functions.supabase.co'', ''delivery_functions_url'');
+         select vault.create_secret(''https://<project-ref>.functions.supabase.co/functions/v1'', ''delivery_functions_url'');
        Then re-run. See ops/RUNBOOK-delivery.md.';
   END IF;
 END $$;
@@ -80,6 +80,12 @@ BEGIN
     FROM vault.decrypted_secrets WHERE name = 'delivery_functions_url';
   SELECT decrypted_secret INTO v_token
     FROM vault.decrypted_secrets WHERE name = 'delivery_auth_token';
+  v_url := rtrim(btrim(v_url), '/');
+  IF v_url IS NULL OR v_token IS NULL OR length(v_token) < 32
+     OR left(v_url, 8) <> 'https://' OR length(v_url) <= 8
+     OR v_url ~ '[[:space:]?#@]' THEN
+    RETURN 0;
+  END IF;
 
   v_id := net.http_post(
     -- PENDING-REPAIR: '/deliver-reminders' function is deleted; kept until repair
@@ -134,6 +140,12 @@ BEGIN
     FROM vault.decrypted_secrets WHERE name = 'delivery_functions_url';
   SELECT decrypted_secret INTO v_token
     FROM vault.decrypted_secrets WHERE name = 'delivery_auth_token';
+  v_url := rtrim(btrim(v_url), '/');
+  IF v_url IS NULL OR v_token IS NULL OR length(v_token) < 32
+     OR left(v_url, 8) <> 'https://' OR length(v_url) <= 8
+     OR v_url ~ '[[:space:]?#@]' THEN
+    RETURN 0;
+  END IF;
 
   v_id := net.http_post(
     url     := v_url || '/deliver-notification',
@@ -145,6 +157,14 @@ BEGIN
   RETURN v_id;
 END;
 $$;
+
+-- Scheduler wrappers are postgres-owned and never publicly executable.
+ALTER FUNCTION private.tick_due_reminders() OWNER TO postgres;
+ALTER FUNCTION private.reap_claims_tick() OWNER TO postgres;
+ALTER FUNCTION private.drain_notifications_tick() OWNER TO postgres;
+REVOKE ALL ON FUNCTION private.tick_due_reminders() FROM PUBLIC;
+REVOKE ALL ON FUNCTION private.reap_claims_tick() FROM PUBLIC;
+REVOKE ALL ON FUNCTION private.drain_notifications_tick() FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------
 -- 4. Register the cron jobs. unschedule first so re-running this

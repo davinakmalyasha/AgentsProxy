@@ -81,6 +81,7 @@ func (w *Worker) dispatchOutbox(ctx context.Context) {
 	client := netguard.NewClient(10*time.Second, opts)
 	for _, e := range events {
 		delivered := false
+		matched := false
 		payload, _ := json.Marshal(map[string]any{
 			"id": e.id, "type": e.etype, "aggregate": e.agg, "aggregateId": e.aggID,
 			"payload": json.RawMessage(e.body), "at": time.Now().UTC(),
@@ -89,6 +90,7 @@ func (w *Worker) dispatchOutbox(ctx context.Context) {
 			if len(s.types) > 0 && !contains(s.types, e.etype) && !contains(s.types, "*") {
 				continue
 			}
+			matched = true
 			// Re-validate every delivery. A subscription row can predate
 			// this guard (or be written by direct SQL), so the stored URL
 			// is never trusted merely because it was accepted once.
@@ -139,7 +141,7 @@ func (w *Worker) dispatchOutbox(ctx context.Context) {
 				delivered = true
 			}
 		}
-		if delivered || len(subsList) == 0 {
+		if delivered || !matched {
 			_, _ = w.pool.Exec(ctx, `UPDATE agent_events SET processed_at = now(), attempts = attempts + 1 WHERE id = $1`, e.id)
 		} else if e.attempts+1 >= 8 {
 			// Terminal dead-letter: keep the row inspectable but stop

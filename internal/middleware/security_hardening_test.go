@@ -29,6 +29,7 @@ func TestRequestIDRejectsHostileValue(t *testing.T) {
 func TestLocalFallbackBoundsBurst(t *testing.T) {
 	localMu.Lock()
 	localBuckets = map[string]*localBucket{}
+	localOrder.Init()
 	localSwept = time.Time{}
 	localMu.Unlock()
 
@@ -56,18 +57,80 @@ func TestCORSVaryAlwaysPresent(t *testing.T) {
 }
 
 func TestForceHTTPSRedirectsDirectPlainHTTP(t *testing.T) {
-	h := ForceHTTPS()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := ForceHTTPS("api.example.com")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	req := httptest.NewRequest(http.MethodGet, "http://api.example.com/v1/chat", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://api.example.com/v1/chat?q=1", nil)
 	req.RemoteAddr = "203.0.113.7:443"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusPermanentRedirect {
 		t.Fatalf("status = %d, want 308", rec.Code)
 	}
-	if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "https://") {
-		t.Fatalf("Location = %q, want HTTPS", loc)
+	if loc := rec.Header().Get("Location"); loc != "https://api.example.com/v1/chat?q=1" {
+		t.Fatalf("Location = %q, want canonical HTTPS target", loc)
+	}
+}
+
+func TestForceHTTPSDoesNotReflectUntrustedHost(t *testing.T) {
+	h := ForceHTTPS()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, host := range []string{"evil.example", "api.example.com@evil.example", "api.example.com\\@evil.example", "api.example.com:bad"} {
+		req := httptest.NewRequest(http.MethodGet, "http://api.example.com/v1/chat", nil)
+		req.Host = host
+		req.RemoteAddr = "203.0.113.7:443"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("Host %q: status=%d, want 400", host, rec.Code)
+		}
+		if loc := rec.Header().Get("Location"); loc != "" {
+			t.Errorf("Host %q was reflected in Location %q", host, loc)
+		}
+	}
+}
+
+func TestForceHTTPSHostAllowlistAndLoopbackDefault(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	allowed := ForceHTTPS("api.example.com")(next)
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example/v1/chat", nil)
+	req.Host = "evil.example"
+	rec := httptest.NewRecorder()
+	allowed.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" {
+		t.Fatalf("non-allowlisted Host: status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	local := ForceHTTPS()(next)
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/healthz", nil)
+	req.RemoteAddr = "203.0.113.7:443"
+	rec = httptest.NewRecorder()
+	local.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPermanentRedirect || rec.Header().Get("Location") != "https://127.0.0.1:8080/healthz" {
+		t.Fatalf("loopback redirect: status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+func TestForceHTTPSAppendModeUsesRightmostProto(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := ForceHTTPSMode("append", "api.example.com")(next)
+	req := httptest.NewRequest(http.MethodGet, "http://api.example.com/v1/chat", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Forwarded-Proto", "https, http")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPermanentRedirect {
+		t.Fatalf("client-spoofed leftmost XFP status=%d, want redirect", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://api.example.com/v1/chat", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Forwarded-Proto", "http, https")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trusted rightmost XFP status=%d, want 200", rec.Code)
 	}
 }
 

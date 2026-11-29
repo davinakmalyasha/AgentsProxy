@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
 // CookieName is the HttpOnly session cookie shared with the Next.js frontend.
@@ -166,14 +168,18 @@ func clearSessionCookie(w http.ResponseWriter, secure bool) {
 }
 
 // SameOrigin rejects a browser mutation whose Origin is neither the API
-// host nor the configured frontend. SameSite=Strict does not defend against
-// a compromised sibling subdomain; a form POST can still carry the cookie.
-// Non-browser clients that send no Origin are left alone.
+// origin nor the configured frontend origin. Scheme and effective port are
+// part of an origin; comparing only Host allowed an HTTP origin to impersonate
+// the HTTPS API. SameSite=Strict does not defend against a compromised sibling
+// subdomain. Non-browser clients that send no Origin are left alone.
 func SameOrigin(frontendURL string) func(http.Handler) http.Handler {
-	frontendHost := ""
-	if u, err := url.Parse(strings.TrimSpace(frontendURL)); err == nil {
-		frontendHost = strings.ToLower(u.Host)
-	}
+	return SameOriginWith(frontendURL, "overwrite", nil)
+}
+
+// SameOriginWith adds the trusted-proxy mode and the DB/static origin policy
+// used by CORS, so a secondary allowed frontend can perform cookie mutations.
+func SameOriginWith(frontendURL, proxyMode string, allowed func(string) bool) func(http.Handler) http.Handler {
+	frontendOrigin, _ := canonicalOrigin(strings.TrimRight(strings.TrimSpace(frontendURL), "/"))
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -181,19 +187,73 @@ func SameOrigin(frontendURL string) func(http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			u, err := url.Parse(origin)
-			if err != nil || u.Host == "" {
+			got, ok := canonicalOrigin(origin)
+			if !ok {
 				response.Forbidden(w, "Forbidden: invalid origin")
 				return
 			}
-			host := strings.ToLower(u.Host)
-			if host != strings.ToLower(r.Host) && host != frontendHost {
+			want := requestOrigin(r, proxyMode)
+			if got != want && got != frontendOrigin && !(allowed != nil && allowed(origin)) {
 				response.Forbidden(w, "Forbidden: cross-origin mutation")
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// canonicalOrigin serializes only the origin tuple. Paths, credentials,
+// queries and fragments are not valid in an Origin header and fail closed.
+func canonicalOrigin(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.Opaque != "" ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.Contains(host, "%") {
+		return "", false
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", false
+		}
+		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+			port = ""
+		}
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host, true
+}
+
+func requestOrigin(r *http.Request, proxyMode string) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	} else if requestip.TrustedPeer(r.RemoteAddr) {
+		parts := strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")
+		proto := strings.TrimSpace(parts[0])
+		if strings.EqualFold(strings.TrimSpace(proxyMode), "append") {
+			proto = strings.TrimSpace(parts[len(parts)-1])
+		}
+		// TLS terminates at a trusted edge. An untrusted client must not be
+		// able to upgrade its own apparent origin with this header.
+		if strings.EqualFold(proto, "https") {
+			scheme = "https"
+		}
+	}
+	origin, _ := canonicalOrigin(scheme + "://" + r.Host)
+	return origin
 }
 
 // RequireRole restricts a route to the given roles.
@@ -235,7 +295,9 @@ func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler)
 				return
 			}
 			hash := HashAPIKey(plain)
-			ip := requestIP(r.RemoteAddr)
+			// CIDR checks and usage/audit stamps must use the same trusted
+			// caller identity as rate limiting, never the immediate proxy.
+			ip := requestip.ClientIP(r)
 
 			var (
 				id         string
@@ -272,7 +334,7 @@ func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler)
 				return
 			}
 			for _, required := range requiredScopes {
-				if !HasScopeForMethod(scopes, required, r.Method) {
+				if !apiKeyScopeAllowed(scopes, required, r) {
 					auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "scope")
 					response.Forbidden(w, "Forbidden: api key missing scope "+required)
 					return
@@ -295,11 +357,14 @@ func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler)
 	}
 }
 
-func requestIP(remoteAddr string) string {
-	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		return host
+// apiKeyScopeAllowed keeps verb inference for ordinary REST routes. MCP
+// tools all arrive over POST, including reads, so /mcp admits any agent
+// capability here and mcpserver enforces the scope of each individual tool.
+func apiKeyScopeAllowed(scopes []string, required string, r *http.Request) bool {
+	if required == "agent" && strings.TrimSuffix(r.URL.Path, "/") == "/mcp" {
+		return HasScope(scopes, "agent") || HasScope(scopes, "agent:read") || HasScope(scopes, "agent:write")
 	}
-	return strings.Trim(remoteAddr, "[]")
+	return HasScopeForMethod(scopes, required, r.Method)
 }
 
 // apiKeyIPAllowed fails closed on malformed rules or source addresses.

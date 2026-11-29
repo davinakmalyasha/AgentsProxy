@@ -8,11 +8,40 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/agent"
+	agencyauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 )
+
+// agencyToolScopes is an explicit capability policy, not an inference from
+// tool names or the MCP HTTP verb. A new tool without an entry fails closed.
+var agencyToolScopes = map[string][]string{
+	"lead_list":        {"agent:read"},
+	"lead_get":         {"agent:read"},
+	"lead_update":      {"agent:write"},
+	"order_list":       {"agent:read"},
+	"order_get":        {"agent:read"},
+	"order_milestones": {"agent:read"},
+	"milestone_create": {"agent:write"},
+	"milestone_update": {"agent:write"},
+	"note_create":      {"agent:write"},
+	"note_update":      {"agent:write"},
+	"activity_create":  {"agent:write"},
+	"request_list":     {"agent:read"},
+	"request_get":      {"agent:read"},
+	"request_update":   {"agent:write"},
+	"project_list":     {"agent:read"},
+	"project_get":      {"agent:read"},
+	"project_update":   {"agent:write"},
+	"article_list":     {"agent:read"},
+	"article_create":   {"agent:write"},
+	"article_update":   {"agent:write"},
+	"whatsapp_send":    {"agent:write", "comms:send"},
+	"email_send":       {"agent:write", "comms:send"},
+}
 
 // Deps are the MCP server dependencies.
 type Deps struct {
@@ -286,8 +315,16 @@ func Build(d Deps) *mcp.Server {
 }
 
 func addTool[In any](server *mcp.Server, name, desc string, handler func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, error)) {
+	required := agencyToolScopes[name]
+	if len(required) == 0 {
+		panic("mcpserver: tool has no scope policy: " + name)
+	}
 	mcp.AddTool(server, &mcp.Tool{Name: name, Description: desc},
 		func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			actor, ok := agencyauth.ActorFrom(ctx)
+			if !ok || actor.Type != "agent" || !agencyauth.HasAgentToolScopes(actor.Scopes, required) {
+				return errResult("forbidden: api key missing tool scope " + strings.Join(required, ", ")), nil, nil
+			}
 			res, err := handler(ctx, req, in)
 			return res, nil, err
 		})

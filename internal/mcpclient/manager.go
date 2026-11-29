@@ -27,6 +27,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/agentconfig"
 	"github.com/davinakmalyasha/agents-proxy/internal/netguard"
 	"github.com/davinakmalyasha/agents-proxy/internal/safe"
@@ -60,10 +61,13 @@ func ServerAllowsRole(srv agentconfig.MCPServer, role string) bool {
 }
 
 // Tool is one remote tool plus the tiers allowed to see it. Roles is empty
-// for the safe default: staff only.
+// for the safe default: staff only. Scopes records the agency capability the
+// tool needs when a call carries an agent actor; role-only internal agent
+// turns keep the existing tier policy.
 type Tool struct {
 	agentstools.Tool
-	Roles map[string]bool
+	Roles  map[string]bool
+	Scopes []string
 }
 
 // Allowed reports whether a tools-role may see this tool. External tools are
@@ -363,8 +367,10 @@ func connect(ctx context.Context, project string, srv agentconfig.MCPServer, loo
 			schema = json.RawMessage(`{"type":"object"}`)
 		}
 		mutating := true
+		scopes := []string{"agent:write"}
 		if remote.Annotations != nil && remote.Annotations.ReadOnlyHint {
 			mutating = false
+			scopes = []string{"agent:read"}
 		}
 		out = append(out, Tool{
 			Tool: agentstools.Tool{
@@ -373,16 +379,20 @@ func connect(ctx context.Context, project string, srv agentconfig.MCPServer, loo
 				Parameters:  schema,
 				Tenant:      project,
 				Mutating:    mutating,
-				Run:         callFunc(session, remote.Name),
+				Run:         callFunc(session, remote.Name, scopes),
 			},
-			Roles: roles,
+			Roles:  roles,
+			Scopes: scopes,
 		})
 	}
 	return out, session, nil
 }
 
-func callFunc(session *mcp.ClientSession, remoteName string) func(context.Context, string, json.RawMessage) string {
+func callFunc(session *mcp.ClientSession, remoteName string, scopes []string) func(context.Context, string, json.RawMessage) string {
 	return func(ctx context.Context, _ string, args json.RawMessage) string {
+		if actor, ok := auth.ActorFrom(ctx); ok && actor.Type == "agent" && !auth.HasAgentToolScopes(actor.Scopes, scopes) {
+			return "Error: forbidden: api key missing tool scope " + strings.Join(scopes, ", ")
+		}
 		var in map[string]any
 		if len(args) > 0 {
 			if err := json.Unmarshal(args, &in); err != nil {

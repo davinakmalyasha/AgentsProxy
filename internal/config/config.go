@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type Config struct {
@@ -26,6 +28,10 @@ type Config struct {
 	// AgencyDatabaseURL is the DFD agency-plane credential
 	// (agency_runtime). Agency tables are not granted to app_runtime.
 	AgencyDatabaseURL string
+	// AuthDatabaseURL is the dedicated staff-auth/MFA credential
+	// (auth_runtime). Tenant SQL running as app_runtime must never be able
+	// to invoke MFA mutation definers directly.
+	AuthDatabaseURL string
 	// DatabaseAdminURL is only used by cmd/migrate, cmd/provision, and
 	// the optional boot migration step. cmd/server never serves traffic
 	// on it.
@@ -152,7 +158,10 @@ type Config struct {
 	AgencyJWTSecret string
 	AgencyJWTTTL    time.Duration
 	AgencyFrontend  string
-	AgencyWhatsapp  string
+	// PublicAPIHost is the canonical host used for direct-origin HTTPS
+	// redirects. It must be configured explicitly in production.
+	PublicAPIHost  string
+	AgencyWhatsapp string
 	// Google OAuth client ID (aud) for agency "Continue with Google".
 	// Empty disables POST /api/v1/auth/google (503).
 	GoogleClientID string
@@ -185,6 +194,7 @@ func Load() (*Config, error) {
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		PlatformDatabaseURL: strings.TrimSpace(os.Getenv("PLATFORM_DATABASE_URL")),
 		AgencyDatabaseURL:   strings.TrimSpace(os.Getenv("AGENCY_DATABASE_URL")),
+		AuthDatabaseURL:     strings.TrimSpace(os.Getenv("AUTH_DATABASE_URL")),
 		DatabaseAdminURL:    os.Getenv("DATABASE_ADMIN_URL"),
 		ExpectedDBRef:       strings.TrimSpace(os.Getenv("EXPECTED_DB_REF")),
 		RedisURL:            getenv("REDIS_URL", "localhost:6379"),
@@ -197,17 +207,15 @@ func Load() (*Config, error) {
 		AllowOrigins:        splitCSV(getenv("ALLOW_ORIGINS", "*")),
 		TrustedProxyCIDRs:   splitCSV(getenv("TRUSTED_PROXY_CIDRS", "")),
 		TrustedProxyMode:    strings.ToLower(strings.TrimSpace(os.Getenv("TRUSTED_PROXY_MODE"))),
-		CostInPerMtok:       getenvFloatUnbounded("LLM_COST_IN_PER_MTOK", 0.14),
-		CostOutPerMtok:      getenvFloatUnbounded("LLM_COST_OUT_PER_MTOK", 0.28),
 		SentryDSN:           os.Getenv("SENTRY_DSN"),
 		SentryEnv:           getenv("SENTRY_ENV", ""),
 		SentryRelease:       getenv("SENTRY_RELEASE", ""),
-		TracesSampleRate:    getenvFloat("TRACES_SAMPLE_RATE", 0.1),
 		SupabaseURL:         strings.TrimRight(getenv("SUPABASE_URL", ""), "/"),
 		SupabaseStorageKey:  os.Getenv("SUPABASE_STORAGE_KEY"),
 		ReportBucket:        getenv("REPORT_BUCKET", "reports"),
 		AgencyJWTSecret:     os.Getenv("JWT_SECRET"),
 		AgencyFrontend:      frontendURL(env, frontendDefault),
+		PublicAPIHost:       strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
 		AgencyWhatsapp:      os.Getenv("AGENCY_WHATSAPP"),
 		GoogleClientID:      strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
 		ResendAPIKey:        os.Getenv("RESEND_API_KEY"),
@@ -251,11 +259,24 @@ func Load() (*Config, error) {
 		}
 		*f.dst = n
 	}
+	var err error
+	if c.CostInPerMtok, err = getenvFloatUnbounded("LLM_COST_IN_PER_MTOK", 0.14); err != nil {
+		return nil, err
+	}
+	if c.CostOutPerMtok, err = getenvFloatUnbounded("LLM_COST_OUT_PER_MTOK", 0.28); err != nil {
+		return nil, err
+	}
+	if c.TracesSampleRate, err = getenvFloat("TRACES_SAMPLE_RATE", 0.1); err != nil {
+		return nil, err
+	}
 	if c.DBPoolMin > c.DBPoolMax {
 		return nil, fmt.Errorf("DB_POOL_MIN (%d) must not exceed DB_POOL_MAX (%d)", c.DBPoolMin, c.DBPoolMax)
 	}
 	if c.DBPoolMax > 100 {
 		return nil, fmt.Errorf("DB_POOL_MAX must be <= 100; got %d", c.DBPoolMax)
+	}
+	if c.DBAdminPoolMin > c.DBAdminPoolMax {
+		return nil, fmt.Errorf("DB_ADMIN_POOL_MIN (%d) must not exceed DB_ADMIN_POOL_MAX (%d)", c.DBAdminPoolMin, c.DBAdminPoolMax)
 	}
 	if c.DBAdminPoolMax > 20 {
 		return nil, fmt.Errorf("DB_ADMIN_POOL_MAX must be <= 20; got %d", c.DBAdminPoolMax)
@@ -269,6 +290,9 @@ func Load() (*Config, error) {
 	jwtHours, err := getenvIntStrict("JWT_TTL_HOURS", 24, false)
 	if err != nil {
 		return nil, err
+	}
+	if jwtHours > 24 {
+		return nil, fmt.Errorf("JWT_TTL_HOURS must be <= 24; got %d", jwtHours)
 	}
 	c.AgencyJWTTTL = time.Duration(jwtHours) * time.Hour
 	// Strict booleans: an unrecognised value is a boot error, not a
@@ -325,12 +349,24 @@ func Load() (*Config, error) {
 		if c.AgencyDatabaseURL == "" {
 			c.AgencyDatabaseURL = c.DatabaseURL
 		}
+		if c.AuthDatabaseURL == "" {
+			// Local development may use the admin DSN for auth because the
+			// dedicated auth_runtime role is created by migration 107. It is
+			// never served in staging/production.
+			c.AuthDatabaseURL = c.DatabaseAdminURL
+			if c.AuthDatabaseURL == "" {
+				c.AuthDatabaseURL = c.DatabaseURL
+			}
+		}
 	}
 	if c.PlatformDatabaseURL == "" {
 		return nil, errors.New("PLATFORM_DATABASE_URL is required outside development (role platform_admin)")
 	}
 	if c.AgencyDatabaseURL == "" {
 		return nil, errors.New("AGENCY_DATABASE_URL is required outside development (role agency_runtime)")
+	}
+	if c.AuthDatabaseURL == "" {
+		return nil, errors.New("AUTH_DATABASE_URL is required outside development (role auth_runtime)")
 	}
 	if c.MFAEncryptionKey != "" {
 		key, err := base64.StdEncoding.DecodeString(c.MFAEncryptionKey)
@@ -370,6 +406,15 @@ func Load() (*Config, error) {
 	}
 	if c.Env != "development" && len(strings.TrimSpace(c.LLMAPIKey)) < 20 {
 		return nil, errors.New("LLM_API_KEY must be at least 20 characters outside development")
+	}
+	if c.PublicAPIHost == "" && c.Env == "production" {
+		c.PublicAPIHost = "agents-proxy-nine.vercel.app"
+	}
+	if c.PublicAPIHost != "" {
+		u, err := url.Parse("https://" + c.PublicAPIHost)
+		if err != nil || u.Host != c.PublicAPIHost || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return nil, errors.New("PUBLIC_API_HOST must be a bare canonical hostname (optional port, no scheme/path)")
+		}
 	}
 	if c.AgencyJWTSecret != "" && len(c.AgencyJWTSecret) < 32 {
 		return nil, errors.New("JWT_SECRET must be at least 32 characters when set")
@@ -451,7 +496,14 @@ func validateVercelMigrations(c *Config) error {
 // hosts. Development is local-only, full stop. Staging may reach its own
 // remote database, but only with an explicit ALLOW_REMOTE_DB=true. A
 // production DSN on a laptop is the exact failure this catches.
+func isLocalCompose(c *Config) bool {
+	return c != nil && c.Env == "staging" && strings.EqualFold(strings.TrimSpace(os.Getenv("LOCAL_COMPOSE")), "true") && strings.TrimSpace(os.Getenv("VERCEL")) == ""
+}
+
 func validateDatabaseTargets(c *Config) error {
+	if c.AllowInsecureDB && c.Env != "development" && !isLocalCompose(c) {
+		return errors.New("ALLOW_INSECURE_DB is for the local docker-compose stack only; staging/production must use TLS database DSNs")
+	}
 	// DATABASE_ADMIN_URL is a deploy-step credential now. The server only
 	// requires it when it is about to apply migrations itself.
 	if c.Env != "development" && c.RunMigrations && strings.TrimSpace(c.DatabaseAdminURL) == "" {
@@ -465,6 +517,7 @@ func validateDatabaseTargets(c *Config) error {
 			{"DATABASE_URL", c.DatabaseURL},
 			{"PLATFORM_DATABASE_URL", c.PlatformDatabaseURL},
 			{"AGENCY_DATABASE_URL", c.AgencyDatabaseURL},
+			{"AUTH_DATABASE_URL", c.AuthDatabaseURL},
 			{"DATABASE_ADMIN_URL", c.DatabaseAdminURL},
 		} {
 			host, ok := dsnHost(target.dsn)
@@ -495,6 +548,7 @@ func validateDatabaseTargets(c *Config) error {
 			{"DATABASE_URL", c.DatabaseURL},
 			{"PLATFORM_DATABASE_URL", c.PlatformDatabaseURL},
 			{"AGENCY_DATABASE_URL", c.AgencyDatabaseURL},
+			{"AUTH_DATABASE_URL", c.AuthDatabaseURL},
 			{"DATABASE_ADMIN_URL", c.DatabaseAdminURL},
 		} {
 			if target.dsn == "" {
@@ -515,13 +569,33 @@ func validateDatabaseTargets(c *Config) error {
 			return fmt.Errorf("%s points at remote host %q while ENV=%s; local development must use localhost, and only staging may opt in with ALLOW_REMOTE_DB=true", target.name, host, c.Env)
 		}
 	}
+	if isLocalCompose(c) {
+		for _, target := range []struct {
+			name string
+			dsn  string
+		}{
+			{"DATABASE_URL", c.DatabaseURL},
+			{"PLATFORM_DATABASE_URL", c.PlatformDatabaseURL},
+			{"AGENCY_DATABASE_URL", c.AgencyDatabaseURL},
+			{"AUTH_DATABASE_URL", c.AuthDatabaseURL},
+			{"DATABASE_ADMIN_URL", c.DatabaseAdminURL},
+		} {
+			if target.dsn == "" {
+				continue
+			}
+			host, ok := dsnHost(target.dsn)
+			if !ok || (host != "postgres" && !isLoopbackHost(host)) {
+				return fmt.Errorf("%s: LOCAL_COMPOSE permits only the postgres service or loopback, got %q", target.name, host)
+			}
+		}
+	}
 	// A remote staging/production database without a project-ref pin is the
 	// copied-DSN failure this guard exists to stop. Loopback test targets
 	// may omit it; a real deployment may not.
 	if c.Env != "development" && strings.TrimSpace(c.ExpectedDBRef) == "" {
 		for _, dsn := range []string{
 			c.DatabaseURL, c.PlatformDatabaseURL, c.AgencyDatabaseURL,
-			c.DatabaseAdminURL,
+			c.AuthDatabaseURL, c.DatabaseAdminURL,
 		} {
 			if dsn == "" {
 				continue
@@ -536,11 +610,27 @@ func validateDatabaseTargets(c *Config) error {
 }
 
 func requireDatabaseTLS(name, dsn string) error {
-	u, err := url.Parse(strings.TrimSpace(dsn))
-	if err != nil {
-		return fmt.Errorf("%s: cannot verify TLS mode: %w", name, err)
+	raw := strings.TrimSpace(dsn)
+	if _, err := pgx.ParseConfig(raw); err != nil {
+		return fmt.Errorf("%s: cannot parse database DSN: %w", name, err)
 	}
-	switch strings.ToLower(u.Query().Get("sslmode")) {
+	mode := ""
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("%s: cannot parse database URL: %w", name, err)
+		}
+		mode = strings.ToLower(u.Query().Get("sslmode"))
+	} else {
+		for _, field := range strings.Fields(raw) {
+			key, value, ok := strings.Cut(field, "=")
+			if ok && strings.EqualFold(key, "sslmode") {
+				mode = strings.ToLower(strings.Trim(value, "'\""))
+				break
+			}
+		}
+	}
+	switch mode {
 	case "require", "verify-ca", "verify-full":
 		return nil
 	default:
@@ -565,6 +655,7 @@ func validateExpectedDBRef(c *Config) error {
 		{"DATABASE_URL", c.DatabaseURL},
 		{"PLATFORM_DATABASE_URL", c.PlatformDatabaseURL},
 		{"AGENCY_DATABASE_URL", c.AgencyDatabaseURL},
+		{"AUTH_DATABASE_URL", c.AuthDatabaseURL},
 		{"DATABASE_ADMIN_URL", c.DatabaseAdminURL},
 	} {
 		if target.dsn == "" {
@@ -585,17 +676,15 @@ func validateExpectedDBRef(c *Config) error {
 }
 
 func dsnMatchesRef(dsn, ref string) (bool, error) {
-	u, err := url.Parse(strings.TrimSpace(dsn))
+	cfg, err := pgx.ParseConfig(strings.TrimSpace(dsn))
 	if err != nil {
 		return false, err
 	}
-	if u.User != nil {
-		user := u.User.Username()
-		if user == ref || strings.HasSuffix(user, "."+ref) {
-			return true, nil
-		}
+	user := strings.ToLower(cfg.User)
+	if user == ref || strings.HasSuffix(user, "."+ref) {
+		return true, nil
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.ToLower(cfg.Host)
 	if host == ref || strings.HasPrefix(host, ref+".") || strings.Contains(host, "."+ref+".") {
 		return true, nil
 	}
@@ -603,11 +692,11 @@ func dsnMatchesRef(dsn, ref string) (bool, error) {
 }
 
 func dsnHost(dsn string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(dsn))
-	if err != nil || u.Hostname() == "" {
+	cfg, err := pgx.ParseConfig(strings.TrimSpace(dsn))
+	if err != nil || strings.TrimSpace(cfg.Host) == "" {
 		return "", false
 	}
-	return strings.ToLower(u.Hostname()), true
+	return strings.ToLower(cfg.Host), true
 }
 
 func isLoopbackHost(host string) bool {
@@ -668,29 +757,29 @@ func validateRuntimeRole(c *Config) error {
 	targets := []struct {
 		name string
 		dsn  string
+		want string
 	}{
-		{"DATABASE_URL", c.DatabaseURL},
-		{"PLATFORM_DATABASE_URL", c.PlatformDatabaseURL},
-		{"AGENCY_DATABASE_URL", c.AgencyDatabaseURL},
+		{"DATABASE_URL", c.DatabaseURL, "app_runtime"},
+		{"PLATFORM_DATABASE_URL", c.PlatformDatabaseURL, "platform_admin"},
+		{"AGENCY_DATABASE_URL", c.AgencyDatabaseURL, "agency_runtime"},
+		{"AUTH_DATABASE_URL", c.AuthDatabaseURL, "auth_runtime"},
 	}
 	for _, target := range targets {
 		if target.dsn == "" {
 			continue
 		}
-		u, err := url.Parse(strings.TrimSpace(target.dsn))
-		if err != nil || u.User == nil {
-			continue // pgx reports malformed DSNs at connect time
+		cfg, err := pgx.ParseConfig(strings.TrimSpace(target.dsn))
+		if err != nil {
+			return fmt.Errorf("%s: invalid database DSN: %w", target.name, err)
 		}
-		user := strings.ToLower(strings.TrimSpace(u.User.Username()))
+		user := strings.ToLower(strings.TrimSpace(cfg.User))
 		// Supabase pooler usernames are "role.<project-ref>"; the role is
 		// the part before the first dot.
 		if i := strings.IndexByte(user, '.'); i > 0 {
 			user = user[:i]
 		}
-		switch user {
-		case "postgres", "supabase_admin", "service_role", "supabase_auth_admin",
-			"authenticator", "pgbouncer", "dashboard_user":
-			return fmt.Errorf("%s must use its RLS-bound runtime role, not %q; DATABASE_ADMIN_URL is the only superuser DSN", target.name, user)
+		if user != target.want {
+			return fmt.Errorf("%s must use role %q, got %q", target.name, target.want, user)
 		}
 	}
 	return nil
@@ -740,7 +829,17 @@ func validateRedisTarget(c *Config) error {
 		// Let the Redis client report malformed URLs consistently.
 		return nil
 	}
-	if c.Env == "development" || c.AllowInsecureRedis {
+	if c.Env == "development" {
+		return nil
+	}
+	if c.AllowInsecureRedis {
+		if !isLocalCompose(c) {
+			return errors.New("ALLOW_INSECURE_REDIS is for the local docker-compose stack only; staging/production must use rediss://")
+		}
+		host := strings.ToLower(u.Hostname())
+		if host != "redis" && !isLoopbackHost(host) {
+			return errors.New("LOCAL_COMPOSE Redis must use the redis service or loopback")
+		}
 		return nil
 	}
 	if u.Scheme != "rediss" {
@@ -777,32 +876,31 @@ func getenvBool(k string, def bool) (bool, error) {
 	}
 }
 
-func getenvFloat(k string, def float64) float64 {
+func getenvFloat(k string, def float64) (float64, error) {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	f, err := strconv.ParseFloat(v, 64)
-	// Exactly 0 is valid (disables sampling); NaN never is.
-	if err != nil || math.IsNaN(f) || f < 0 || f > 1 {
-		return def
+	// Exactly 0 is valid (disables sampling); NaN/Inf never are.
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 {
+		return 0, fmt.Errorf("%s must be a finite number between 0 and 1; got %q", k, v)
 	}
-	return f
+	return f, nil
 }
 
-// getenvFloatUnbounded parses a non-negative float with no upper bound
-// (prices, timeouts-as-seconds). Empty, negative, NaN, +Inf, or
-// unparsable values fall back to def.
-func getenvFloatUnbounded(k string, def float64) float64 {
+// getenvFloatUnbounded parses a finite non-negative float with no upper
+// bound (prices, timeouts-as-seconds). Invalid values fail boot.
+func getenvFloatUnbounded(k string, def float64) (float64, error) {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
-		return def
+		return def, nil
 	}
 	f, err := strconv.ParseFloat(v, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
-		return def
+		return 0, fmt.Errorf("%s must be a finite non-negative number; got %q", k, v)
 	}
-	return f
+	return f, nil
 }
 
 func splitCSV(s string) []string {
@@ -822,14 +920,14 @@ func splitCSV(s string) []string {
 // String redacts secrets for safe logging.
 func (c *Config) String() string {
 	return fmt.Sprintf(
-		"Config{port=%s env=%s db=%s platform=%s agency=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s}",
-		c.Port, c.Env, redactDSN(c.DatabaseURL), redactDSN(c.PlatformDatabaseURL), redactDSN(c.AgencyDatabaseURL), redactDSN(c.DatabaseAdminURL), redactDSN(c.RedisURL), redactDSN(c.LLMBaseURL), c.LLMModel,
+		"Config{port=%s env=%s db=%s platform=%s agency=%s auth=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s public_api=%s}",
+		c.Port, c.Env, redactDSN(c.DatabaseURL), redactDSN(c.PlatformDatabaseURL), redactDSN(c.AgencyDatabaseURL), redactDSN(c.AuthDatabaseURL), redactDSN(c.DatabaseAdminURL), redactDSN(c.RedisURL), redactDSN(c.LLMBaseURL), c.LLMModel,
 		redact(c.AdminAPIKey), c.MFAEncryptionKey != "", c.RequireOwnerMFA,
 		redact(c.ReportWorkerToken), c.MaxTokensPerReq, c.RateLimitPerMinute,
 		c.LoginRateLimitPerMinute, c.LoginLockoutFailures, c.LoginLockoutMinutes, c.AllowOrigins, c.TrustedProxyCIDRs, c.TrustedProxyMode,
 		redactDSN(c.SentryDSN), c.SentryEnv, c.SentryRelease, c.TracesSampleRate,
 		c.DBPoolMin, c.DBPoolMax, c.DBSimpleProtocol, reportBackend(c), c.ReportBucket, c.ReportMaxBytes, c.VAPIDPrivateKey != "", c.BackgroundTickers, c.RunMigrations,
-		c.AllowRemoteDB, c.AllowInsecureDB, c.AgencyJWTSecret != "", c.AgencyFrontend,
+		c.AllowRemoteDB, c.AllowInsecureDB, c.AgencyJWTSecret != "", c.AgencyFrontend, c.PublicAPIHost,
 	)
 }
 
@@ -855,27 +953,34 @@ func redactDSN(dsn string) string {
 	if dsn == "" {
 		return ""
 	}
-	if !strings.Contains(dsn, "://") {
-		// pgx keyword/value DSNs (host=... user=... password=...)
-		// contain the password as a plain field, not URL userinfo.
-		fields := strings.Fields(dsn)
-		for i, f := range fields {
-			lower := strings.ToLower(f)
-			if strings.HasPrefix(lower, "password=") || strings.HasPrefix(lower, "pass=") ||
-				strings.HasPrefix(lower, "pwd=") {
-				key := f[:strings.IndexByte(f, '=')+1]
-				fields[i] = key + "***"
+	if strings.Contains(dsn, "://") {
+		u, err := url.Parse(strings.TrimSpace(dsn))
+		if err != nil {
+			return "***"
+		}
+		// Drop userinfo and every password-bearing query field. Returning
+		// the raw URL when userinfo is absent used to leak ?password=...
+		// and Sentry-style secret query parameters.
+		u.User = nil
+		q := u.Query()
+		for key := range q {
+			lower := strings.ToLower(key)
+			if strings.Contains(lower, "password") || strings.Contains(lower, "passwd") ||
+				lower == "pass" || lower == "pwd" || strings.Contains(lower, "secret") ||
+				strings.Contains(lower, "token") || strings.Contains(lower, "key") {
+				q.Del(key)
 			}
 		}
-		return strings.Join(fields, " ")
+		u.RawQuery = q.Encode()
+		return u.String()
 	}
-	u, err := url.Parse(dsn)
-	if err == nil {
-		if u.User == nil {
-			return dsn
-		}
-		// Drop the username too: Sentry DSNs put the public key in userinfo.
-		return u.Scheme + "://***@" + u.Host + u.EscapedPath()
+	cfg, err := pgx.ParseConfig(strings.TrimSpace(dsn))
+	if err != nil {
+		return "***"
 	}
-	return "***"
+	tls := "disable"
+	if cfg.TLSConfig != nil {
+		tls = "require"
+	}
+	return fmt.Sprintf("host=%s user=%s dbname=%s sslmode=%s", cfg.Host, cfg.User, cfg.Database, tls)
 }

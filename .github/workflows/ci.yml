@@ -170,7 +170,7 @@ jobs:
       - name: fresh-database migrations
         # Proves the whole embedded chain (platform + every project schema)
         # runs clean on an empty database, not only on the long-lived one.
-        run: go run ./cmd/migrate
+        run: go run ./cmd/migrate apply --phase all
 
       - name: go build
         run: go build -v ./...

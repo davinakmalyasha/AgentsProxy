@@ -27,7 +27,7 @@ func (c *Config) ValidateServerSecrets() error {
 		for _, placeholder := range []string{
 			"REPLACE_ME", "CHANGE_ME", "MIGRATE-UNUSED", "TEST-ADMIN",
 			"BENCH-", "DEPLOY-", "MIGRATE-", "TEST-KEY", "DEV-MOCK",
-			"LOCAL-ADMIN", "EXAMPLE", "PLACEHOLDER", "CHANGEME",
+			"LOCAL-ADMIN", "EXAMPLE", "PLACEHOLDER", "CHANGEME", "REPLACE_WITH", "REPLACE-ME",
 		} {
 			if strings.Contains(upper, placeholder) {
 				return fmt.Errorf("ADMIN_API_KEY still contains the placeholder %q", placeholder)
@@ -42,6 +42,14 @@ func (c *Config) ValidateServerSecrets() error {
 		for _, placeholder := range []string{"REPLACE_ME", "CHANGE_ME", "DEV-", "TEST-", "EXAMPLE", "PLACEHOLDER"} {
 			if strings.Contains(ju, placeholder) {
 				return fmt.Errorf("JWT_SECRET still contains the placeholder %q", placeholder)
+			}
+		}
+	}
+	if !strings.EqualFold(c.Env, "development") {
+		lu := strings.ToUpper(c.LLMAPIKey)
+		for _, placeholder := range []string{"REPLACE_WITH", "REPLACE_ME", "CHANGE_ME", "EXAMPLE"} {
+			if strings.Contains(lu, placeholder) {
+				return fmt.Errorf("LLM_API_KEY still contains the placeholder %q", placeholder)
 			}
 		}
 	}
@@ -116,11 +124,11 @@ func (c *Config) ValidateServerSecrets() error {
 	if c.Env != "development" && vercel != "" && vercelEnv == "" {
 		return fmt.Errorf("VERCEL is set without VERCEL_ENV; refusing to trust X-Forwarded-For from an unverifiable edge")
 	}
-	if c.AllowInsecureDB && vercel != "" {
-		return fmt.Errorf("ALLOW_INSECURE_DB is for the local docker-compose stack only; a Vercel deployment must use TLS database DSNs")
+	if c.AllowInsecureDB && c.Env != "development" && !isLocalCompose(c) {
+		return fmt.Errorf("ALLOW_INSECURE_DB is for the local docker-compose stack only; staging/production must use TLS database DSNs")
 	}
-	if c.AllowInsecureRedis && vercel != "" {
-		return fmt.Errorf("ALLOW_INSECURE_REDIS is for the local docker-compose stack only; a Vercel deployment must use rediss://")
+	if c.AllowInsecureRedis && c.Env != "development" && !isLocalCompose(c) {
+		return fmt.Errorf("ALLOW_INSECURE_REDIS is for the local docker-compose stack only; staging/production must use rediss://")
 	}
 	if c.Env == "production" && vercel == "" && len(c.TrustedProxyCIDRs) == 0 {
 		return fmt.Errorf("production behind a proxy requires TRUSTED_PROXY_CIDRs (or VERCEL=1); otherwise every client shares one rate-limit bucket and X-Forwarded-For is ignored")

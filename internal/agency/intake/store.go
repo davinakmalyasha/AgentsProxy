@@ -89,6 +89,14 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 	// COALESCE(user_id) claim. Same-user retries still match; another
 	// user's key is simply a new order.
 	if idempotencyKey != "" {
+		// Serialize retries for the same user/key. The database unique index
+		// is user-scoped; without this lock two concurrent first requests can
+		// both miss and one would surface a unique violation.
+		if _, err := tx.Exec(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended(COALESCE($2::text,'guest') || E'\\0' || $1, 0))`,
+			idempotencyKey, userID); err != nil {
+			return nil, err
+		}
 		var existing CreatedOrder
 		var amount pgtype.Numeric
 		err := tx.QueryRow(ctx, `SELECT id, total_amount, status, lead_id, package_id, created_at

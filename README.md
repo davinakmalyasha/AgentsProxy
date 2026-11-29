@@ -54,7 +54,7 @@ supabase/functions/    deliver-notification, deliver-reminders (serverless drive
 | `GET /healthz` | probes | none |
 | `/v1/chat`, `/v1/agent/*` | client sites, widgets | `X-Client-Token` / public (rate-limited) |
 | `/v1/auth/*` | staff login | email+password → `X-Session-Token` |
-| `/v1/reports/*` | xlsx downloads | token-in-URL, 30-min TTL |
+| `/v1/reports/*` | xlsx downloads | one-time 256-bit capability, 10-min ticket TTL |
 | `/v1/{vertical}/*` | platform tenants only | `X-Client-Token` + `RequireFeature` gate |
 | `/v1/p/{slug}/*` | project-scoped runtime | `X-Client-Token` + project gate |
 | `/v1/admin/*` | operator | `Bearer ADMIN_API_KEY` |
@@ -62,7 +62,7 @@ supabase/functions/    deliver-notification, deliver-reminders (serverless drive
 | `POST /api/v1/leads` | WhatsApp/custom inquiry | IP rate-limit |
 | `POST /api/v1/orders` | signed-in web checkout | JWT cookie + idempotency key |
 | `GET/POST /api/v1/auth/*` | agency humans | config/register/login/Google; JWT cookie for `/me`, `/logout` |
-| `/api/v1/client/*` | client portal | cookie `CLIENT,SUPERADMIN,EDITOR` |
+| `/api/v1/client/*` | client portal | cookie `CLIENT,SUPERADMIN` (EDITOR is content-only) |
 | `/api/v1/*` (admin) | back-office | cookie `SUPERADMIN` |
 | `/api/v1/agent/*`, `/api/agent/*`, `/mcp` | machines | bearer key (`agent` scope) |
 

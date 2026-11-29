@@ -169,7 +169,7 @@ func setup(t *testing.T) *harness {
 		RateLimitPerMinute: 100000, // high so tests don't trip
 		AllowOrigins:       []string{"*"},
 	}
-	authH := authapi.New(pool, rdb)
+	authH := authapi.New(pool, rdb, adminPool)
 	// The test suite logs in repeatedly from one fixture account; keep
 	// the production brute-force limits out of unrelated tests. The
 	// limiter itself is covered in internal/authapi.

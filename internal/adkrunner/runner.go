@@ -504,14 +504,14 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 		return "Daily AI usage limit reached. Try again tomorrow.", nil
 	}
 
-	// Reserve and meter the ADK turn. The reservation is conservative:
-	// five model calls, each with the configured output cap plus room for
-	// the system prompt, tool definitions and history. Provider usage
-	// metadata trues it up after the turn; a Redis failure fails closed.
+	// Persist a conservative PostgreSQL reservation before any provider
+	// dispatch: five model calls, each with the configured output cap plus
+	// room for the system prompt, tool definitions and history. Redis is only
+	// a rebuildable snapshot and cannot authorize or refund this handle.
 	var meter *usageMeter
-	var reserved int
+	var reservation quota.Reservation
 	meterModel := ""
-	refundReservation := false
+	releaseReservation := false
 	if clientID != "" {
 		var limit int
 		if err := r.cfg.Pool.QueryRow(ctx,
@@ -520,19 +520,21 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 		}
 		estimate := maxModelCalls * (r.cfg.MaxTokens + 8192)
 		var err error
-		reserved, err = quota.Reserve(ctx, r.cfg.Pool, r.cfg.RDB, clientID, limit, estimate)
+		reservation, err = quota.Reserve(ctx, r.cfg.Pool, r.cfg.RDB, clientID, limit, estimate)
 		if err != nil {
 			return "", err
 		}
-		refundReservation = reserved > 0
+		releaseReservation = true
 		defer func() {
-			if refundReservation {
+			if releaseReservation {
 				// No model call happened (setup/runner construction failed).
-				// Release the reservation instead of punishing the tenant for
-				// a local configuration error.
+				// Release this exact request/month instead of adjusting a
+				// wall-clock Redis counter that may already have rolled over.
 				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 				defer cancel()
-				quota.Adjust(rctx, r.cfg.RDB, clientID, -reserved)
+				if err := reservation.Release(rctx, r.cfg.Pool, r.cfg.RDB); err != nil {
+					slog.Warn("adkrunner: quota release failed", "tenant", tenantID, "err", err)
+				}
 			}
 		}()
 		meter = &usageMeter{}
@@ -620,7 +622,7 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 	// Approval identity is per caller/session and travels in the context;
 	// adapted tools are cached per tenant/role and must never capture it.
 	runCtx := withApprovalTurn(ctx, r.cfg.Pool, tenantID, userName, role)
-	refundReservation = false // from here on, provider calls may have happened
+	releaseReservation = false // from here on, provider calls may have happened
 	var last string
 	var runErr error
 	for ev, err := range adk.Run(runCtx, userName, role, msg, adkagent.RunConfig{}) {
@@ -638,22 +640,28 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 		}
 	}
 
-	// The provider may have billed model calls even when the turn failed.
-	// Record the authoritative usage before returning. If the DB write fails
-	// and the turn otherwise succeeded, fail the request rather than hide an
-	// unmetered provider spend; the reservation remains in Redis.
-	if meter != nil {
+	// Finalize only when every dispatched model call returned complete usage
+	// metadata. On interruption, partial output, or missing metadata, retain
+	// the durable estimate: recording zero would refund successful/unknown
+	// provider spend. A DB failure also leaves the reservation active.
+	if meter != nil && meter.known() {
 		in, out := meter.totals()
-		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		err := usage.RecordWithReservation(mctx, r.cfg.Pool, r.cfg.RDB,
-			clientID, meterModel, "agent", in, out, reserved)
-		cancel()
-		if err != nil {
-			slog.Error("adkrunner: usage commit failed", "tenant", tenantID, "err", err)
-			if runErr == nil {
-				return "", fmt.Errorf("adkrunner: usage commit: %w", err)
+		if in != 0 || out != 0 {
+			mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			err := usage.RecordWithReservation(mctx, r.cfg.Pool, r.cfg.RDB,
+				reservation, meterModel, "agent", in, out)
+			cancel()
+			if err != nil {
+				slog.Error("adkrunner: usage commit failed", "tenant", tenantID, "err", err)
+				if runErr == nil {
+					return "", fmt.Errorf("adkrunner: usage commit: %w", err)
+				}
 			}
+		} else {
+			slog.Warn("adkrunner: provider usage missing; reservation retained", "tenant", tenantID)
 		}
+	} else if meter != nil {
+		slog.Warn("adkrunner: provider usage unknown; reservation retained", "tenant", tenantID)
 	}
 	if runErr != nil {
 		if IsMaxRounds(runErr) {

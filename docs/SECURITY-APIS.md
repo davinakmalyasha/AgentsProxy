@@ -29,10 +29,13 @@ Content-Type: application/json
 {"decision":"approved"}
 ```
 
-`decision` is `approved` or `denied`. The model retries the original tool with
-the same business arguments plus `approval_id`. The runtime verifies tenant,
-user, session, tool name and argument hash, then consumes the capability
-atomically. Approved capabilities expire after five minutes and are single-use.
+`decision` is `approved` or `denied`. List/decide execute through the
+`platform_admin` pool; the tenant SQL credential cannot approve its own work.
+There is at most one pending/approved capability per tenant, user, session,
+tool, and exact argument hash. The model retries the original tool with the
+same business arguments plus `approval_id`; the runtime strips that capability
+before calling native or external MCP tools. Approved capabilities expire
+after five minutes and are single-use.
 
 ## Tenant staff TOTP MFA
 
@@ -45,10 +48,28 @@ POST /v1/auth/mfa/disable
 X-Session-Token: <staff session>
 ```
 
-Enrollment returns an `otpauth_uri`, the base32 secret, and eight recovery
-codes. The recovery codes are shown once; store them in a password manager.
-`verify` accepts `{"code":"123456"}` and enables MFA. Recovery-code regeneration
-and disable require a current TOTP or recovery code.
+Authenticated enrollment returns an `otpauth_uri`, the base32 secret, and eight
+recovery codes. The recovery codes are shown once; store them in a password
+manager. `verify` accepts `{"code":"123456"}` and enables MFA. These authenticated
+mutations require a session created by a login/MFA challenge in the last 15
+minutes. Recovery-code regeneration and disable also require a current TOTP or
+recovery code. While `REQUIRE_OWNER_MFA=true`, an owner cannot disable MFA.
+
+Bootstrap enrollment for an owner blocked by `REQUIRE_OWNER_MFA` does not issue
+a full session. Password login returns:
+
+```json
+{"mfaEnrollmentRequired":true,"enrollmentToken":"<opaque>","expires_in":300}
+```
+
+Send that token as `X-MFA-Enrollment-Token` to `/mfa/enroll`; the response adds
+a fresh verification token that must accompany `/mfa/verify`. Both capabilities
+are hashed, five-minute, single-use, and consumed before code validation.
+
+MFA ciphertext is exactly 48 bytes (AES-GCM nonce + 20-byte secret + tag) and is
+AAD-bound to tenant/user. MFA definers execute only as `auth_runtime`.
+Enabling or disabling MFA revokes every existing staff session for that user,
+so a password-only session cannot survive the second-factor change.
 
 When an enrolled user logs in with a correct password, `/v1/auth/login` returns:
 
@@ -94,15 +115,21 @@ Create body:
 ```
 
 Scopes: `agent` (legacy read/write), `agent:read`, `agent:write`,
-`comms:send`. Wildcards are rejected. Plaintext is returned once by create and
-rotate. Expiry is 1–365 days (default 90). Rotation revokes the old key in the
-same transaction. Empty `allowed_cidrs` allows any source; malformed entries
-and `/0` are rejected.
+`comms:send`. Wildcards are rejected. MCP tool capability comes from explicit
+per-tool annotations, not the HTTP POST verb; WhatsApp/email tools require both
+`agent:write` and `comms:send`. Plaintext is returned once by create and rotate.
+Expiry is 1–365 days (default 90). Rotation revokes the old key in the same
+transaction. Empty `allowed_cidrs` allows any source; non-empty CIDRs are
+checked against the trusted caller IP (not the proxy socket), and malformed
+entries or `/0` are rejected.
 
 ## Report links
 
 `GET /v1/reports/{token}.xlsx` tickets expire after 10 minutes and are consumed
-on first successful lookup (`GETDEL`). A deferred job link can mint a fresh
-ticket while the job itself is unexpired. Responses carry `no-referrer`,
+atomically on first lookup. A transient storage failure can restore the same
+ticket for at most two retries within two minutes; permanent failures require a
+fresh link. A deferred job link can mint a fresh ticket only while the job
+itself is unexpired; claim/completion never extend that absolute expiry.
+Responses carry `no-referrer`,
 `noindex`, `private, no-store`, and attachment disposition. Bearer URLs remain
 visible to the browser and edge; do not paste them into tickets or chat logs.

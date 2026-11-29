@@ -47,6 +47,7 @@ type ProjectMigrationStatus struct {
 
 // MigrationStatus is the complete read-only report.
 type MigrationStatus struct {
+	Phase               MigrationPhase           `json:"phase"`
 	PlatformInitialized bool                     `json:"platform_initialized"`
 	ProjectInitialized  bool                     `json:"project_initialized"`
 	Platform            []MigrationEntry         `json:"platform"`
@@ -54,6 +55,7 @@ type MigrationStatus struct {
 	ClientSchemas       map[string]string        `json:"client_schemas,omitempty"`
 	Issues              []string                 `json:"issues,omitempty"`
 	Pending             int                      `json:"pending"`
+	Deferred            []MigrationEntry         `json:"deferred,omitempty"`
 }
 
 // Clean reports whether the database is fully migrated and every applied
@@ -67,11 +69,22 @@ func (s *MigrationStatus) Clean() bool {
 // status command pointed at production must be incapable of writing, even if
 // a future edit accidentally adds an Exec.
 func InspectMigrations(ctx context.Context, pool *Pool) (*MigrationStatus, error) {
-	return InspectMigrationsFS(ctx, pool, projectembed.FS)
+	return InspectMigrationsPhase(ctx, pool, MigrationPhaseAll)
 }
 
-// InspectMigrationsFS is the testable core of InspectMigrations.
+// InspectMigrationsPhase reads the ledger for one rollout phase. Deferred
+// contract migrations remain visible but do not make an expand check dirty.
+func InspectMigrationsPhase(ctx context.Context, pool *Pool, phase MigrationPhase) (*MigrationStatus, error) {
+	return InspectMigrationsPhaseFS(ctx, pool, projectembed.FS, phase)
+}
+
+// InspectMigrationsFS is the testable all-phase core of InspectMigrations.
 func InspectMigrationsFS(ctx context.Context, pool *Pool, fsys fs.FS) (*MigrationStatus, error) {
+	return InspectMigrationsPhaseFS(ctx, pool, fsys, MigrationPhaseAll)
+}
+
+// InspectMigrationsPhaseFS is the testable phase-aware status core.
+func InspectMigrationsPhaseFS(ctx context.Context, pool *Pool, fsys fs.FS, phase MigrationPhase) (*MigrationStatus, error) {
 	plans, err := loadProjectPlans(fsys)
 	if err != nil {
 		return nil, err
@@ -96,6 +109,7 @@ func InspectMigrationsFS(ctx context.Context, pool *Pool, fsys fs.FS) (*Migratio
 	}
 
 	status := &MigrationStatus{
+		Phase:               phase,
 		PlatformInitialized: hasPlatform,
 		ProjectInitialized:  hasProject,
 		ClientSchemas:       map[string]string{},
@@ -106,6 +120,20 @@ func InspectMigrationsFS(ctx context.Context, pool *Pool, fsys fs.FS) (*Migratio
 		return nil, err
 	}
 	status.Platform = compareFiles(platformFiles, platformApplied, true, status)
+	// compareFiles counts every pending platform file for the all-phase
+	// report. Recompute for the selected phase and keep deferred contracts
+	// visible without letting them block the expand deploy gate.
+	status.Pending = 0
+	for _, entry := range status.Platform {
+		if entry.State != MigrationPending {
+			continue
+		}
+		if PhaseIncludes(phase, entry.Version, true) {
+			status.Pending++
+		} else {
+			status.Deferred = append(status.Deferred, entry)
+		}
+	}
 	if !hasPlatform && len(status.Platform) > 0 {
 		status.Issues = append(status.Issues,
 			"platform ledger does not exist; the next apply will create it")
@@ -136,7 +164,15 @@ func InspectMigrationsFS(ctx context.Context, pool *Pool, fsys fs.FS) (*Migratio
 			status.Issues = append(status.Issues,
 				"clients.db_schema is not unique; apply migration 079_unique_db_schema.sql")
 		}
-		rows, err := tx.Query(ctx, `SELECT tenant_id, db_schema FROM private.tenant_registry()`)
+		registryQuery := `SELECT tenant_id, db_schema FROM public.clients`
+		var hasRegistryFn bool
+		if err := tx.QueryRow(ctx, `SELECT to_regprocedure('private.tenant_registry()') IS NOT NULL`).Scan(&hasRegistryFn); err != nil {
+			return nil, fmt.Errorf("inspect tenant registry function: %w", err)
+		}
+		if hasRegistryFn {
+			registryQuery = `SELECT tenant_id, db_schema FROM private.tenant_registry()`
+		}
+		rows, err := tx.Query(ctx, registryQuery)
 		if err != nil {
 			return nil, fmt.Errorf("read client schemas: %w", err)
 		}
@@ -203,7 +239,7 @@ func InspectMigrationsFS(ctx context.Context, pool *Pool, fsys fs.FS) (*Migratio
 		ps.Migrations = compareProjectFiles(p.Files, applied, &ps)
 		seenProjects[p.Slug] = true
 		for _, entry := range ps.Migrations {
-			if entry.State == MigrationPending {
+			if entry.State == MigrationPending && PhaseIncludes(phase, entry.Version, false) {
 				status.Pending++
 			}
 		}

@@ -92,7 +92,10 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$DATABASE_ADMIN_URL" || { echo "PROD_SCHEMA_READER_URL is not set"; exit 1; }
-          go run ./cmd/migrate check
+          # Expand must be clean before code promotion. The registry
+          # contract migration is intentionally allowed to remain pending
+          # until the new binary is serving and old instances are drained.
+          go run ./cmd/migrate check --phase expand
 
   deploy:
     name: stage, smoke, promote
@@ -154,6 +157,7 @@ jobs:
           fi
           case "$prev" in dpl_*) ;; *) echo "could not resolve a deployment ID (got '$prev')"; exit 1 ;; esac
           echo "id=$prev" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "current production deployment: $prev (version $version)"
 
       - name: Stage production deployment (alias unchanged)
@@ -226,8 +230,17 @@ jobs:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          MIN_COMPATIBLE_SHA: ${{ vars.MIN_COMPATIBLE_SHA }}
+          PREVIOUS_VERSION: ${{ steps.previous.outputs.version }}
         run: |
           set -euo pipefail
+          if [ -n "$MIN_COMPATIBLE_SHA" ] && [ -n "$PREVIOUS_VERSION" ] && [ "$PREVIOUS_VERSION" != "dev" ]; then
+            git fetch --no-tags origin "$PREVIOUS_VERSION" "$MIN_COMPATIBLE_SHA" --depth=1
+            if ! git merge-base --is-ancestor "$PREVIOUS_VERSION" "$MIN_COMPATIBLE_SHA"; then
+              echo "::error::previous deployment $PREVIOUS_VERSION is below the compatibility floor $MIN_COMPATIBLE_SHA; not rolling back"
+              exit 1
+            fi
+          fi
           echo "::error::post-promotion smoke failed; rolling back to ${{ steps.previous.outputs.id }}"
           curl -fsS --retry 3 --retry-connrefused --retry-delay 2 \
             -X POST \

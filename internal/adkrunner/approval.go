@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/adk/v2/agent"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/toolctx"
 )
 
 const approvalTTL = 5 * time.Minute
@@ -59,6 +61,9 @@ func createApproval(ctx context.Context, turn approvalTurn, toolName string, arg
 }
 
 func consumeApproval(ctx context.Context, turn approvalTurn, id, toolName string, args []byte) (string, error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return "", fmt.Errorf("invalid approval id: %w", err)
+	}
 	var status string
 	err := turn.pool.QueryRow(ctx,
 		`SELECT private.agent_approval_consume($1::uuid,$2,$3,$4,$5,$6)`,
@@ -67,16 +72,44 @@ func consumeApproval(ctx context.Context, turn approvalTurn, id, toolName string
 	return status, err
 }
 
-// withApprovalID injects the consumed capability into the tool arguments.
-// Money tools use it as their idempotency key; other tools ignore it.
-func withApprovalID(args []byte, id string) ([]byte, error) {
-	var m map[string]any
-	if err := json.Unmarshal(args, &m); err != nil {
-		return nil, err
+type approvalCapabilityKey struct{}
+
+// approvalCapability is runtime metadata, never a business argument. Keeping
+// it in context prevents the capability from reaching an external MCP server's
+// schema/payload or changing the exact argument hash the human approved.
+type approvalCapability struct {
+	ID string
+}
+
+type approvalContext struct {
+	agent.Context
+	capability approvalCapability
+}
+
+func (c approvalContext) Value(key any) any {
+	if _, ok := key.(approvalCapabilityKey); ok {
+		return c.capability
 	}
-	if m == nil {
-		m = map[string]any{}
+	if toolctx.IsApprovalKey(key) {
+		return c.capability.ID
 	}
-	m["approval_id"] = id
-	return json.Marshal(m)
+	return c.Context.Value(key)
+}
+
+func withApprovalCapability(ctx agent.Context, id string) agent.Context {
+	return approvalContext{Context: ctx, capability: approvalCapability{ID: id}}
+}
+
+// ApprovalIDFromContext returns the consumed approval capability to native
+// tools that need an idempotency correlation key. MCP/business arguments remain
+// byte-for-byte the approved normalized arguments.
+func ApprovalIDFromContext(ctx context.Context) string {
+	if id := toolctx.ApprovalID(ctx); id != "" {
+		return id
+	}
+	if ctx == nil {
+		return ""
+	}
+	cap, _ := ctx.Value(approvalCapabilityKey{}).(approvalCapability)
+	return cap.ID
 }

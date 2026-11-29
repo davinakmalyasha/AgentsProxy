@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -88,11 +89,40 @@ func (h *ReportJobs) Build(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"claimed": 1, "built": 0})
 		return
 	}
-	if _, err := h.PlatformPool.Exec(r.Context(),
+	var completed bool
+	completionCtx, completionCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	err = h.PlatformPool.QueryRow(completionCtx,
 		`SELECT private.report_job_complete($1::uuid, $2, $3, $4)`,
-		c.id, objectKey, filename, size); err != nil {
-		slog.Error("report job complete", "job", middleware.Fingerprint(c.id), "err", err)
+		c.id, objectKey, filename, size).Scan(&completed)
+	completionCancel()
+	if err != nil || !completed {
+		completionErr := err
+		if completionErr == nil {
+			completionErr = errors.New("report job expired or claim was lost before completion")
+			// A false result is definitive: no done row references this
+			// object, so remove it instead of leaving an untracked file.
+			deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+			deleteErr := agentstools.ReportStorage.Delete(deleteCtx, c.tenant, objectKey)
+			cancel()
+			if deleteErr != nil {
+				slog.Error("report job object cleanup", "job", middleware.Fingerprint(c.id), "err", deleteErr)
+			}
+		}
+		// Do not issue a follow-up fail write here: without a claim token it
+		// could overwrite a newer worker's claim after the reaper ran. An
+		// unexpired working row is retried by the normal stale-claim reaper.
+		slog.Error("report job complete", "job", middleware.Fingerprint(c.id), "err", completionErr)
+		writeJSONError(w, http.StatusInternalServerError, "report completion failed")
+		return
 	}
+	// Piggyback best-effort object reclamation on the build worker. Vercel has
+	// no long-lived sweeper; this keeps expired manifests from accumulating
+	// whenever jobs are active. Storage lifecycle policy remains the backstop.
+	purgeCtx, purgeCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	if _, err := agentstools.PurgeExpiredReports(purgeCtx, h.Pool); err != nil {
+		slog.Warn("report purge after build", "err", err)
+	}
+	purgeCancel()
 	writeJSON(w, http.StatusOK, map[string]any{"claimed": 1, "built": 1})
 }
 
@@ -121,6 +151,15 @@ func (h *ReportJobs) build(ctx context.Context, c reportJobClaim) (objectKey, fi
 	if err != nil {
 		return "", "", 0, err
 	}
+	// Give the deferred-job object a manifest that outlives download tickets.
+	// Its absolute lifetime matches the job-link window; the sweeper will not
+	// delete it after the first 10-minute ticket expires.
+	if err := agentstools.MintReportObject(bctx, h.Pool, c.tenant, key, len(raw), 7*24*time.Hour); err != nil {
+		deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		_ = agentstools.ReportStorage.Delete(deleteCtx, c.tenant, key)
+		cancel()
+		return "", "", 0, fmt.Errorf("report object manifest: %w", err)
+	}
 	return key, name, len(raw), nil
 }
 
@@ -131,7 +170,9 @@ func (h *ReportJobs) fail(ctx context.Context, c reportJobClaim, buildErr error)
 	if c.attempts >= 3 {
 		status = "dead"
 	}
-	if _, err := h.PlatformPool.Exec(ctx,
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if _, err := h.PlatformPool.Exec(writeCtx,
 		`SELECT private.report_job_fail($1::uuid, $2, $3)`,
 		c.id, status, buildErr.Error()); err != nil {
 		slog.Error("report job fail", "job", middleware.Fingerprint(c.id), "err", err)
@@ -175,7 +216,11 @@ func (h *ReportJobs) Get(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		writeJSON(w, http.StatusConflict, map[string]string{"status": status})
 	case "done":
-		token, err := agentstools.MintReportToken(r.Context(), h.Pool, tenant, objectKey, size)
+		manifestExpiry := time.Now().Add(10 * time.Minute)
+		if expiresAt.Valid {
+			manifestExpiry = expiresAt.Time
+		}
+		token, err := agentstools.MintReportTokenUntil(r.Context(), h.Pool, tenant, objectKey, size, manifestExpiry)
 		if err != nil {
 			slog.Error("report job mint", "job", middleware.Fingerprint(id), "err", err)
 			writeJSONError(w, http.StatusInternalServerError, "internal")

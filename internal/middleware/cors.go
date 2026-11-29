@@ -52,8 +52,8 @@ func CORSResolving(staticExtra []string, res *DBResolver) func(http.Handler) htt
 			// limiting for every path, including disabled mounts.
 			if r.Method == http.MethodOptions &&
 				origin != "" && r.Header.Get("Access-Control-Request-Method") != "" {
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Client-Token, X-Session-Token, X-Request-ID, X-Idempotency-Key")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Client-Token, X-Session-Token, X-MFA-Enrollment-Token, X-Request-ID, X-Idempotency-Key")
 				w.Header().Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(http.StatusNoContent)
 				return

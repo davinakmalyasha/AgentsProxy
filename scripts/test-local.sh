@@ -116,7 +116,7 @@ DATABASE_ADMIN_URL="$TEST_DATABASE_ADMIN_URL" \
 LLM_API_KEY="${LLM_API_KEY:-test-key}" \
 ADMIN_API_KEY="${ADMIN_API_KEY:-test-admin-key}" \
 ALLOW_ORIGINS="*" \
-go run ./cmd/migrate apply
+go run ./cmd/migrate apply --phase all
 
 set +e
 go test -p 1 ./... -cover "$@"

@@ -176,6 +176,21 @@ BEGIN
   SELECT private.agent_approval_retention() INTO v_n;
   table_name := 'agent_tool_approvals'; deleted := v_n; RETURN NEXT;
 
+  -- Hashed MFA bootstrap capabilities are useful only for their short TTL.
+  DELETE FROM public.staff_mfa_enrollment_capabilities
+   WHERE expires_at < pg_catalog.now() - interval '1 day'
+      OR (consumed_at IS NOT NULL
+          AND consumed_at < pg_catalog.now() - interval '90 days');
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  table_name := 'staff_mfa_enrollment_capabilities'; deleted := v_n; RETURN NEXT;
+
+  -- Reservation audit follows usage retention; active unknown-spend rows for
+  -- closed months must not accumulate forever.
+  DELETE FROM public.quota_reservations
+   WHERE billing_month < (pg_catalog.now() - interval '400 days')::date;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  table_name := 'quota_reservations'; deleted := v_n; RETURN NEXT;
+
   RETURN;
 END;
 $$;

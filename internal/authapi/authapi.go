@@ -41,7 +41,12 @@ import (
 // the next request, not after a TTL. The session directory lookup plus one
 // project profile read is the price of that guarantee.
 type Auth struct {
-	Pool      *pgxpool.Pool
+	// Pool is the tenant/business runtime pool used by project Providers.
+	Pool *pgxpool.Pool
+	// AuthPool is the dedicated auth_runtime pool used for sessions, MFA,
+	// enrollment capabilities, and auth audit writes. It must never be the
+	// app_runtime pool in production. Nil falls back to Pool for local tests.
+	AuthPool  *pgxpool.Pool
 	RDB       *redis.Client
 	Providers map[string]Provider
 
@@ -69,15 +74,35 @@ const (
 // New builds the handler and one provider per registered project. A nil
 // Redis client disables the login limiter (tests and local shells); the
 // server always passes the real client.
-func New(pool *pgxpool.Pool, rdb *redis.Client) *Auth {
+//
+// authPool is optional for source compatibility with local/test callers. The
+// server must pass its dedicated auth_runtime pool as the third argument.
+func New(pool *pgxpool.Pool, rdb *redis.Client, authPool ...*pgxpool.Pool) *Auth {
+	var authDB *pgxpool.Pool
+	if len(authPool) > 0 {
+		authDB = authPool[0]
+	}
 	return &Auth{
 		Pool:                 pool,
+		AuthPool:             authDB,
 		RDB:                  rdb,
 		Providers:            newProviders(pool),
 		LoginRatePerMinute:   defaultLoginRatePerMinute,
 		LoginLockoutFailures: defaultLoginLockoutFailures,
 		LoginLockout:         defaultLoginLockout,
 	}
+}
+
+// authDB returns the isolated authentication pool. The fallback keeps tests
+// and local shells usable; production wiring must provide AuthPool.
+func (a *Auth) authDB() *pgxpool.Pool {
+	if a != nil && a.AuthPool != nil {
+		return a.AuthPool
+	}
+	if a != nil {
+		return a.Pool
+	}
+	return nil
 }
 
 // Routes returns the /v1/auth chi router (mounted under /v1/auth by
@@ -229,7 +254,20 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.requireOwnerMFA && creds.User.Role == clientctx.RoleOwner {
-		writeErr(w, http.StatusForbidden, "MFA enrollment required for owner accounts")
+		capability, err := a.issueMFAEnrollmentCapability(r.Context(), req.TenantID, creds.User.ID, mfaPurposeEnroll)
+		if err != nil {
+			slog.Error("mfa enrollment capability create", "tenant", req.TenantID, "err", err)
+			writeErr(w, http.StatusServiceUnavailable, "MFA enrollment unavailable")
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "mfa_enrollment_required")
+		// Password verification authorizes bootstrap, but never a full staff
+		// session. The opaque capability is short-lived and single-use.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mfaEnrollmentRequired": true,
+			"enrollmentToken":       capability,
+			"expires_in":            int(mfaEnrollmentTTL.Seconds()),
+		})
 		return
 	}
 	raw, active, err := a.createStaffSession(r.Context(), req.TenantID, creds.User.ID)
@@ -255,13 +293,19 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 
 // createStaffSession is shared by password login and the MFA second step.
 // The definer validates that the tenant is still active.
+func (a *Auth) revokeUserSessions(ctx context.Context, tenantID, userID string) error {
+	_, err := a.authDB().Exec(ctx,
+		`SELECT private.staff_session_revoke_user($1,$2)`, tenantID, userID)
+	return err
+}
+
 func (a *Auth) createStaffSession(ctx context.Context, tenantID, userID string) (string, bool, error) {
 	raw, tokenHash, err := GenerateSessionToken()
 	if err != nil {
 		return "", false, err
 	}
 	var sessionID *string
-	if err := a.Pool.QueryRow(ctx,
+	if err := a.authDB().QueryRow(ctx,
 		`SELECT private.staff_session_create($1, $2::uuid, $3, now() + $4::interval)::text`,
 		tenantID, userID, tokenHash, SessionTTL.String(),
 	).Scan(&sessionID); err != nil {
@@ -305,19 +349,27 @@ func loginSubject(tenant, email string) string {
 // cannot. It stores the same hashed subject as the limiter, never the
 // raw address. Best-effort: an audit outage must not block sign-in.
 func (a *Auth) auditLogin(r *http.Request, tenant, email, result string) {
-	if a.Pool == nil {
+	a.auditAuth(r, tenant, email, "login", result)
+}
+
+// auditAuth records password, MFA, recovery, and step-up outcomes on the
+// isolated auth pool. event is platform vocabulary; result is bounded by
+// migration 109.
+func (a *Auth) auditAuth(r *http.Request, tenant, email, event, result string) {
+	pool := a.authDB()
+	if pool == nil {
 		return
 	}
 	rid, _ := r.Context().Value(middleware.CtxRequestID).(string)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
 	defer cancel()
-	if _, err := a.Pool.Exec(ctx,
+	if _, err := pool.Exec(ctx,
 		`INSERT INTO public.auth_audit_log
 		   (tenant_id, subject_hash, event, result, remote_addr, request_id)
-		 VALUES ($1, $2, 'login', $3, $4, $5)`,
-		tenant, loginSubject(tenant, email), result,
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		tenant, loginSubject(tenant, email), event, result,
 		requestip.ClientIP(r), rid); err != nil {
-		slog.Warn("login audit insert failed", "tenant", tenant, "result", result, "err", err)
+		slog.Warn("auth audit insert failed", "tenant", tenant, "event", event, "result", result, "err", err)
 	}
 }
 
@@ -437,7 +489,7 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
 		// Definer function, not a direct DELETE: the runtime role has no
 		// direct DML on public.staff_sessions. Do not claim success if
 		// revocation failed: a stolen token would still be valid.
-		if _, err := a.Pool.Exec(r.Context(),
+		if _, err := a.authDB().Exec(r.Context(),
 			`SELECT private.delete_session($1)`, HashToken(tok)); err != nil {
 			slog.Error("logout session delete", "err", err)
 			writeErr(w, http.StatusInternalServerError, "internal")
@@ -480,6 +532,16 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "owner only")
 		return
 	}
+	recent, err := a.sessionRecent(r.Context(), sess)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "authentication unavailable")
+		return
+	}
+	if !recent {
+		a.auditLogin(r, u.TenantID, u.Email, "step_up_required")
+		writeErr(w, http.StatusUnauthorized, "recent authentication required")
+		return
+	}
 
 	var req struct {
 		Email    string `json:"email"`
@@ -487,6 +549,7 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 		FullName string `json:"full_name"`
 		Phone    string `json:"phone"`
 		Role     string `json:"role"` // pegawai (default) | owner
+		Code     string `json:"code"` // required when the owner has MFA enabled
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -515,6 +578,27 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 	if newRole != clientctx.RoleOwner && newRole != clientctx.RoleStaff {
 		writeErr(w, http.StatusBadRequest, "role must be owner or pegawai")
 		return
+	}
+	rec, _, err := a.loadMFA(r.Context(), u.TenantID, u.ID)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
+		return
+	}
+	if rec.Enabled {
+		if strings.TrimSpace(req.Code) == "" {
+			a.auditLogin(r, u.TenantID, u.Email, "step_up_required")
+			writeErr(w, http.StatusUnauthorized, "MFA step-up required")
+			return
+		}
+		ok, err := a.verifyMFACode(r.Context(), u.TenantID, u.ID, req.Code)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
+			return
+		}
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "invalid MFA code")
+			return
+		}
 	}
 	hash, err := HashPassword(req.Password)
 	if err != nil {

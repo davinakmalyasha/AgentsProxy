@@ -89,7 +89,7 @@ func TestRecord_InsertsRow(t *testing.T) {
 func TestRecord_UpdatesQuotaCache(t *testing.T) {
 	ctx, pool, rdb := setup(t)
 	var id string
-	pool.QueryRow(ctx, `SELECT id::text FROM clients LIMIT 1`).Scan(&id)
+	pool.QueryRow(ctx, `SELECT id::text FROM clients WHERE tenant_id='u'`).Scan(&id)
 	rdb.Del(ctx, "quota:"+id+":"+time.Now().UTC().Format("200601"))
 	if err := Record(ctx, pool, rdb, id, "m", "chat", 30, 70); err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestRecord_UpdatesQuotaCache(t *testing.T) {
 func TestRecord_SetsQuotaCacheTTL(t *testing.T) {
 	ctx, pool, rdb := setup(t)
 	var id string
-	pool.QueryRow(ctx, `SELECT id::text FROM clients LIMIT 1`).Scan(&id)
+	pool.QueryRow(ctx, `SELECT id::text FROM clients WHERE tenant_id='u'`).Scan(&id)
 	key := "quota:" + id + ":" + time.Now().UTC().Format("200601")
 	rdb.Del(ctx, key)
 	if err := Record(ctx, pool, rdb, id, "m", "chat", 10, 10); err != nil {

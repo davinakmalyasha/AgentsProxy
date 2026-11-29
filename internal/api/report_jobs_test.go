@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,6 +56,10 @@ func TestReportJobs_BuildAndDownload(t *testing.T) {
 	rdb.FlushDB(ctx)
 
 	// Package globals used by the ticket mint/storage.
+	oldRDB, oldDir, oldStorage := agentstools.ReportRDB, agentstools.ReportsDir, agentstools.ReportStorage
+	t.Cleanup(func() {
+		agentstools.ReportRDB, agentstools.ReportsDir, agentstools.ReportStorage = oldRDB, oldDir, oldStorage
+	})
 	agentstools.ReportRDB = rdb
 	agentstools.ReportsDir = t.TempDir()
 	agentstools.ReportStorage = agentstools.LocalReportStore{}
@@ -124,6 +130,15 @@ func TestReportJobs_BuildAndDownload(t *testing.T) {
 		resp.Body.Close()
 	}
 
+	// Completion must preserve this absolute expiry, not renew it for 7 days.
+	var expectedExpiry time.Time
+	if err := admin.QueryRow(ctx, `SELECT now() + interval '1 hour'`).Scan(&expectedExpiry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx, `UPDATE report_jobs SET expires_at=$1 WHERE id=$2::uuid`, expectedExpiry, jobID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Worker builds the job.
 	resp := build("test-worker-token")
 	if resp.StatusCode != 200 {
@@ -137,6 +152,13 @@ func TestReportJobs_BuildAndDownload(t *testing.T) {
 	}
 	if status != "done" {
 		t.Fatalf("job status=%q want done", status)
+	}
+	var actualExpiry time.Time
+	if err := admin.QueryRow(ctx, `SELECT expires_at FROM report_jobs WHERE id=$1::uuid`, jobID).Scan(&actualExpiry); err != nil {
+		t.Fatal(err)
+	}
+	if !actualExpiry.Equal(expectedExpiry) {
+		t.Fatalf("completion changed expiry: got %v want %v", actualExpiry, expectedExpiry)
 	}
 
 	// Capability link redirects to a real download.
@@ -168,6 +190,81 @@ func TestReportJobs_BuildAndDownload(t *testing.T) {
 	}
 	if n := fileResp.ContentLength; n >= 0 && n < 1000 {
 		t.Errorf("download %d bytes, want a plausible xlsx", n)
+	}
+
+	// A transient storage failure returns 503 and safely restores the same
+	// one-time ticket. The successful retry consumes it; later reuse is 404.
+	thirdResp, err := noFollow.Get(srv.URL + "/v1/reports/jobs/" + jobID + ".xlsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdResp.Body.Close()
+	if thirdResp.StatusCode != http.StatusFound {
+		t.Fatalf("third mint status=%d", thirdResp.StatusCode)
+	}
+	loc3 := thirdResp.Header.Get("Location")
+	agentstools.ReportStorage = failingLoadReportStore{ReportStore: agentstools.LocalReportStore{}}
+	failed, err := http.Get(srv.URL + loc3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed.Body.Close()
+	if failed.StatusCode != http.StatusServiceUnavailable || failed.Header.Get("Retry-After") != "1" {
+		t.Fatalf("transient download status=%d retry-after=%q", failed.StatusCode, failed.Header.Get("Retry-After"))
+	}
+	agentstools.ReportStorage = agentstools.LocalReportStore{}
+	retried, err := http.Get(srv.URL + loc3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retried.Body.Close()
+	if retried.StatusCode != http.StatusOK {
+		t.Fatalf("retried download status=%d", retried.StatusCode)
+	}
+	reused, err := http.Get(srv.URL + loc3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reused.Body.Close()
+	if reused.StatusCode != http.StatusNotFound {
+		t.Fatalf("reused one-time ticket status=%d", reused.StatusCode)
+	}
+
+	// Expired pending jobs are not claimable, even though their status says
+	// pending. The capability link separately returns 410 for the same row.
+	var expiredID string
+	if err := admin.QueryRow(ctx,
+		`INSERT INTO report_jobs (tenant_id, from_date, to_date, kind, expires_at)
+		 VALUES ($1, '2026-10-01', '2026-10-02', 'semua', now() - interval '1 minute')
+		 RETURNING id::text`, tenant).Scan(&expiredID); err != nil {
+		t.Fatal(err)
+	}
+	expiredBuild := build("test-worker-token")
+	var claimBody struct {
+		Claimed int `json:"claimed"`
+	}
+	if err := json.NewDecoder(expiredBuild.Body).Decode(&claimBody); err != nil {
+		expiredBuild.Body.Close()
+		t.Fatal(err)
+	}
+	expiredBuild.Body.Close()
+	if claimBody.Claimed != 0 {
+		t.Fatalf("expired job claimed=%d, want 0", claimBody.Claimed)
+	}
+	var attempts int
+	if err := admin.QueryRow(ctx, `SELECT attempts FROM report_jobs WHERE id=$1::uuid`, expiredID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 0 {
+		t.Fatalf("expired job attempts=%d, want 0", attempts)
+	}
+	gone, err := noFollow.Get(srv.URL + "/v1/reports/jobs/" + expiredID + ".xlsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone.Body.Close()
+	if gone.StatusCode != http.StatusGone {
+		t.Fatalf("expired job link status=%d, want 410", gone.StatusCode)
 	}
 
 	// Pending jobs answer 409, not a broken download.
@@ -205,6 +302,12 @@ func TestReportJobs_BuildAndDownload(t *testing.T) {
 	if file2.StatusCode != 200 {
 		t.Fatalf("second download status=%d want 200", file2.StatusCode)
 	}
+}
+
+type failingLoadReportStore struct{ agentstools.ReportStore }
+
+func (failingLoadReportStore) Load(context.Context, string, string) (string, []byte, error) {
+	return "", nil, fmt.Errorf("temporary storage outage")
 }
 
 // toReportRuntimeDSN rewrites a DSN to app_runtime (the runtime role).

@@ -40,12 +40,17 @@ import (
 	_ "github.com/davinakmalyasha/agents-proxy/internal/projectsgen"
 )
 
-const usage = `usage: migrate [apply|status|check|plan] [--json]
+const usage = `usage: migrate [apply|status|check|plan] [--phase all|expand|contract] [--json]
 
   apply   apply platform + project migrations (default)
   status  show applied, pending, drift, and missing migrations
-  check   exit non-zero unless every migration is applied and unchanged
+  check   exit non-zero unless every migration in the phase is applied and unchanged
   plan    show only migrations that apply would still run
+
+Phases:
+  all       apply/check every migration (fresh databases and final verification)
+  expand    apply/check backward-compatible migrations; defer contract migrations (default)
+  contract  apply/check post-deploy contract migrations only
 `
 
 func main() {
@@ -62,6 +67,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	jsonOut := flags.Bool("json", false, "emit machine-readable JSON")
+	phaseRaw := flags.String("phase", "expand", "migration phase: all, expand, or contract")
 	flags.Usage = func() {
 		_, _ = fmt.Fprint(stderr, usage)
 	}
@@ -73,6 +79,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if flags.NArg() != 0 {
 		_, _ = fmt.Fprintf(stderr, "migrate: unexpected argument %q\n\n%s", flags.Arg(0), usage)
+		return 2
+	}
+	phase, err := db.ParseMigrationPhase(*phaseRaw)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "migrate: %v\n", err)
 		return 2
 	}
 
@@ -112,7 +123,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if command == "apply" {
-		if err := db.MigrateAll(ctx, pool); err != nil {
+		if err := db.MigrateAllPhase(ctx, pool, phase); err != nil {
 			slog.Error("migrate", "err", err)
 			return 1
 		}
@@ -120,7 +131,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	status, err := db.InspectMigrations(ctx, pool)
+	status, err := db.InspectMigrationsPhase(ctx, pool, phase)
 	if err != nil {
 		slog.Error("inspect migrations", "err", err)
 		return 1
@@ -230,14 +241,18 @@ func printStatus(w io.Writer, s *db.MigrationStatus) {
 	for _, issue := range s.Issues {
 		_, _ = fmt.Fprintf(w, "\nISSUE %s\n", issue)
 	}
-	_, _ = fmt.Fprintf(w, "\nsummary: pending=%d issues=%d\n", s.Pending, len(s.Issues))
+	_, _ = fmt.Fprintf(w, "\nsummary: pending=%d deferred=%d issues=%d\n", s.Pending, len(s.Deferred), len(s.Issues))
 }
 
 func printPlan(w io.Writer, s *db.MigrationStatus) {
 	wrote := false
+	deferred := make(map[string]bool, len(s.Deferred))
+	for _, e := range s.Deferred {
+		deferred[e.Version] = true
+	}
 	printPending := func(prefix string, entries []db.MigrationEntry) {
 		for _, e := range entries {
-			if e.State == db.MigrationApplied {
+			if e.State == db.MigrationApplied || deferred[e.Version] {
 				continue
 			}
 			wrote = true
@@ -245,8 +260,10 @@ func printPlan(w io.Writer, s *db.MigrationStatus) {
 		}
 	}
 	printPending("", s.Platform)
-	for _, p := range s.Projects {
-		printPending("project/"+p.Slug+"/", p.Migrations)
+	if s.Phase != db.MigrationPhaseContract {
+		for _, p := range s.Projects {
+			printPending("project/"+p.Slug+"/", p.Migrations)
+		}
 	}
 	if !wrote {
 		_, _ = fmt.Fprintln(w, "no pending migrations")

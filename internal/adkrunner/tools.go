@@ -1,9 +1,11 @@
 package adkrunner
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/adk/v2/agent"
@@ -25,7 +27,16 @@ import (
 // normalise (defaults, aliases) then hold the call to the advertised
 // schema. A rejection comes back as a tool result, not a Go error, so the
 // model corrects itself on the next turn instead of aborting the run.
+type createApprovalFunc func(context.Context, approvalTurn, string, []byte) (string, error)
+type consumeApprovalFunc func(context.Context, approvalTurn, string, string, []byte) (string, error)
+
 func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
+	return adaptToolWithApproval(t, tenantID, createApproval, consumeApproval)
+}
+
+// adaptToolWithApproval keeps the approval backend replaceable in tests while
+// production uses the same definer functions for every cached tool.
+func adaptToolWithApproval(t agentstools.Tool, tenantID string, create createApprovalFunc, consume consumeApprovalFunc) (tool.Tool, error) {
 	params := t.Parameters
 	if len(params) == 0 {
 		params = json.RawMessage(`{"type":"object"}`)
@@ -67,6 +78,7 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 		},
 		func(toolCtx agent.Context, args map[string]any) (map[string]any, error) {
 			approvalID, _ := args["approval_id"].(string)
+			approvalID = strings.TrimSpace(approvalID)
 			delete(args, "approval_id")
 			raw, err := json.Marshal(args)
 			if err != nil {
@@ -84,7 +96,7 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 					return map[string]any{"result": "Error: approval context unavailable; no action was taken."}, nil
 				}
 				if approvalID == "" {
-					id, err := createApproval(toolCtx, turn, t.Name, []byte(norm))
+					id, err := create(toolCtx, turn, t.Name, []byte(norm))
 					if err != nil {
 						slog.Error("adkrunner: approval create failed", "tenant", tenantID, "tool", t.Name, "err", err)
 						return map[string]any{"result": "Error: approval could not be created; no action was taken."}, nil
@@ -96,7 +108,7 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 						"message":     "A human must approve this action. Retry the same call with approval_id after approval.",
 					}, nil
 				}
-				status, err := consumeApproval(toolCtx, turn, approvalID, t.Name, []byte(norm))
+				status, err := consume(toolCtx, turn, approvalID, t.Name, []byte(norm))
 				if err != nil {
 					slog.Error("adkrunner: approval consume failed", "tenant", tenantID, "tool", t.Name, "err", err)
 					return map[string]any{"result": "Error: approval could not be verified; no action was taken."}, nil
@@ -104,12 +116,14 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 				if status != "ok" {
 					return map[string]any{"result": "approval_" + status, "no_action_taken": true}, nil
 				}
-				normBytes, err := withApprovalID([]byte(norm), approvalID)
-				if err != nil {
-					return map[string]any{"result": "Error: approved arguments could not be restored; no action was taken."}, nil
+				// The capability is runtime metadata. Do not inject it into the
+				// normalized business arguments sent to native or MCP tools.
+				toolCtx = withApprovalCapability(toolCtx, approvalID)
+				approvalLabel := approvalID
+				if len(approvalLabel) > 8 {
+					approvalLabel = approvalLabel[:8]
 				}
-				norm = normBytes
-				slog.Info("adkrunner: approved mutating tool ran", "tenant", tenantID, "tool", t.Name, "approval", approvalID[:8])
+				slog.Info("adkrunner: approved mutating tool ran", "tenant", tenantID, "tool", t.Name, "approval", approvalLabel)
 			}
 			out := t.Run(toolCtx, tenantID, norm)
 			// Debug only, and guarded: Truncate allocates on every call,

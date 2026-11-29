@@ -78,11 +78,16 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$BACKUP_AGE_RECIPIENT" || { echo "BACKUP_AGE_RECIPIENT is required"; exit 1; }
+          case "$BACKUP_AGE_RECIPIENT" in
+            age1*) ;;
+            *) echo "BACKUP_AGE_RECIPIENT must be an age public recipient (age1...), not a recipients file" >&2; exit 1 ;;
+          esac
           mapfile -t files < <(find backups -maxdepth 1 -type f -name '*.sql.gz')
           test "${#files[@]}" -eq 1 || { echo "expected one dump, found ${#files[@]}"; exit 1; }
           raw="${files[0]}"
           enc="$raw.age"
-          age -R "$BACKUP_AGE_RECIPIENT" -o "$enc" "$raw"
+          # -r accepts one inline public recipient; -R expects a file path.
+          age -r "$BACKUP_AGE_RECIPIENT" -o "$enc" "$raw"
           (cd backups && sha256sum "$(basename "$enc")" > "$(basename "$enc").sha256")
           echo "raw=$raw" >> "$GITHUB_OUTPUT"
           echo "enc=$enc" >> "$GITHUB_OUTPUT"
