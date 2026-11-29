@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -351,7 +352,16 @@ func (s *Store) UpdateSettings(ctx context.Context, fields map[string]any) (map[
 	}
 	var id int64
 	if err := s.pool.QueryRow(ctx, `SELECT id FROM global_settings ORDER BY id LIMIT 1`).Scan(&id); err != nil {
-		return nil, err
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		// The singleton row is missing on a fresh/reset install. Create a
+		// default row first so the PUT is not a silent no-op.
+		if err := s.pool.QueryRow(ctx,
+			`INSERT INTO global_settings (whatsapp_number, email_contact, office_address, is_maintenance_mode)
+			 VALUES ('', '', '', FALSE) RETURNING id`).Scan(&id); err != nil {
+			return nil, err
+		}
 	}
 	args = append(args, id)
 	_, err := s.pool.Exec(ctx, `UPDATE global_settings SET `+joinComma(sets)+
