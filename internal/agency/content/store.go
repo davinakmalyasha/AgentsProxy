@@ -2,6 +2,7 @@ package content
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -180,6 +181,12 @@ func (s *Store) GetSettings(ctx context.Context) (*Settings, error) {
 		&st.ID, &st.WhatsappNumber, &st.EmailContact, &st.OfficeAddress,
 		&ig, &st.IsMaintenanceMode, &px, &ga, &st.UpdatedAt)
 	if err != nil {
+		// A fresh install may not have the 073 seed row (or it was removed
+		// during a reset). Return an empty singleton so the public site and
+		// the admin settings form can render defaults; PUT creates the row.
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &Settings{}, nil
+		}
 		return nil, err
 	}
 	st.InstagramLink = textPtr(ig)
