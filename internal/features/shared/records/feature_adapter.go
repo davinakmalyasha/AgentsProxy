@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 	"github.com/davinakmalyasha/agents-proxy/internal/usage"
 )
 
@@ -69,11 +70,12 @@ type featurePatchReq struct {
 }
 
 func (a *FeatureAdapter) create(w http.ResponseWriter, r *http.Request) {
-	cm := requireClient(w, r)
-	if cm == nil {
+	caller := requireActor(w, r)
+	if caller == nil {
 		return
 	}
 	vertical := a.Vertical
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req featureWriteReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
@@ -89,11 +91,11 @@ func (a *FeatureAdapter) create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var id string
-	err := withTenantTx(r.Context(), a.Pool, cm.TenantID, func(tx pgx.Tx) error {
+	err := withTenantTx(r.Context(), a.Pool, caller.TenantID, func(tx pgx.Tx) error {
 		return tx.QueryRow(r.Context(),
 			`INSERT INTO tenant_records (tenant_id, vertical, kind, title, slug, payload, status)
 			 VALUES ($1, $2, $3, $4, $5, $6, 'active') RETURNING id::text`,
-			cm.TenantID, vertical, a.Spec.Kind, req.Title, req.Slug, []byte(req.Payload),
+			caller.TenantID, vertical, a.Spec.Kind, req.Title, req.Slug, []byte(req.Payload),
 		).Scan(&id)
 	})
 	if err != nil {
@@ -102,22 +104,28 @@ func (a *FeatureAdapter) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mctx, mcancel := detachedCtx(r.Context())
-	defer mcancel()
 	// usage.kind is CHECKed to ('chat','business') and no reader discriminates
 	// on it (month_tokens sums kind-agnostic), so record shared-feature
 	// writes as 'business' like Handler.create. Passing Spec.Name here used
 	// to fail the CHECK on every call and silently drop the metering row.
 	// If per-feature metering is ever wanted, add a dedicated column —
 	// do not overload kind.
-	if err := usage.Record(mctx, a.Pool, nil, cm.ID, "mimo", "business", len(req.Payload)/4, 0); err != nil {
-		slog.Warn("usage record failed", "client_id", cm.ID, "err", err)
-	}
+	// Async: same detached-guarantee as Handler.create, off the 201 path.
+	clientID := caller.ClientID
+	payloadLen := len(req.Payload)
+	pool := a.Pool
+	go safe.Run("records-feature-usage", func() {
+		defer mcancel()
+		if err := usage.Record(mctx, pool, nil, clientID, "mimo", "business", payloadLen/4, 0); err != nil {
+			slog.Warn("usage record failed", "client_id", clientID, "err", err)
+		}
+	})
 	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 }
 
 func (a *FeatureAdapter) list(w http.ResponseWriter, r *http.Request) {
-	cm := requireClient(w, r)
-	if cm == nil {
+	caller := requireActor(w, r)
+	if caller == nil {
 		return
 	}
 	vertical := a.Vertical
@@ -144,26 +152,22 @@ func (a *FeatureAdapter) list(w http.ResponseWriter, r *http.Request) {
 	var items = make([]recordResp, 0, limit+1)
 	var lastTs time.Time
 	var lastID string
-	err = withTenantTx(r.Context(), a.Pool, cm.TenantID, func(tx pgx.Tx) error {
-		sql := `SELECT id::text, tenant_id, vertical, kind, title, slug, payload, status, created_at, updated_at
-		        FROM tenant_records WHERE vertical = $1 AND kind = $2 AND status = $3`
-		args := []any{vertical, kind, status}
-		idx := 4
-		if !cur.ts.IsZero() {
-			sql += " AND (created_at, id) < ($4, $5::uuid)"
-			args = append(args, cur.ts, cur.id.String())
-			idx = 6
-		}
-		sql += " AND tenant_id = $" + strconv.Itoa(idx)
-		args = append(args, cm.TenantID)
-		idx++
-		sql += " ORDER BY created_at DESC, id DESC LIMIT $" + strconv.Itoa(idx)
-		args = append(args, limit+1)
-		rows, err := tx.Query(r.Context(), sql, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
+	sql := `SELECT id::text, tenant_id, vertical, kind, title, slug, payload, status, created_at, updated_at
+	        FROM tenant_records WHERE vertical = $1 AND kind = $2 AND status = $3`
+	args := []any{vertical, kind, status}
+	idx := 4
+	if !cur.ts.IsZero() {
+		sql += " AND (created_at, id) < ($4, $5::uuid)"
+		args = append(args, cur.ts, cur.id.String())
+		idx = 6
+	}
+	sql += " AND tenant_id = $" + strconv.Itoa(idx)
+	args = append(args, caller.TenantID)
+	idx++
+	sql += " ORDER BY created_at DESC, id DESC LIMIT $" + strconv.Itoa(idx)
+	args = append(args, limit+1)
+
+	err = withTenantRead(r.Context(), a.Pool, caller.TenantID, sql, args, func(rows pgx.Rows) error {
 		for rows.Next() {
 			var rec recordResp
 			var payload []byte
@@ -202,8 +206,8 @@ func (a *FeatureAdapter) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *FeatureAdapter) getOne(w http.ResponseWriter, r *http.Request) {
-	cm := requireClient(w, r)
-	if cm == nil {
+	caller := requireActor(w, r)
+	if caller == nil {
 		return
 	}
 	vertical := a.Vertical
@@ -216,15 +220,23 @@ func (a *FeatureAdapter) getOne(w http.ResponseWriter, r *http.Request) {
 	var rec recordResp
 	var payload []byte
 	var createdAt, updatedAt time.Time
-	err := withTenantTx(r.Context(), a.Pool, cm.TenantID, func(tx pgx.Tx) error {
-		sql := `SELECT id::text, tenant_id, vertical, kind, title, slug, payload, status, created_at, updated_at
-		        FROM tenant_records WHERE id = $1::uuid AND vertical = $2 AND kind = $3 AND tenant_id = $4`
-		if !includeDeleted {
-			sql += " AND status != 'deleted'"
-		}
-		row := tx.QueryRow(r.Context(), sql, id, vertical, kind, cm.TenantID)
-		return row.Scan(&rec.ID, &rec.TenantID, &rec.Vertical, &rec.Kind, &rec.Title, &rec.Slug, &payload, &rec.Status, &createdAt, &updatedAt)
-	})
+	sql := `SELECT id::text, tenant_id, vertical, kind, title, slug, payload, status, created_at, updated_at
+	        FROM tenant_records WHERE id = $1::uuid AND vertical = $2 AND kind = $3 AND tenant_id = $4`
+	if !includeDeleted {
+		sql += " AND status != 'deleted'"
+	}
+	sql += " LIMIT 1"
+	err := withTenantRead(r.Context(), a.Pool, caller.TenantID, sql,
+		[]any{id, vertical, kind, caller.TenantID},
+		func(rows pgx.Rows) error {
+			if !rows.Next() {
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				return pgx.ErrNoRows
+			}
+			return rows.Scan(&rec.ID, &rec.TenantID, &rec.Vertical, &rec.Kind, &rec.Title, &rec.Slug, &payload, &rec.Status, &createdAt, &updatedAt)
+		})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "not found")
@@ -244,8 +256,8 @@ func (a *FeatureAdapter) getOne(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *FeatureAdapter) patch(w http.ResponseWriter, r *http.Request) {
-	cm := requireClient(w, r)
-	if cm == nil {
+	caller := requireActor(w, r)
+	if caller == nil {
 		return
 	}
 	vertical := a.Vertical
@@ -287,12 +299,12 @@ func (a *FeatureAdapter) patch(w http.ResponseWriter, r *http.Request) {
 		args = append(args, []byte(req.Payload))
 		idx++
 	}
-	args = append(args, id, vertical, kind, cm.TenantID)
+	args = append(args, id, vertical, kind, caller.TenantID)
 	sql := "UPDATE tenant_records SET " + strings.Join(sets, ", ") +
 		" WHERE id = $" + strconv.Itoa(idx) + "::uuid AND vertical = $" + strconv.Itoa(idx+1) +
 		" AND kind = $" + strconv.Itoa(idx+2) + " AND tenant_id = $" + strconv.Itoa(idx+3)
 	var affected int64
-	err := withTenantTx(r.Context(), a.Pool, cm.TenantID, func(tx pgx.Tx) error {
+	err := withTenantTx(r.Context(), a.Pool, caller.TenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(r.Context(), sql, args...)
 		if err != nil {
 			return err
@@ -313,8 +325,8 @@ func (a *FeatureAdapter) patch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *FeatureAdapter) del(w http.ResponseWriter, r *http.Request) {
-	cm := requireClient(w, r)
-	if cm == nil {
+	caller := requireActor(w, r)
+	if caller == nil {
 		return
 	}
 	vertical := a.Vertical
@@ -324,11 +336,11 @@ func (a *FeatureAdapter) del(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	var affected int64
-	err := withTenantTx(r.Context(), a.Pool, cm.TenantID, func(tx pgx.Tx) error {
+	err := withTenantTx(r.Context(), a.Pool, caller.TenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(r.Context(),
 			`UPDATE tenant_records SET status = 'deleted', updated_at = now()
 			   WHERE id = $1::uuid AND vertical = $2 AND kind = $3 AND tenant_id = $4`,
-			id, vertical, kind, cm.TenantID,
+			id, vertical, kind, caller.TenantID,
 		)
 		if err != nil {
 			return err

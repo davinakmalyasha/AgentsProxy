@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,14 +72,19 @@ func TestParseSuffix(t *testing.T) {
 	if got, err := ParseSuffix(".example.com"); err != nil || got != ".example.com" {
 		t.Errorf("ParseSuffix valid = %q, %v", got, err)
 	}
-	// Hyphen boundary: provider-team label scope (needs two dots).
-	if got, err := ParseSuffix("-my-team.vercel.app"); err != nil || got != "-my-team.vercel.app" {
-		t.Errorf("ParseSuffix hyphen valid = %q, %v", got, err)
+	// Provider-team rules are no longer safe: an attacker can register a
+	// matching project under the shared provider namespace.
+	if _, err := ParseSuffix("-my-team.vercel.app"); err == nil {
+		t.Error("ParseSuffix accepted a shared-provider hyphen rule")
 	}
 	for _, bad := range []string{
 		"", "example.com", "*", "*.example.com", "https://x.com", ".", ".a b", ".a/b",
 		"-", "-vercel.app", "-.com", // hyphen rules need >= 2 dots
-		"-.a.b", // boundary only
+		"-.a.b",           // boundary only
+		".com",            // public suffix
+		".vercel.app",     // provider public suffix
+		".co.uk",          // multi-label public suffix
+		".foo.vercel.app", // provider namespace
 	} {
 		if got, err := ParseSuffix(bad); err == nil {
 			t.Errorf("ParseSuffix(%q) = %q, want error", bad, got)
@@ -128,7 +134,31 @@ func TestCORSResolving_NilParity(t *testing.T) {
 			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != want {
 				t.Errorf("origin %q header = %q, want %q", origin, got, want)
 			}
+			// The dimension must be advertised even when this particular
+			// origin is denied, or a shared cache can replay a no-ACAO
+			// response to an allowed origin.
+			if got := rec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+				t.Errorf("origin %q: Vary = %q, want Origin", origin, got)
+			}
 		}
+	}
+}
+
+func TestCORS_WildcardStillVaries(t *testing.T) {
+	// Even a wildcard advertises Vary: Origin. It costs one cache
+	// dimension and keeps a shared cache from mixing wildcard and
+	// allow-listed responses during a config change.
+	h := CORS([]string{"*"})
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Origin", "https://anything.test")
+	rec := httptest.NewRecorder()
+	h(next).ServeHTTP(rec, req)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("ACAO = %q, want *", got)
+	}
+	if got := rec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+		t.Fatalf("Vary = %q, want Origin", got)
 	}
 }
 

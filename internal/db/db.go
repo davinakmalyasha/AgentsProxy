@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/reqmetrics"
 )
 
 type Pool = pgxpool.Pool
@@ -58,6 +60,7 @@ func NewPoolWithOptions(ctx context.Context, dsn string, opts NewPoolOptions) (*
 	if err != nil {
 		return nil, fmt.Errorf("parse dsn: %w", err)
 	}
+	cfg.ConnConfig.Tracer = reqmetrics.PGTracer{}
 	cfg.MinConns = int32(opts.MinConns)
 	cfg.MaxConns = int32(opts.MaxConns)
 	cfg.MaxConnLifetime = time.Hour
@@ -80,7 +83,7 @@ func NewPoolWithOptions(ctx context.Context, dsn string, opts NewPoolOptions) (*
 		cfg.ConnConfig.RuntimeParams = map[string]string{}
 	}
 	if _, ok := cfg.ConnConfig.RuntimeParams["statement_timeout"]; !ok {
-		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "30000"
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "60000"
 	}
 	if _, ok := cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"]; !ok {
 		cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "15000"

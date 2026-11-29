@@ -20,6 +20,16 @@ type User struct {
 	Role     string `json:"role"`
 	FullName string `json:"full_name"`
 	Phone    string `json:"phone,omitempty"`
+	// Vertical and Features are the live tenant entitlement, resolved by
+	// the project provider from public.clients. The feature gate must not
+	// rely on a stale cached role/profile; a disabled feature takes effect
+	// on the next request.
+	Vertical string   `json:"vertical,omitempty"`
+	Features []string `json:"features,omitempty"`
+	// ClientID is the tenant's clients.id, used to attribute staff
+	// business writes to the same client the tenant's token belongs to.
+	// It is internal and not part of /auth/me.
+	ClientID string `json:"-"`
 	// DBSchema is the tenant's business schema, resolved by the project
 	// provider. Route gates compare it with the mounted surface.
 	DBSchema string `json:"db_schema,omitempty"`
@@ -76,6 +86,15 @@ type Provider interface {
 	// Register creates a user in the project's own table. The platform has
 	// already checked the caller's owner session and hashed the password.
 	Register(ctx context.Context, tenantID string, in RegisterInput) (User, error)
+}
+
+// SchemaAwareProvider is an optional Provider extension. The session
+// directory already resolves and validates the tenant's db_schema, so a
+// provider that implements this can read its user row without a second
+// clients lookup and without re-deriving the tenant. Providers that do not
+// implement it keep the old Profile path unchanged.
+type SchemaAwareProvider interface {
+	ProfileInSchema(ctx context.Context, tenantID, userID, schema string) (User, error)
 }
 
 // ProviderFactory builds a provider bound to the shared runtime pool.

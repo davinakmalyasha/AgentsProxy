@@ -70,8 +70,7 @@ func (s *PushSender) Send(ctx context.Context, tenantID, recipientRef, text stri
 		return errNoSubscriptions
 	}
 	rows, err := s.Pool.Query(ctx,
-		`SELECT endpoint, p256dh, auth FROM push_subscriptions
-		  WHERE tenant_id = $1 AND user_ref = $2`,
+		`SELECT endpoint, p256dh, auth FROM private.push_subscriptions_for($1, $2)`,
 		tenantID, recipientRef)
 	if err != nil {
 		return err
@@ -117,7 +116,7 @@ func (s *PushSender) Send(ctx context.Context, tenantID, recipientRef, text stri
 			slog.Warn("push endpoint rejected",
 				"tenant", tenantID, "endpoint_host", pushsafe.Host(e.endpoint), "err", err)
 			if _, derr := s.Pool.Exec(ctx,
-				`DELETE FROM push_subscriptions WHERE tenant_id = $1 AND endpoint = $2`,
+				`SELECT private.push_subscription_gone($1, $2)`,
 				tenantID, e.endpoint); derr != nil {
 				slog.Warn("push invalid subscription prune failed", "err", derr)
 			}
@@ -146,8 +145,7 @@ func (s *PushSender) Send(ctx context.Context, tenantID, recipientRef, text stri
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
 			sent++
 			if _, uerr := s.Pool.Exec(ctx,
-				`UPDATE push_subscriptions SET last_used_at = now()
-				  WHERE tenant_id = $1 AND endpoint = $2`,
+				`SELECT private.push_subscription_touch($1, $2)`,
 				tenantID, e.endpoint); uerr != nil {
 				slog.Warn("push last_used_at touch failed", "err", uerr)
 			}
@@ -156,7 +154,7 @@ func (s *PushSender) Send(ctx context.Context, tenantID, recipientRef, text stri
 			// prune so future ticks stop paying for a dead address.
 			slog.Info("push subscription gone, pruning", "tenant", tenantID, "endpoint_host", pushsafe.Host(e.endpoint))
 			if _, derr := s.Pool.Exec(ctx,
-				`DELETE FROM push_subscriptions WHERE tenant_id = $1 AND endpoint = $2`,
+				`SELECT private.push_subscription_gone($1, $2)`,
 				tenantID, e.endpoint); derr != nil {
 				slog.Warn("push prune failed", "err", derr)
 			}

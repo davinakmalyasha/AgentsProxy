@@ -3,7 +3,6 @@ package admin
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -18,6 +17,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/docs"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
 // Handler serves back-office routes.
@@ -37,6 +37,12 @@ func NewHandler(store *Store, docStore *docs.Store, pool *pgxpool.Pool, logger *
 // RegisterRoutes mounts admin chi routes (mounted under /api/v1).
 // Cookie auth + role enforcement is applied by the caller via guard.
 func (h *Handler) RegisterRoutes(r chi.Router, guard func(http.Handler) http.Handler) {
+	// Machine API keys (SUPERADMIN, plaintext shown once).
+	r.With(guard).Get("/api-keys", h.listAPIKeys)
+	r.With(guard).Post("/api-keys", h.createAPIKey)
+	r.With(guard).Post("/api-keys/{id}/rotate", h.rotateAPIKey)
+	r.With(guard).Delete("/api-keys/{id}", h.revokeAPIKey)
+
 	// Users
 	r.With(guard).Get("/users", h.listUsers)
 	r.With(guard).Method("GET", "/users/{id}", http.HandlerFunc(h.getUser))
@@ -674,7 +680,9 @@ func adminPagination(r *http.Request) (limit, offset int) {
 		limit = 100
 	}
 	if raw := r.URL.Query().Get("page"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 1 {
+		// Bound before multiplying: a huge page overflows int into a
+		// negative OFFSET, which Postgres rejects with a 500.
+		if v, err := strconv.Atoi(raw); err == nil && v > 1 && v <= 1_000_000 {
 			offset = (v - 1) * limit
 		}
 	}
@@ -684,7 +692,7 @@ func adminPagination(r *http.Request) (limit, offset int) {
 func pageOf(r *http.Request, limit int) (page, limitOut int) {
 	page = 1
 	if raw := r.URL.Query().Get("page"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 1_000_000 {
 			page = v
 		}
 	}
@@ -712,12 +720,10 @@ func pathInt64(w http.ResponseWriter, r *http.Request, name string) (int64, bool
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil || len(raw) == 0 {
-		response.BadRequest(w, "Request body is required")
-		return false
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
+	// MaxBytesReader fails closed on overflow; LimitReader silently
+	// truncated and could still unmarshal a valid prefix.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		response.BadRequest(w, "Invalid JSON body")
 		return false
 	}
@@ -775,15 +781,7 @@ func (h *Handler) audit(r *http.Request, action, target string, details map[stri
 	}
 }
 
-func clientIP(r *http.Request) string {
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		if i := strings.Index(fwd, ","); i >= 0 {
-			return strings.TrimSpace(fwd[:i])
-		}
-		return strings.TrimSpace(fwd)
-	}
-	return r.RemoteAddr
-}
+func clientIP(r *http.Request) string { return requestip.ClientIP(r) }
 
 func itoa64(n int64) string {
 	return strconv.FormatInt(n, 10)

@@ -68,6 +68,8 @@ func BuildVerticalRouter(deps BuilderDeps, vertical string) http.Handler {
 	}
 	recDeps := records.Deps{Pool: deps.Pool, Cache: deps.Cache}
 	r := chi.NewRouter()
+	// Same bound as project routes: platform writes are the same small JSON.
+	r.Use(middleware.LimitJSONBody(middleware.MaxProjectJSONBody))
 	if deps.Auth != nil {
 		r.Use(records.WithIdentity(records.IdentityDeps{Pool: deps.Pool, Cache: deps.Cache, Auth: deps.Auth}))
 	} else {
@@ -77,6 +79,7 @@ func BuildVerticalRouter(deps BuilderDeps, vertical string) http.Handler {
 	// /v1/p/<slug>; this gate is what makes that true even when a platform
 	// tenant of the same vertical is live.
 	r.Use(RequirePlatformTenant)
+	r.Use(RequirePlatformVertical(vertical))
 	// Quarantine fence: after identity (401 first, no oracle for
 	// unauthenticated callers), before rate-limit and feature gates (no
 	// quota burn, no 403 masking). Covers /records and every feature.

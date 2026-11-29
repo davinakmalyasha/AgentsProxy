@@ -2,7 +2,7 @@
 //
 // Flow: owner asks in the app → export_report_excel Tool builds a .xlsx
 // under durable report storage → mints a 32-byte download token in Redis
-// (30 min TTL, tenant-scoped) → returns an
+// (10 min one-time TTL, tenant-scoped) → returns an
 // "XLSX:/v1/reports/{token}.xlsx" marker the LLM presents as a link.
 //
 // DONE: WS2 (xlsx via chat)
@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -33,9 +34,11 @@ import (
 var ReportRDB *redis.Client
 
 const (
-	reportTTL         = 30 * time.Minute
-	reportTokenPrefix = "rpt:"
-	MaxReportDays     = 370
+	reportTTL            = 10 * time.Minute
+	reportTokenPrefix    = "rpt:"
+	reportLoadMaxRetries = 2
+	reportRetryTTL       = 2 * time.Minute
+	MaxReportDays        = 370
 )
 
 // ReportsDir is where chat-generated .xlsx files live, tenant
@@ -53,8 +56,109 @@ var (
 
 // reportTicket binds a download token to one tenant + one object key.
 type reportTicket struct {
-	Tenant string `json:"tenant"`
-	File   string `json:"file"` // opaque object key in the active ReportStorage
+	Tenant      string `json:"tenant"`
+	File        string `json:"file"` // opaque object key in the active ReportStorage
+	JTI         string `json:"jti"`  // token hash; stable revocation/audit identity
+	FailedLoads int    `json:"failedLoads,omitempty"`
+}
+
+var (
+	// ErrReportTicketUnavailable means the capability is unknown, expired, or already consumed.
+	ErrReportTicketUnavailable = errors.New("report ticket expired, unknown, or already used")
+	// ErrReportTicketStore means Redis could not validate the capability.
+	ErrReportTicketStore = errors.New("report ticket store unavailable")
+	// ErrReportLoadFailed means storage could not return the claimed report.
+	ErrReportLoadFailed = errors.New("report load failed")
+)
+
+type reportLoadError struct {
+	cause     error
+	retryable bool
+}
+
+func (e *reportLoadError) Error() string { return e.cause.Error() }
+func (e *reportLoadError) Unwrap() error { return e.cause }
+func (e *reportLoadError) Is(target error) bool {
+	return target == ErrReportLoadFailed
+}
+
+// ReportLoadRetryable reports whether the same ticket was safely restored and
+// may be retried. A false result means the caller must request a fresh link.
+func ReportLoadRetryable(err error) bool {
+	var loadErr *reportLoadError
+	return errors.As(err, &loadErr) && loadErr.retryable
+}
+
+type takenReportTicket struct {
+	raw string
+	ttl time.Duration
+}
+
+type reportTicketStore interface {
+	Take(context.Context, string) (takenReportTicket, error)
+	Peek(context.Context, string) (string, error)
+	Restore(context.Context, string, []byte, time.Duration) (bool, error)
+}
+
+type redisReportTicketStore struct{ client *redis.Client }
+
+var takeReportTicketScript = redis.NewScript(`
+local value = redis.call('GET', KEYS[1])
+if not value then
+  return nil
+end
+local ttl = redis.call('PTTL', KEYS[1])
+redis.call('DEL', KEYS[1])
+return {value, ttl}
+`)
+
+func (s redisReportTicketStore) Take(ctx context.Context, key string) (takenReportTicket, error) {
+	value, err := takeReportTicketScript.Run(ctx, s.client, []string{key}).Result()
+	if errors.Is(err, redis.Nil) {
+		return takenReportTicket{}, ErrReportTicketUnavailable
+	}
+	if err != nil {
+		return takenReportTicket{}, fmt.Errorf("%w: %w", ErrReportTicketStore, err)
+	}
+	parts, ok := value.([]any)
+	if !ok || len(parts) != 2 {
+		return takenReportTicket{}, fmt.Errorf("%w: invalid atomic take response", ErrReportTicketStore)
+	}
+	raw, ok := parts[0].(string)
+	if !ok {
+		return takenReportTicket{}, fmt.Errorf("%w: invalid ticket payload", ErrReportTicketStore)
+	}
+	ttlMillis, ok := parts[1].(int64)
+	if !ok {
+		return takenReportTicket{}, fmt.Errorf("%w: invalid ticket ttl", ErrReportTicketStore)
+	}
+	return takenReportTicket{raw: raw, ttl: time.Duration(ttlMillis) * time.Millisecond}, nil
+}
+
+func (s redisReportTicketStore) Peek(ctx context.Context, key string) (string, error) {
+	raw, err := s.client.Get(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", ErrReportTicketUnavailable
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrReportTicketStore, err)
+	}
+	return raw, nil
+}
+
+func (s redisReportTicketStore) Restore(ctx context.Context, key string, raw []byte, ttl time.Duration) (bool, error) {
+	ok, err := s.client.SetNX(ctx, key, raw, ttl).Result()
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", ErrReportTicketStore, err)
+	}
+	return ok, nil
+}
+
+func activeReportTicketStore() reportTicketStore {
+	if ReportRDB == nil {
+		return nil
+	}
+	return redisReportTicketStore{client: ReportRDB}
 }
 
 // ---- marker (agent reply â†” channels) ----
@@ -74,70 +178,123 @@ func ParseXLSXMarker(reply string) (path, rest string) {
 	return "", reply
 }
 
-// lookupTicket validates a token and returns its ticket.
 func lookupTicket(ctx context.Context, token string) (reportTicket, error) {
+	t, _, err := takeTicket(ctx, token, activeReportTicketStore())
+	return t, err
+}
+
+func takeTicket(ctx context.Context, token string, store reportTicketStore) (reportTicket, time.Duration, error) {
+	var t reportTicket
+	token = strings.TrimSuffix(token, ".xlsx")
+	if !hexTokenRe.MatchString(token) {
+		return t, 0, fmt.Errorf("bad token")
+	}
+	if store == nil {
+		return t, 0, fmt.Errorf("%w: Redis is not configured", ErrReportTicketStore)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	taken, err := store.Take(rctx, reportTokenPrefix+token)
+	if err != nil {
+		return t, 0, err
+	}
+	if err := json.Unmarshal([]byte(taken.raw), &t); err != nil {
+		return t, 0, fmt.Errorf("bad ticket")
+	}
+	if !tenantRe.MatchString(t.Tenant) || t.File == "" || t.JTI != reportTokenHash(token) ||
+		t.FailedLoads < 0 || t.FailedLoads > reportLoadMaxRetries {
+		return t, 0, fmt.Errorf("bad ticket")
+	}
+	return t, taken.ttl, nil
+}
+
+func peekTicket(ctx context.Context, token string) (reportTicket, error) {
 	var t reportTicket
 	token = strings.TrimSuffix(token, ".xlsx")
 	if !hexTokenRe.MatchString(token) {
 		return t, fmt.Errorf("bad token")
 	}
-	if ReportRDB == nil {
-		return t, fmt.Errorf("report store unavailable")
+	store := activeReportTicketStore()
+	if store == nil {
+		return t, fmt.Errorf("%w: Redis is not configured", ErrReportTicketStore)
 	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	raw, err := ReportRDB.Get(rctx, reportTokenPrefix+token).Result()
+	raw, err := store.Peek(rctx, reportTokenPrefix+token)
 	if err != nil {
-		return t, fmt.Errorf("expired or unknown link")
+		return t, err
 	}
 	if err := json.Unmarshal([]byte(raw), &t); err != nil {
 		return t, fmt.Errorf("bad ticket")
 	}
-	if !tenantRe.MatchString(t.Tenant) {
+	if !tenantRe.MatchString(t.Tenant) || t.File == "" || t.JTI != reportTokenHash(token) ||
+		t.FailedLoads < 0 || t.FailedLoads > reportLoadMaxRetries {
 		return t, fmt.Errorf("bad ticket")
 	}
 	return t, nil
 }
 
-// LoadReport validates a token and returns the download filename + bytes
-// from the active ReportStorage backend.
+// LoadReport validates and consumes a token, returning the download filename
+// and bytes. A transient load failure restores the ticket for a bounded retry.
 func LoadReport(ctx context.Context, token string) (filename string, data []byte, err error) {
-	t, err := lookupTicket(ctx, token)
-	if err != nil {
-		return "", nil, err
-	}
-	// Never trust the ticket blindly: the store confines keys to its own
-	// tenant/object layout.
-	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return ReportStorage.Load(lctx, t.Tenant, t.File)
+	_, filename, data, err = resolveTicket(ctx, token, activeReportTicketStore())
+	return filename, data, err
 }
 
-// ReportTenant validates a token and returns its tenant, without loading
-// the object. The download handler uses it for the quarantine fence.
+// ReportTenant validates a token without loading or consuming it. Callers
+// that need the payload must use ResolveTicket, which owns the one-time claim.
 func ReportTenant(ctx context.Context, token string) (string, error) {
-	t, err := lookupTicket(ctx, token)
+	t, err := peekTicket(ctx, token)
 	if err != nil {
 		return "", err
 	}
 	return t.Tenant, nil
 }
 
-// ResolveTicket validates a token once and returns the tenant plus the
-// download payload. The handler uses this instead of ReportTenant +
-// LoadReport so one download costs one ticket lookup, not two.
+// ResolveTicket atomically claims a token once and returns the tenant plus
+// the download payload. Concurrent claimants cannot both win. If storage
+// fails, the ticket is restored with NX for at most two retries and at most
+// two minutes, never beyond the TTL that remained when it was claimed.
 func ResolveTicket(ctx context.Context, token string) (tenant, filename string, data []byte, err error) {
-	t, err := lookupTicket(ctx, token)
+	return resolveTicket(ctx, token, activeReportTicketStore())
+}
+
+func resolveTicket(ctx context.Context, token string, store reportTicketStore) (tenant, filename string, data []byte, err error) {
+	t, remaining, err := takeTicket(ctx, token, store)
 	if err != nil {
 		return "", "", nil, err
 	}
+	// Never trust the ticket blindly: the store confines keys to its own
+	// tenant/object layout.
 	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	filename, data, err = ReportStorage.Load(lctx, t.Tenant, t.File)
 	if err != nil {
-		return "", "", nil, err
+		retryable := restoreFailedTicket(ctx, token, store, t, remaining)
+		return "", "", nil, &reportLoadError{cause: err, retryable: retryable}
 	}
 	return t.Tenant, filename, data, nil
+}
+
+func restoreFailedTicket(ctx context.Context, token string, store reportTicketStore, t reportTicket, remaining time.Duration) bool {
+	if store == nil || t.FailedLoads >= reportLoadMaxRetries || remaining <= 0 {
+		return false
+	}
+	ttl := remaining
+	if ttl > reportRetryTTL {
+		ttl = reportRetryTTL
+	}
+	t.FailedLoads++
+	raw, err := json.Marshal(t)
+	if err != nil {
+		return false
+	}
+	// A client disconnect must not destroy an otherwise valid download.
+	// Keep request values but detach cancellation for this short Redis write.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	ok, err := store.Restore(rctx, reportTokenPrefix+strings.TrimSuffix(token, ".xlsx"), raw, ttl)
+	return err == nil && ok
 }
 
 // ---- Tool ----
@@ -180,6 +337,16 @@ type reportData struct {
 	KantinOmzet float64
 	KantinModal float64
 }
+
+// ErrReportTooLarge rejects an export whose detail rows exceed the
+// memory budget. Callers surface it to the user/model; a truncated
+// workbook would silently understate the tenant's own numbers.
+var ErrReportTooLarge = errors.New("report range contains too many rows; narrow the dates")
+
+// maxReportExpenses bounds the detail sheet. Daily aggregates are
+// already bounded by the 370-day range; only the expense detail is
+// row-per-record.
+const maxReportExpenses = 50_000
 
 func FetchReportData(ctx context.Context, pool *pgxpool.Pool, tenantID, from, to string) (reportData, error) {
 	var d reportData
@@ -224,12 +391,24 @@ func FetchReportData(ctx context.Context, pool *pgxpool.Pool, tenantID, from, to
 		if err := r.Err(); err != nil {
 			return err
 		}
-		// Expenses detail.
+		// Expenses detail. Count first: a tenant with a million rows in
+		// the range would otherwise be loaded into the function's heap
+		// (and, on serverless, OOM every tenant sharing the instance).
+		var expenseCount int
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM sports_expenses
+			  WHERE tenant_id=$1 AND deleted_at IS NULL AND spent_at >= $2::date AND spent_at < $3::date`,
+			tenantID, from, to).Scan(&expenseCount); err != nil {
+			return err
+		}
+		if expenseCount > maxReportExpenses {
+			return ErrReportTooLarge
+		}
 		r, err = tx.Query(ctx,
 			`SELECT spent_at, category, note, amount FROM sports_expenses
 			  WHERE tenant_id=$1 AND deleted_at IS NULL AND spent_at >= $2::date AND spent_at < $3::date
-			  ORDER BY spent_at`,
-			tenantID, from, to)
+			  ORDER BY spent_at LIMIT $4`,
+			tenantID, from, to, maxReportExpenses+1)
 		if err != nil {
 			return err
 		}
@@ -320,6 +499,11 @@ func Idr(v float64) string {
 	// Single pass, no Sprintf, no intermediate string: append the
 	// digits reversed with separators, then reverse in place.
 	var buf []byte
+	// Clamp before the int64 cast: a numeric SUM above ~9.2e18 wraps to
+	// a negative amount and renders a plausible-looking wrong total.
+	if v > 9e15 {
+		v = 9e15
+	}
 	n := int64(v + 0.5)
 	if n == 0 {
 		buf = append(buf, '0')
@@ -540,11 +724,11 @@ func ReportFilename(from, to, typ string) (string, error) {
 	if !DateRe.MatchString(from) || !DateRe.MatchString(to) {
 		return "", fmt.Errorf("from/to must be YYYY-MM-DD")
 	}
-	var rb [8]byte
+	var rb [16]byte
 	if _, err := rand.Read(rb[:]); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("laporan-%s_%s-%s-%s.xlsx", from, to, typ, hex.EncodeToString(rb[:])[:8]), nil
+	return fmt.Sprintf("laporan-%s_%s-%s-%s.xlsx", from, to, typ, hex.EncodeToString(rb[:])), nil
 }
 
 // WriteWorkbook serializes a workbook to bytes for the storage backend.
@@ -574,14 +758,23 @@ func reportTokenHash(token string) string {
 }
 
 // MintReportToken binds an object key to a download token: Redis holds the
-// hot ticket (30 min TTL), Postgres holds the manifest row the sweeper
-// uses to reclaim the object. On manifest failure the ticket is revoked
-// and the object removed so no orphan survives.
+// hot ticket (10 min one-time TTL), Postgres holds the manifest row the sweeper
+// uses to reclaim the object. On manifest failure the ticket is revoked. The
+// object is retained because this function also rotates links to a shared
+// object; deleting it on a transient DB error would break other valid links.
 //
 // The manifest write goes through private.mint_report (migration 053):
 // report_objects is FORCE RLS on app.tenant_id, which the runtime pool
 // never sets, so a direct INSERT fails 42501 on every export.
 func MintReportToken(ctx context.Context, pool *pgxpool.Pool, tenant, objectKey string, size int) (string, error) {
+	return MintReportTokenUntil(ctx, pool, tenant, objectKey, size, time.Now().Add(reportTTL))
+}
+
+// MintReportTokenUntil mints a download ticket whose manifest lives until the
+// owning capability expires. Deferred report jobs use their absolute job
+// expiry so the background sweeper cannot delete the object after the shorter
+// ticket TTL.
+func MintReportTokenUntil(ctx context.Context, pool *pgxpool.Pool, tenant, objectKey string, size int, expiresAt time.Time) (string, error) {
 	if ReportRDB == nil {
 		return "", fmt.Errorf("report store unavailable (Redis)")
 	}
@@ -593,27 +786,51 @@ func MintReportToken(ctx context.Context, pool *pgxpool.Pool, tenant, objectKey 
 		return "", err
 	}
 	token := hex.EncodeToString(rb[:])
-	t := reportTicket{Tenant: SafeTenant(tenant), File: objectKey}
+	t := reportTicket{Tenant: SafeTenant(tenant), File: objectKey, JTI: reportTokenHash(token)}
 	b, _ := json.Marshal(t)
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := ReportRDB.Set(rctx, reportTokenPrefix+token, string(b), reportTTL).Err(); err != nil {
 		return "", err
 	}
+	ttlSecs := int(time.Until(expiresAt).Seconds())
+	if ttlSecs < 60 {
+		ttlSecs = 60
+	}
 	var minted bool
 	if err := pool.QueryRow(ctx,
 		`SELECT private.mint_report($1,$2,$3,$4,$5)`,
-		reportTokenHash(token), SafeTenant(tenant), objectKey, size, int(reportTTL.Seconds())).Scan(&minted); err != nil {
+		reportTokenHash(token), SafeTenant(tenant), objectKey, size, ttlSecs).Scan(&minted); err != nil {
 		_ = ReportRDB.Del(rctx, reportTokenPrefix+token).Err()
 		// Do NOT delete the object here. Mint is also called on repeat
 		// downloads (deferred job links) and a transient DB failure must
 		// not destroy a file other valid links still reference. An
 		// object whose very first mint failed may be left behind; the
-		// 30-minute re-mint path (066 upsert) and the storage backstop
+		// 10-minute re-mint path (066 upsert) and the storage backstop
 		// make that far cheaper than a broken download.
 		return "", err
 	}
 	return token, nil
+}
+
+// MintReportObject records the storage object's owning lifetime without
+// creating a Redis download ticket. Deferred report jobs call this at build
+// completion so every object has a manifest even if nobody clicks the link.
+func MintReportObject(ctx context.Context, pool *pgxpool.Pool, tenant, objectKey string, size int, ttl time.Duration) error {
+	if pool == nil {
+		return fmt.Errorf("report store unavailable (database)")
+	}
+	if ttl < time.Minute {
+		ttl = time.Minute
+	}
+	owner := reportTokenHash("report-object:" + SafeTenant(tenant) + ":" + objectKey)
+	var minted bool
+	if err := pool.QueryRow(ctx,
+		`SELECT private.mint_report($1,$2,$3,$4,$5)`,
+		owner, SafeTenant(tenant), objectKey, size, int(ttl.Seconds())).Scan(&minted); err != nil {
+		return err
+	}
+	return nil
 }
 
 // PurgeExpiredReports deletes expired manifest rows and their objects.
@@ -632,10 +849,9 @@ func PurgeExpiredReports(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	type expired struct{ hash, tenant, key string }
-	batch := make([]expired, 0, 100)
+	batch := make([]expiredReport, 0, 100)
 	for rows.Next() {
-		var e expired
+		var e expiredReport
 		if err := rows.Scan(&e.hash, &e.tenant, &e.key); err != nil {
 			rows.Close()
 			return 0, err
@@ -646,20 +862,39 @@ func PurgeExpiredReports(ctx context.Context, pool *pgxpool.Pool) (int, error) {
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	hashes, deleteErr := deleteExpiredReportBatch(ctx, batch)
 	n := 0
-	hashes := make([]string, 0, len(batch))
-	for _, e := range batch {
-		// Storage deletes stay serial: they are HTTP calls, and one
-		// slow object must not fail the whole batch.
-		_ = ReportStorage.Delete(ctx, e.tenant, e.key)
-		hashes = append(hashes, e.hash)
-		n++
-	}
 	if len(hashes) > 0 {
 		if err := pool.QueryRow(ctx,
 			`SELECT private.delete_reports($1::text[])`, hashes).Scan(&n); err != nil {
-			return 0, err
+			return 0, errors.Join(deleteErr, err)
 		}
 	}
-	return n, nil
+	return n, deleteErr
+}
+
+type expiredReport struct {
+	hash   string
+	tenant string
+	key    string
+}
+
+// deleteExpiredReportBatch serializes storage calls and returns only the
+// manifest hashes whose objects were deleted (or were already absent). A
+// failed delete keeps its manifest for the next sweep instead of orphaning
+// the object while making the database claim it was reclaimed.
+func deleteExpiredReportBatch(ctx context.Context, batch []expiredReport) ([]string, error) {
+	hashes := make([]string, 0, len(batch))
+	var errs []error
+	for _, e := range batch {
+		deleteCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := ReportStorage.Delete(deleteCtx, e.tenant, e.key)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("delete report object %s: %w", e.hash, err))
+			continue
+		}
+		hashes = append(hashes, e.hash)
+	}
+	return hashes, errors.Join(errs...)
 }

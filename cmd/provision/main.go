@@ -185,12 +185,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "provision: connect database: %v\n", err)
 			return 1
 		}
-		if err := db.MigrateAll(ctx, pool); err != nil {
+		if err := db.MigrateAllPhase(ctx, pool, db.MigrationPhaseExpand); err != nil {
 			pool.Close()
 			_, _ = fmt.Fprintf(stderr, "provision: migrate: %v\n", err)
 			return 1
 		}
-		status, err := db.InspectMigrations(ctx, pool)
+		status, err := db.InspectMigrationsPhase(ctx, pool, db.MigrationPhaseExpand)
 		if err != nil {
 			pool.Close()
 			_, _ = fmt.Fprintf(stderr, "provision: inspect migrations: %v\n", err)

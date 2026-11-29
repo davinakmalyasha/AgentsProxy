@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -25,6 +26,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	"github.com/davinakmalyasha/agents-proxy/internal/pgerr"
+	"golang.org/x/sync/singleflight"
 )
 
 const featureName = "pricing"
@@ -58,6 +60,37 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 
 type handler struct {
 	pool *pgxpool.Pool
+	// Small in-process list cache: the rule list changes rarely but
+	// is read on every landing-page load. 30s TTL mirrors facilities
+	// (edge already holds 60s). Writes evict the tenant's entries.
+	// Separate from ruleCache below, which caches the single active
+	// rule for booking price resolution.
+	listCache   map[string]cachedList
+	listCacheMu sync.Mutex
+	sf          singleflight.Group
+}
+
+// maxListCacheEntries bounds the pricing list cache.
+const maxListCacheEntries = 256
+
+type cachedList struct {
+	at    time.Time
+	items []ruleResp
+}
+
+// listCacheTTL bounds how long a built rule list is reused.
+const listCacheTTL = 30 * time.Second
+
+// evictList drops one tenant's cached lists after a rule write.
+func (h *handler) evictList(tenantID string) {
+	prefix := tenantID + "|"
+	h.listCacheMu.Lock()
+	for k := range h.listCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(h.listCache, k)
+		}
+	}
+	h.listCacheMu.Unlock()
 }
 
 type ruleResp struct {
@@ -90,12 +123,92 @@ type Rule struct {
 // Returns (rule, price, err). ErrNoRule when no rule exists yet.
 var ErrNoRule = fmt.Errorf("no pricing rule for date")
 
+// Small in-process rule cache: rules change rarely, but every booking
+// create, extension reprice, and get_pricing call reads the active rule.
+// The contract gate still runs per call (safety); only the rule SELECT is
+// cached, for 30s per (tenant, date). Writes clear the cache so a new rule
+// is visible immediately (at most one stale read per instance per write,
+// bounded by the TTL anyway).
+var (
+	ruleCacheMu sync.RWMutex
+	ruleCache   = map[string]cachedRule{}
+)
+
+type cachedRule struct {
+	at   time.Time
+	rule Rule
+}
+
+const ruleCacheTTL = 30 * time.Second
+
+func ruleCacheKey(tenantID string, date time.Time) string {
+	return tenantID + "|" + date.Format("2006-01-02")
+}
+
+func ruleCacheGet(tenantID string, date time.Time) (Rule, bool) {
+	k := ruleCacheKey(tenantID, date)
+	now := time.Now()
+	ruleCacheMu.RLock()
+	e, ok := ruleCache[k]
+	ruleCacheMu.RUnlock()
+	if !ok || now.Sub(e.at) >= ruleCacheTTL {
+		return Rule{}, false
+	}
+	return e.rule, true
+}
+
+func ruleCacheSet(tenantID string, date time.Time, r Rule) {
+	k := ruleCacheKey(tenantID, date)
+	ruleCacheMu.Lock()
+	if len(ruleCache) >= 1024 {
+		// Bounded: rules are tiny, tenants are few; drop one arbitrary
+		// entry rather than scanning for expired ones on the hot path.
+		for kk := range ruleCache {
+			delete(ruleCache, kk)
+			break
+		}
+	}
+	ruleCache[k] = cachedRule{at: time.Now(), rule: r}
+	ruleCacheMu.Unlock()
+}
+
+func ruleCacheClear() {
+	ruleCacheMu.Lock()
+	ruleCache = map[string]cachedRule{}
+	ruleCacheMu.Unlock()
+}
+
+// ruleCacheEvictTenant drops one tenant's cached rules after a rule write.
+// The old global reset cold-missed every tenant on any tenant's edit;
+// prefix-scoped evict (same shape as evictList) keeps the blast radius
+// to the writer.
+func ruleCacheEvictTenant(tenantID string) {
+	if tenantID == "" {
+		return
+	}
+	prefix := tenantID + "|"
+	ruleCacheMu.Lock()
+	for k := range ruleCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(ruleCache, k)
+		}
+	}
+	ruleCacheMu.Unlock()
+}
+
 func (h *handler) resolveRule(ctx context.Context, tx pgx.Tx, tenantID string, date time.Time) (*Rule, error) {
 	// Contract gate: a tenant rolled forward past this binary refuses
 	// here, before any price is computed — one choke point for RuleFor,
 	// PriceFor, and every caller (bookings, tools, availability).
 	if err := records.CheckContractTx(ctx, tx, tenantID, featureName, SchemaVersion); err != nil {
 		return nil, err
+	}
+	// Cache the rule SELECT only; the contract check above still runs per
+	// call so a rolled-forward tenant never gets a stale allow.
+	day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location())
+	if cached, ok := ruleCacheGet(tenantID, day); ok {
+		r := cached
+		return &r, nil
 	}
 	var r Rule
 	var validFrom time.Time
@@ -118,6 +231,7 @@ func (h *handler) resolveRule(ctx context.Context, tx pgx.Tx, tenantID string, d
 		return nil, err
 	}
 	r.ValidFrom = validFrom
+	ruleCacheSet(tenantID, day, r)
 	return &r, nil
 }
 
@@ -275,6 +389,8 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
+	ruleCacheEvictTenant(idn.TenantID())
+	h.evictList(idn.TenantID())
 	records.WriteJSON(w, http.StatusCreated, map[string]string{"id": id})
 }
 
@@ -295,31 +411,77 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
-	out := make([]ruleResp, 0, limit+1)
-	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		rows, err := tx.Query(r.Context(),
+	key := idn.TenantID() + "|" + strconv.Itoa(limit)
+	_, isBust := r.URL.Query()["__bench_cb"]
+	now := time.Now()
+	if !isBust {
+		h.listCacheMu.Lock()
+		hit, ok := h.listCache[key]
+		h.listCacheMu.Unlock()
+		if ok && now.Sub(hit.at) < listCacheTTL {
+			if idn.IsPublic() {
+				records.MarkPublicCache(w, 120, 300)
+			}
+			records.WriteJSON(w, http.StatusOK, map[string]any{"items": hit.items})
+			return
+		}
+	}
+	v, err, _ := h.sf.Do(key, func() (any, error) {
+		built := make([]ruleResp, 0, limit+1)
+		rerr := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
 			`SELECT id::text, tenant_id, valid_from::text, open_time::text, close_time::text, day_start::text, day_end::text, price_day, price_evening, is_active, created_at
 			   FROM sports_pricing_rules WHERE tenant_id=$1 AND deleted_at IS NULL ORDER BY valid_from DESC LIMIT $2`,
-			idn.TenantID(), limit)
-		if err != nil {
-			return err
+			[]any{idn.TenantID(), limit},
+			func(rows pgx.Rows) error {
+				for rows.Next() {
+					var r ruleResp
+					var createdAt time.Time
+					if err := rows.Scan(&r.ID, &r.TenantID, &r.ValidFrom, &r.OpenTime, &r.CloseTime, &r.DayStart, &r.DayEnd,
+						&r.PriceDay, &r.PriceEvening, &r.IsActive, &createdAt); err != nil {
+						return err
+					}
+					r.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
+					built = append(built, r)
+				}
+				return rows.Err()
+			})
+		if rerr != nil {
+			return nil, rerr
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var r ruleResp
-			var createdAt time.Time
-			if err := rows.Scan(&r.ID, &r.TenantID, &r.ValidFrom, &r.OpenTime, &r.CloseTime, &r.DayStart, &r.DayEnd,
-				&r.PriceDay, &r.PriceEvening, &r.IsActive, &createdAt); err != nil {
-				return err
-			}
-			r.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
-			out = append(out, r)
-		}
-		return rows.Err()
+		return built, nil
 	})
 	if err != nil {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
+	}
+	// Same shared-result contract as facilities: duplicate waiters get
+	// the first build via the return value, never a nil outer variable.
+	out, _ := v.([]ruleResp)
+	if out == nil {
+		out = []ruleResp{}
+	}
+	h.listCacheMu.Lock()
+	if h.listCache == nil {
+		h.listCache = map[string]cachedList{}
+	}
+	if len(h.listCache) >= maxListCacheEntries {
+		now2 := time.Now()
+		for k, v := range h.listCache {
+			if now2.Sub(v.at) >= listCacheTTL {
+				delete(h.listCache, k)
+			}
+		}
+		if len(h.listCache) >= maxListCacheEntries {
+			for k := range h.listCache {
+				delete(h.listCache, k)
+				break
+			}
+		}
+	}
+	h.listCache[key] = cachedList{at: time.Now(), items: out}
+	h.listCacheMu.Unlock()
+	if idn.IsPublic() {
+		records.MarkPublicCache(w, 120, 300)
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{"items": out})
 }
@@ -332,19 +494,28 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var rr ruleResp
 	var createdAt time.Time
-	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		return tx.QueryRow(r.Context(),
-			`SELECT id::text, tenant_id, valid_from::text, open_time::text, close_time::text, day_start::text, day_end::text, price_day, price_evening, is_active, created_at
-			   FROM sports_pricing_rules WHERE id=$1::uuid AND tenant_id=$2 AND deleted_at IS NULL`,
-			id, idn.TenantID(),
-		).Scan(&rr.ID, &rr.TenantID, &rr.ValidFrom, &rr.OpenTime, &rr.CloseTime, &rr.DayStart, &rr.DayEnd,
-			&rr.PriceDay, &rr.PriceEvening, &rr.IsActive, &createdAt)
-	})
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
+		`SELECT id::text, tenant_id, valid_from::text, open_time::text, close_time::text, day_start::text, day_end::text, price_day, price_evening, is_active, created_at
+		   FROM sports_pricing_rules WHERE id=$1::uuid AND tenant_id=$2 AND deleted_at IS NULL`,
+		[]any{id, idn.TenantID()},
+		func(rows pgx.Rows) error {
+			if !rows.Next() {
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				return pgx.ErrNoRows
+			}
+			return rows.Scan(&rr.ID, &rr.TenantID, &rr.ValidFrom, &rr.OpenTime, &rr.CloseTime, &rr.DayStart, &rr.DayEnd,
+				&rr.PriceDay, &rr.PriceEvening, &rr.IsActive, &createdAt)
+		})
 	if err != nil {
 		records.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
 	rr.CreatedAt = createdAt.UTC().Format(time.RFC3339Nano)
+	if idn.IsPublic() {
+		records.MarkPublicCache(w, 120, 300)
+	}
 	records.WriteJSON(w, http.StatusOK, rr)
 }
 
@@ -440,6 +611,8 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
+	ruleCacheEvictTenant(idn.TenantID())
+	h.evictList(idn.TenantID())
 	records.WriteJSON(w, http.StatusOK, map[string]string{"id": id, "status": "updated"})
 }
 
@@ -512,6 +685,8 @@ func (h *handler) applyHours(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
+	ruleCacheEvictTenant(idn.TenantID())
+	h.evictList(idn.TenantID())
 	records.WriteJSON(w, http.StatusOK, map[string]any{
 		"open_time":      open.Format("15:04"),
 		"close_time":     closeT.Format("15:04"),
@@ -549,5 +724,7 @@ func (h *handler) del(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
+	ruleCacheEvictTenant(idn.TenantID())
+	h.evictList(idn.TenantID())
 	records.WriteJSON(w, http.StatusOK, map[string]string{"id": id, "status": "deleted"})
 }

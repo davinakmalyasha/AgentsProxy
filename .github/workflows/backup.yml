@@ -1,25 +1,35 @@
-# R18: nightly logical backup (ops/backup.sh) + restore smoke.
+# Encrypted offsite logical backup + restore smoke.
 #
-# Independent of the platform's WAL-G daily backups (pitr_enabled=false
-# as of 2026-10-18): this dump is restorable anywhere, and the smoke job
-# proves it by restoring into a scratch postgres:17 and running sanity
-# queries. pg_dump must match the server major (17): installed from PGDG
-# in both jobs (17.6+ dumps emit \restrict, which older psql rejects).
+# The dump is produced by ops/backup.sh with the BYPASSRLS backup_reader
+# credential, encrypted with age before it leaves the runner, checksummed,
+# uploaded to an S3-compatible bucket, then restored into a scratch
+# postgres:17 cluster. The plaintext dump is deleted on the runner.
 #
-# Secret: BACKUP_DATABASE_URL — backup_reader credential (migration 062:
-# LOGIN BYPASSRLS + pg_read_all_data; BYPASSRLS is REQUIRED or every
-# FORCE-RLS tenant table dumps empty), pooler session mode, sslmode=require.
+# Production environment secrets:
+#   BACKUP_DATABASE_URL   backup_reader DSN (session mode, sslmode=require)
+#   BACKUP_AGE_IDENTITY   age private identity, restore job only
+# Production environment variables (not secrets):
+#   BACKUP_AGE_RECIPIENT  age public recipient
+#   BACKUP_AWS_ROLE_ARN   GitHub OIDC role allowed to write/read the bucket
+#   BACKUP_S3_BUCKET      versioned bucket with Object Lock enabled
+#   BACKUP_S3_PREFIX      e.g. agents-proxy/production
+#   BACKUP_AWS_REGION     e.g. ap-southeast-1
+#   BACKUP_KMS_KEY_ARN    optional customer-managed KMS key
+#
+# A GitHub artifact is retained only as an encrypted short-term copy. The
+# S3 object is the offsite recovery point.
 name: backup
 
 on:
   schedule:
-    # Every 6 hours: the free plan has no PITR, so the logical dump is the
-    # recovery point. 01:00/07:00/13:00/19:00 Asia/Jakarta.
-    - cron: "0 18,0,6,12 * * *"
+    # Two offsets reduce the chance that one delayed schedule leaves a wide gap.
+    - cron: "0 */2 * * *"
+    - cron: "30 */2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: backup-production
@@ -27,58 +37,117 @@ concurrency:
 
 jobs:
   dump:
-    # A workflow_dispatch can name any branch. Production data is only ever
-    # dumped from main, and the environment is the second gate on the
-    # read-everything backup credential.
     if: github.ref == 'refs/heads/main'
     environment: production
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    outputs:
+      s3_key: ${{ steps.offsite.outputs.s3_key }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
 
-      - name: Install PostgreSQL 17 client
-        # Dearmor as the runner user: `sudo gpg` in a piped step tries to
-        # open /dev/tty and dies (observed on the first live run).
+      - name: Install PostgreSQL 17 client and age
         run: |
+          set -euo pipefail
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor > /tmp/pgdg.gpg
           sudo install -m 0644 /tmp/pgdg.gpg /usr/share/keyrings/pgdg.gpg
           . /etc/os-release
           echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client-17
+          sudo apt-get install -y -qq postgresql-client-17 age
+          age --version
+          pg_dump --version
 
       - name: Dump via ops/backup.sh
         env:
           DATABASE_URL_ADMIN: ${{ secrets.BACKUP_DATABASE_URL }}
           BACKUP_DIR: backups
         run: |
-          # pg_wrapper still selects the runner's preinstalled 16 as
-          # /usr/bin/pg_dump; pin the 17 binary path explicitly.
+          set -euo pipefail
           export PATH="/usr/lib/postgresql/17/bin:$PATH"
-          pg_dump --version
           bash ops/backup.sh
           ls -lh backups/
 
-      - name: Upload dump artifact
-        uses: actions/upload-artifact@v4
+      - name: Encrypt and checksum
+        id: encrypt
+        env:
+          BACKUP_AGE_RECIPIENT: ${{ vars.BACKUP_AGE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          test -n "$BACKUP_AGE_RECIPIENT" || { echo "BACKUP_AGE_RECIPIENT is required"; exit 1; }
+          case "$BACKUP_AGE_RECIPIENT" in
+            age1*) ;;
+            *) echo "BACKUP_AGE_RECIPIENT must be an age public recipient (age1...), not a recipients file" >&2; exit 1 ;;
+          esac
+          mapfile -t files < <(find backups -maxdepth 1 -type f -name '*.sql.gz')
+          test "${#files[@]}" -eq 1 || { echo "expected one dump, found ${#files[@]}"; exit 1; }
+          raw="${files[0]}"
+          enc="$raw.age"
+          # -r accepts one inline public recipient; -R expects a file path.
+          age -r "$BACKUP_AGE_RECIPIENT" -o "$enc" "$raw"
+          (cd backups && sha256sum "$(basename "$enc")" > "$(basename "$enc").sha256")
+          echo "raw=$raw" >> "$GITHUB_OUTPUT"
+          echo "enc=$enc" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          name: db-backup
-          path: backups/*.sql.gz
-          retention-days: 30
+          role-to-assume: ${{ vars.BACKUP_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.BACKUP_AWS_REGION }}
+
+      - name: Upload encrypted backup offsite
+        id: offsite
+        env:
+          BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
+          BACKUP_S3_PREFIX: ${{ vars.BACKUP_S3_PREFIX }}
+          BACKUP_KMS_KEY_ARN: ${{ vars.BACKUP_KMS_KEY_ARN }}
+        run: |
+          set -euo pipefail
+          test -n "$BACKUP_S3_BUCKET" || { echo "BACKUP_S3_BUCKET is required"; exit 1; }
+          test -n "$BACKUP_S3_PREFIX" || { echo "BACKUP_S3_PREFIX is required"; exit 1; }
+          enc="${{ steps.encrypt.outputs.enc }}"
+          base=$(basename "$enc")
+          key="${BACKUP_S3_PREFIX%/}/$base"
+          args=(s3 cp "$enc" "s3://$BACKUP_S3_BUCKET/$key" --only-show-errors)
+          if [ -n "$BACKUP_KMS_KEY_ARN" ]; then
+            args+=(--sse aws:kms --sse-kms-key-id "$BACKUP_KMS_KEY_ARN")
+          else
+            args+=(--sse AES256)
+          fi
+          aws "${args[@]}"
+          aws s3 cp "$enc.sha256" "s3://$BACKUP_S3_BUCKET/$key.sha256" --only-show-errors
+          remote_size=$(aws s3api head-object --bucket "$BACKUP_S3_BUCKET" --key "$key" --query ContentLength --output text)
+          local_size=$(stat -c %s "$enc")
+          test "$remote_size" = "$local_size" || { echo "size mismatch: local=$local_size remote=$remote_size"; exit 1; }
+          echo "s3_key=$key" >> "$GITHUB_OUTPUT"
+          echo "offsite backup verified: s3://$BACKUP_S3_BUCKET/$key ($remote_size bytes)"
+
+      - name: Remove plaintext dump
+        if: always()
+        run: rm -f backups/*.sql.gz
+
+      - name: Upload encrypted short-term copy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: db-backup-encrypted
+          path: |
+            backups/*.sql.gz.age
+            backups/*.sql.gz.age.sha256
+          retention-days: 7
           if-no-files-found: error
 
   restore-smoke:
     needs: dump
     if: github.ref == 'refs/heads/main'
+    environment: production
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       pg17:
-        image: postgres:17
+        image: postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -89,17 +158,38 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
 
-      - uses: actions/download-artifact@v4
+      - name: Configure AWS via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          name: db-backup
-          path: backups
+          role-to-assume: ${{ vars.BACKUP_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.BACKUP_AWS_REGION }}
+
+      - name: Download and decrypt
+        env:
+          BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
+          BACKUP_AGE_IDENTITY: ${{ secrets.BACKUP_AGE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          test -n "$BACKUP_AGE_IDENTITY" || { echo "BACKUP_AGE_IDENTITY is required"; exit 1; }
+          key='${{ needs.dump.outputs.s3_key }}'
+          test -n "$key" || { echo "missing backup key"; exit 1; }
+          mkdir -p backups
+          aws s3 cp "s3://$BACKUP_S3_BUCKET/$key" "backups/$(basename "$key")" --only-show-errors
+          aws s3 cp "s3://$BACKUP_S3_BUCKET/$key.sha256" "backups/$(basename "$key").sha256" --only-show-errors
+          (cd backups && sha256sum -c "$(basename "$key").sha256")
+          printf '%s' "$BACKUP_AGE_IDENTITY" > /tmp/backup-age-key
+          chmod 600 /tmp/backup-age-key
+          trap 'rm -f /tmp/backup-age-key backups/db-backup.sql.gz' EXIT
+          age -d -i /tmp/backup-age-key -o backups/db-backup.sql.gz "backups/$(basename "$key")"
+          ls -lh backups/db-backup.sql.gz
 
       - name: Install PostgreSQL 17 client
         run: |
+          set -euo pipefail
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor > /tmp/pgdg.gpg
           sudo install -m 0644 /tmp/pgdg.gpg /usr/share/keyrings/pgdg.gpg
           . /etc/os-release
@@ -111,37 +201,23 @@ jobs:
       - name: Restore + sanity
         run: |
           set -euo pipefail
+          trap 'rm -f backups/db-backup.sql.gz' EXIT
           export PATH="/usr/lib/postgresql/17/bin:$PATH"
           psql --version
           DSN="postgres://postgres:postgres@127.0.0.1:5432/postgres"
-          ls -lh backups/
-          # App objects reference btree_gist (sports_bookings_no_overlap
-          # EXCLUDE constraint: text equality in GiST). The hosted
-          # extensions schema is not in the scoped dump; vanilla
-          # postgres:17 ships btree_gist contrib. Install it into its own
-          # schema — into public it would block the dump's DROP SCHEMA
-          # public, and gist/text has exactly one opclass anywhere.
           psql "$DSN" -q -c 'CREATE SCHEMA IF NOT EXISTS ext; CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA ext'
-          # The dump carries ownership/ACLs, so every role it names must
-          # exist first. This is the same bootstrap the runbook uses.
           psql "$DSN" -v ON_ERROR_STOP=1 -q -f scripts/restore-roles.sql
-          # Prod also has pg_cron/pg_net (hosted-only extensions) that the
-          # vanilla postgres:17 smoke image cannot install; the platform
-          # layer restores those. This smoke proves schema + data:
-          gunzip -c backups/*.sql.gz | grep -vE '^(CREATE|COMMENT ON|ALTER) EXTENSION' | psql "$DSN" -v ON_ERROR_STOP=1 -q
+          gunzip -c backups/db-backup.sql.gz | grep -vE '^(CREATE|COMMENT ON|ALTER) EXTENSION' | psql "$DSN" -v ON_ERROR_STOP=1 -q
           mig=$(psql "$DSN" -tAc "select count(*) from schema_migrations where version like '%.sql'")
           echo "migrations recorded in dump: $mig"
           test "$mig" -ge 50
-          # Prove the restore is usable by the runtime role, not only by the
-          # restoring superuser. An empty BYPASSRLS-less dump must fail here.
-          n=$(psql "$DSN" -v ON_ERROR_STOP=1 -tAc "SET ROLE app_runtime; SELECT count(*) FROM clients" | tail -n 1)
-          echo "clients visible to app_runtime: $n"
+          # Registry reads are definer-only after migration 102.
+          n=$(psql "$DSN" -v ON_ERROR_STOP=1 -tAc "SET ROLE app_runtime; SELECT count(*) FROM private.tenant_lookup('centrum')" | tail -n 1)
+          echo "centrum visible to app_runtime through tenant_lookup: $n"
           test "$n" -gt 0
           n=$(psql "$DSN" -v ON_ERROR_STOP=1 -tAc "SET ROLE app_runtime; SET app.tenant_id='centrum'; SELECT count(*) FROM project_centrum.sports_facilities" | tail -n 1)
           echo "project facilities visible to app_runtime: $n"
           test "$n" -gt 0
-          # Report the other high-value tables for the run log; the two
-          # assertions above are the release gate.
           for t in tenant_records agent_reminders usage push_subscriptions; do
             n=$(psql "$DSN" -tAc "select count(*) from \"$t\"")
             echo "$t: $n rows"

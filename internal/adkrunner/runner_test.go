@@ -100,7 +100,7 @@ func TestCtxReachesTool(t *testing.T) {
 	r := testRunner(t, trip, probe)
 
 	ctx := context.WithValue(context.Background(), testCtxKey{}, "123")
-	reply, err := r.RunWithToolsRole(ctx, "t1", "sports", "user1", "owner", "owner", "halo")
+	reply, err := r.RunWithToolsRole(ctx, "", "t1", "sports", "user1", "owner", "owner", "halo")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestBracesInPromptSurvive(t *testing.T) {
 		SystemPrompt: "Today's date is {{DATE}} (WIB). {{TOOLS}}",
 	})
 
-	reply, err := r.RunWithToolsRole(context.Background(), "t1", "sports", "user1", "owner", "owner", "halo")
+	reply, err := r.RunWithToolsRole(context.Background(), "", "t1", "sports", "user1", "owner", "owner", "halo")
 	if err != nil {
 		t.Fatalf("run: %v (braces in tenant content must not break the run)", err)
 	}
@@ -165,7 +165,7 @@ func TestMaxRoundsAbort(t *testing.T) {
 	}
 	r := testRunner(t, trip, probe)
 
-	reply, err := r.RunWithToolsRole(context.Background(), "t1", "sports", "user1", "owner", "owner", "halo")
+	reply, err := r.RunWithToolsRole(context.Background(), "", "t1", "sports", "user1", "owner", "owner", "halo")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestAdapterRejectsBadArgs(t *testing.T) {
 	}
 	r := testRunner(t, trip, probe)
 
-	reply, err := r.RunWithToolsRole(context.Background(), "t1", "sports", "user1", "owner", "owner", "halo")
+	reply, err := r.RunWithToolsRole(context.Background(), "", "t1", "sports", "user1", "owner", "owner", "halo")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -217,14 +217,14 @@ func TestQuarantinedTenantNeverReachesModel(t *testing.T) {
 	r := testRunner(t, trip)
 	tenanthealth.Quarantine("t1", "test fence")
 	defer tenanthealth.Release("t1")
-	_, err := r.RunWithToolsRole(context.Background(), "t1", "sports", "u", "owner", "owner", "halo")
+	_, err := r.RunWithToolsRole(context.Background(), "", "t1", "sports", "u", "owner", "owner", "halo")
 	if !errors.Is(err, tenanthealth.ErrQuarantined) {
 		t.Fatalf("err = %v, want ErrQuarantined", err)
 	}
 	if trip.calls != 0 {
 		t.Errorf("fenced tenant caused %d model calls, want 0", trip.calls)
 	}
-	_, err2 := r.RunWithToolsRole(context.Background(), "t2", "sports", "u", "owner", "owner", "halo")
+	_, err2 := r.RunWithToolsRole(context.Background(), "", "t2", "sports", "u", "owner", "owner", "halo")
 	if errors.Is(err2, tenanthealth.ErrQuarantined) {
 		t.Fatal("healthy tenant fenced")
 	}

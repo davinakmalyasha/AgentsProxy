@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/singleflight"
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
@@ -44,17 +45,21 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 type handler struct {
 	pool *pgxpool.Pool
 	// Short in-process cache: the landing board polls this endpoint
-	// every ~5s per open tab. A 3s TTL absorbs the poll burst without
-	// going to Postgres each time — busy intervals can be up to 3s
+	// every ~5s per open tab. A 10s TTL absorbs two poll cycles without
+	// going to Postgres each time — busy intervals can be up to 10s
 	// stale, which is invisible for a "free slot" board and far kinder
 	// to the DB. Per-instance is fine: it's a cache, not a source of
-	// truth (a write just isn't visible for ~3s on this instance).
+	// truth (a write just isn't visible for ~10s on this instance).
 	//
 	// Bounded: maxAvailCacheEntries caps tenants × dates × types, and
 	// every write evicts expired entries first, so the map cannot grow
 	// without bound on a public polling endpoint.
 	cache   map[string]cachedAvail
 	cacheMu sync.Mutex
+	// sf collapses concurrent cold-cache builds for the same
+	// (tenant, date, type). The in-process cache absorbs polling, but a
+	// cold instance otherwise runs one identical query per waiting tab.
+	sf singleflight.Group
 }
 
 // maxAvailCacheEntries bounds the availability cache: one entry per
@@ -68,7 +73,7 @@ type cachedAvail struct {
 }
 
 // cacheTTL bounds how long a built availability payload is reused.
-const cacheTTL = 3 * time.Second
+const cacheTTL = 10 * time.Second
 
 type busyInterval struct {
 	Start string `json:"start"`
@@ -108,17 +113,40 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 	typ := r.URL.Query().Get("type")
 
 	key := idn.TenantID() + "|" + date + "|" + typ
+	// Origin probes (bench --cache-bust appends __bench_cb) must bypass
+	// the in-process cache: the key deliberately ignores extra query
+	// params, so without this every "origin" sample would still hit
+	// memory. Only bench traffic carries the param; prod keys never do.
+	_, isBust := r.URL.Query()["__bench_cb"]
 	now := time.Now()
-	h.cacheMu.Lock()
-	hit, ok := h.cache[key]
-	h.cacheMu.Unlock()
-	if ok && now.Sub(hit.at) < cacheTTL {
-		records.WriteJSON(w, http.StatusOK, hit.payload)
+	if !isBust {
+		h.cacheMu.Lock()
+		hit, ok := h.cache[key]
+		h.cacheMu.Unlock()
+		if ok && now.Sub(hit.at) < cacheTTL {
+			w.Header().Set("X-Avail-Cache", "hit")
+			if idn.IsPublic() {
+				records.MarkPublicCache(w, 30, 60)
+			}
+			records.WriteJSON(w, http.StatusOK, hit.payload)
+			return
+		}
+	}
+	w.Header().Set("X-Avail-Cache", "miss")
+
+	payloadAny, err, _ := h.sf.Do(key, func() (any, error) {
+		// Detach from the first waiter's cancellation: all tabs behind a
+		// cold cache should share one build even if one disconnects.
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		return h.build(bctx, idn.TenantID(), date, typ)
+	})
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-
-	payload, err := h.build(r.Context(), idn.TenantID(), date, typ)
-	if err != nil {
+	payload, _ := payloadAny.(map[string]any)
+	if payload == nil {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
@@ -127,23 +155,28 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 	if h.cache == nil {
 		h.cache = map[string]cachedAvail{}
 	}
-	// Evict expired entries first so the map cannot grow without bound;
-	// then enforce the cap by dropping one entry (every entry is at
-	// most seconds old, so any drop is cheap and self-healing).
-	now2 := time.Now()
-	for k, v := range h.cache {
-		if now2.Sub(v.at) >= cacheTTL {
-			delete(h.cache, k)
-		}
-	}
+	// Lazy evict: the map is tiny and entries expire in 10s, so scanning
+	// on every miss is pure O(cap) overhead on the hottest endpoint.
+	// Scan only when the cap is actually reached.
 	if len(h.cache) >= maxAvailCacheEntries {
-		for k := range h.cache {
-			delete(h.cache, k)
-			break
+		now2 := time.Now()
+		for k, v := range h.cache {
+			if now2.Sub(v.at) >= cacheTTL {
+				delete(h.cache, k)
+			}
+		}
+		if len(h.cache) >= maxAvailCacheEntries {
+			for k := range h.cache {
+				delete(h.cache, k)
+				break
+			}
 		}
 	}
 	h.cache[key] = cachedAvail{at: time.Now(), payload: payload}
 	h.cacheMu.Unlock()
+	if idn.IsPublic() {
+		records.MarkPublicCache(w, 30, 60)
+	}
 	records.WriteJSON(w, http.StatusOK, payload)
 }
 
@@ -158,42 +191,40 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 // gone too.
 func (h *handler) build(ctx context.Context, tenantID, date, typ string) (map[string]any, error) {
 	out := make([]facilityAvailability, 0, 16)
-	err := records.WithTenantTx(ctx, h.pool, tenantID, func(tx pgx.Tx) error {
-		q := `SELECT f.id::text, f.name, f.open_time::text, f.close_time::text,
-		              COALESCE((
-		                SELECT jsonb_agg(x ORDER BY x->>'start', x->>'end')
-		                  FROM (
-		                    SELECT jsonb_build_object('start', to_char(b.start_time, 'HH24:MI'),
-		                                              'end', to_char(b.end_time, 'HH24:MI'),
-		                                              'kind', 'booked') AS x
-		                      FROM sports_bookings b
-		                     WHERE b.tenant_id = $1 AND b.date = $2::date
-		                       AND b.status NOT IN ('cancelled', 'no_show')
-		                       AND b.facility_id = f.id
-		                    UNION ALL
-		                    SELECT jsonb_build_object('start', to_char(k.start_time, 'HH24:MI'),
-		                                              'end', to_char(k.end_time, 'HH24:MI'),
-		                                              'kind', 'blocked')
-		                      FROM sports_court_blocks k
-		                     WHERE k.tenant_id = $1 AND k.block_date = $2::date
-		                       AND (k.facility_id = f.id OR k.facility_id IS NULL)
-		                  ) sub
-		              ), '[]'::jsonb)
-		         FROM sports_facilities f
-		        WHERE f.tenant_id = $1 AND f.deleted_at IS NULL AND f.status = 'active'`
-		args := []any{tenantID, date}
-		if typ != "" {
-			q += ` AND f.type = $3`
-			args = append(args, typ)
-		}
-		// Courts are ones, not thousands — but no query ships unbounded.
-		// 500 is far above any venue; hitting it means a different product.
-		q += ` ORDER BY f.name LIMIT 500`
-		rows, err := tx.Query(ctx, q, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
+	q := `SELECT f.id::text, f.name, f.open_time::text, f.close_time::text,
+	              COALESCE((
+	                SELECT jsonb_agg(x ORDER BY x->>'start', x->>'end')
+	                  FROM (
+	                    SELECT jsonb_build_object('start', to_char(b.start_time, 'HH24:MI'),
+	                                              'end', to_char(b.end_time, 'HH24:MI'),
+	                                              'kind', 'booked') AS x
+	                      FROM sports_bookings b
+	                     WHERE b.tenant_id = $1 AND b.date = $2::date
+	                       AND b.status NOT IN ('cancelled', 'no_show')
+	                       AND b.facility_id = f.id
+	                    UNION ALL
+	                    SELECT jsonb_build_object('start', to_char(k.start_time, 'HH24:MI'),
+	                                              'end', to_char(k.end_time, 'HH24:MI'),
+	                                              'kind', 'blocked')
+	                      FROM sports_court_blocks k
+	                     WHERE k.tenant_id = $1 AND k.block_date = $2::date
+	                       AND (k.facility_id = f.id OR k.facility_id IS NULL)
+	                  ) sub
+	              ), '[]'::jsonb)
+	         FROM sports_facilities f
+	        WHERE f.tenant_id = $1 AND f.deleted_at IS NULL AND f.status = 'active'`
+	args := []any{tenantID, date}
+	if typ != "" {
+		q += ` AND f.type = $3`
+		args = append(args, typ)
+	}
+	// Courts are ones, not thousands — but no query ships unbounded.
+	// 500 is far above any venue; hitting it means a different product.
+	q += ` ORDER BY f.name LIMIT 500`
+
+	// WithTenantRead folds BEGIN/set_config/COMMIT into the SELECT on the
+	// production simple-protocol pool: one round trip per cache miss.
+	err := records.WithTenantRead(ctx, h.pool, tenantID, q, args, func(rows pgx.Rows) error {
 		for rows.Next() {
 			var fa facilityAvailability
 			var open, close string

@@ -1,7 +1,7 @@
 // Chat-generated report downloads (WS2).
 //
 // GET /v1/reports/{token}[.xlsx] streams a chat-built .xlsx. The token
-// IS the auth: 64-hex, tenant-scoped, 30-min TTL in Redis. No session
+// IS the auth: 64-hex, tenant-scoped, 10-minute one-time TTL in Redis. No session
 // needed, so logged-in app users can download from the presented link.
 // Quota keys are never touched here.
 package api
@@ -9,6 +9,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -20,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/AgentsTools"
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
+	"github.com/davinakmalyasha/agents-proxy/internal/safefile"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
 )
 
@@ -34,6 +37,11 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 	// One ticket lookup serves both the quarantine fence and the load.
 	tenant, filename, data, err := agentstools.ResolveTicket(r.Context(), token)
 	if err != nil {
+		if errors.Is(err, agentstools.ErrReportTicketStore) || agentstools.ReportLoadRetryable(err) {
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusServiceUnavailable, "laporan sementara tidak tersedia — coba lagi")
+			return
+		}
 		writeJSONError(w, http.StatusNotFound, "link kadaluarsa atau tidak dikenal — minta lagi ke aplikasi")
 		return
 	}
@@ -43,8 +51,11 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Disposition", safefile.Attachment(filename))
 	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	http.ServeContent(w, r, filename, time.Now(), bytes.NewReader(data))
 }
 
@@ -53,18 +64,18 @@ func (h *Reports) Download(w http.ResponseWriter, r *http.Request) {
 // legacy local-disk walk for pre-manifest files. Keeping it out of the
 // request path matters: downloads are bursty (LLM links clicked by many
 // users) and an O(tenants × files) walk on every click is wasted
-// synchronous work. Tickets in Redis expire on their own (30 min); this
-// only reclaims objects.
+// synchronous work. Tickets in Redis expire on their own (10 min) and are
+// consumed on first use; this only reclaims objects.
 func (h *Reports) StartSweeper(stop <-chan struct{}) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
-	sweepOnce(h.Pool)
+	safe.Run("reports.sweep", func() { sweepOnce(h.Pool) })
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
-			sweepOnce(h.Pool)
+			safe.Run("reports.sweep", func() { sweepOnce(h.Pool) })
 		}
 	}
 }
@@ -90,13 +101,15 @@ func sweepOnce(pool *pgxpool.Pool) {
 // to the same directory the tools write (agentstools.ReportsDir).
 var reportsRoot = agentstools.ReportsDir
 
-// sweepOldReports deletes report files older than 1h (best-effort).
+// sweepOldReports is a legacy backstop for local files that predate the
+// manifest. Deferred job links live for seven days, so an age-only sweep must
+// never delete a referenced object before then.
 func sweepOldReports() {
 	entries, err := os.ReadDir(reportsRoot)
 	if err != nil {
 		return
 	}
-	cutoff := time.Now().Add(-1 * time.Hour)
+	cutoff := time.Now().Add(-8 * 24 * time.Hour)
 	for _, tenant := range entries {
 		if !tenant.IsDir() {
 			continue
@@ -106,7 +119,10 @@ func sweepOldReports() {
 			continue
 		}
 		for _, f := range files {
-			if f.IsDir() || !strings.HasSuffix(f.Name(), ".xlsx") {
+			// Never follow a symlink: the sweeper deletes what it finds,
+			// and a planted link inside the reports tree must not turn
+			// that into an arbitrary-file delete.
+			if f.IsDir() || f.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(f.Name(), ".xlsx") {
 				continue
 			}
 			info, err := f.Info()

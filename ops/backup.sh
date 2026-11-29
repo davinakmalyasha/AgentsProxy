@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ops/backup.sh — a portable pg_dump of the application schemas.
 #
-# The workflow in .github/workflows/backup.yml runs this every 6 hours and
-# restores the artifact into a scratch postgres:17 before it is accepted.
+# The workflow in .github/workflows/backup.yml runs this every 2 hours,
+# encrypts the output with age, uploads it offsite, and restores the encrypted
+# copy into a scratch postgres:17 before accepting the run.
 # Nothing here is scheduled by itself.
 #
 # Usage:  ops/backup.sh                # uses DATABASE_URL_ADMIN from env

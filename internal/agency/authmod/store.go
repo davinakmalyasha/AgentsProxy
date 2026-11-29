@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -40,12 +41,14 @@ func textPtr(t pgtype.Text) *string {
 	return &v
 }
 
-// User is the authenticated profile.
+// User is the authenticated profile. PasswordLoginEnabled is deliberately
+// not serialized: it is an authentication policy, not a public profile field.
 type User struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-	Email    string `json:"email"`
-	Role     string `json:"role"`
+	ID                   int64  `json:"id"`
+	Username             string `json:"username"`
+	Email                string `json:"email"`
+	Role                 string `json:"role"`
+	PasswordLoginEnabled bool   `json:"-"`
 }
 
 // LoginResult carries the user plus the session material.
@@ -62,9 +65,9 @@ func (s *Store) FindForLogin(ctx context.Context, email string) (User, string, i
 		version int
 		deleted pgtype.Timestamptz
 	)
-	err := s.pool.QueryRow(ctx, `SELECT id, username, email, password_hash, role, token_version, deleted_at
+	err := s.pool.QueryRow(ctx, `SELECT id, username, email, password_hash, role, token_version, deleted_at, password_login_enabled
 		FROM users WHERE email = $1`, NormalizeEmail(email),
-	).Scan(&u.ID, &u.Username, &u.Email, &hash, &u.Role, &version, &deleted)
+	).Scan(&u.ID, &u.Username, &u.Email, &hash, &u.Role, &version, &deleted, &u.PasswordLoginEnabled)
 	if err != nil {
 		return User{}, "", 0, nil, err
 	}
@@ -89,9 +92,9 @@ func (s *Store) FindForLoginIdentity(ctx context.Context, identity string) (User
 		version int
 		deleted pgtype.Timestamptz
 	)
-	err := s.pool.QueryRow(ctx, `SELECT id, username, email, password_hash, role, token_version, deleted_at
+	err := s.pool.QueryRow(ctx, `SELECT id, username, email, password_hash, role, token_version, deleted_at, password_login_enabled
 		FROM users WHERE username = $1`, identity,
-	).Scan(&u.ID, &u.Username, &u.Email, &hash, &u.Role, &version, &deleted)
+	).Scan(&u.ID, &u.Username, &u.Email, &hash, &u.Role, &version, &deleted, &u.PasswordLoginEnabled)
 	if err != nil {
 		return User{}, "", 0, nil, err
 	}
@@ -133,57 +136,88 @@ func HashOTPCode(code string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CreateLoginOTP stores a code hash and invalidates older unused codes.
-func (s *Store) CreateLoginOTP(ctx context.Context, userID int64, codeHash string, ttl time.Duration) error {
+// HashSignupSecret hashes the opaque capability returned only to the browser
+// that started a signup or OTP challenge. The database stores this hash, not
+// the bearer value.
+func HashSignupSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// CreateLoginOTP stores a code hash and an opaque challenge hash, and
+// invalidates older unused codes for the same user.
+func (s *Store) CreateLoginOTP(ctx context.Context, userID int64, codeHash, challengeHash string, ttl time.Duration) error {
 	_, err := s.pool.Exec(ctx, `UPDATE login_otps SET used_at = now()
 		WHERE user_id = $1 AND used_at IS NULL`, userID)
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `INSERT INTO login_otps (user_id, code_hash, expires_at)
-		VALUES ($1, $2, now() + ($3::text)::interval)`, userID, codeHash, ttl.String())
+	_, err = s.pool.Exec(ctx, `INSERT INTO login_otps (user_id, code_hash, challenge_hash, expires_at)
+		VALUES ($1, $2, $3, now() + ($4::text)::interval)`,
+		userID, codeHash, challengeHash, ttl.String())
 	return err
 }
 
-// VerifyLoginOTP checks the code, burning one attempt per call. Returns
-// (ok, locked) where locked means attempts exhausted — the caller maps it
-// to 429 without revealing whether the code was close.
+// VerifyLoginOTP checks the code for a user ID. Kept for callers that
+// already have a verified user. The HTTP handler uses the challenge variant
+// so an attacker cannot burn an OTP by guessing sequential user IDs.
 func (s *Store) VerifyLoginOTP(ctx context.Context, userID int64, code string) (bool, bool, error) {
+	_, ok, locked, err := s.verifyLoginOTP(ctx, "user_id", userID, code)
+	return ok, locked, err
+}
+
+// VerifyLoginOTPByChallenge resolves the OTP by the opaque challenge issued
+// after a correct password, never by a client-supplied user ID.
+func (s *Store) VerifyLoginOTPByChallenge(ctx context.Context, challengeHash, code string) (int64, bool, bool, error) {
+	return s.verifyLoginOTP(ctx, "challenge_hash", challengeHash, code)
+}
+
+func (s *Store) verifyLoginOTP(ctx context.Context, column string, value any, code string) (int64, bool, bool, error) {
+	// column is a fixed internal token, never request input.
 	var (
 		id       int64
+		userID   int64
 		hash     string
 		attempts int
 		expiry   time.Time
 		used     pgtype.Timestamptz
 	)
-	err := s.pool.QueryRow(ctx, `SELECT id, code_hash, attempts, expires_at, used_at
-		FROM login_otps WHERE user_id = $1 AND used_at IS NULL
-		ORDER BY created_at DESC LIMIT 1`, userID,
-	).Scan(&id, &hash, &attempts, &expiry, &used)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, false, err
+		return 0, false, false, err
+	}
+	defer tx.Rollback(ctx)
+	query := `SELECT id, user_id, code_hash, attempts, expires_at, used_at
+		FROM login_otps WHERE ` + column + ` = $1 AND used_at IS NULL
+		ORDER BY created_at DESC LIMIT 1 FOR UPDATE`
+	if err := tx.QueryRow(ctx, query, value).Scan(&id, &userID, &hash, &attempts, &expiry, &used); err != nil {
+		return 0, false, false, err
 	}
 	if used.Valid || time.Now().After(expiry) {
-		return false, false, nil
+		return 0, false, false, nil
 	}
 	if attempts >= OTPMaxAttempts {
-		return false, true, nil
+		return 0, false, true, nil
 	}
 	if subtle.ConstantTimeCompare([]byte(hash), []byte(HashOTPCode(code))) != 1 {
-		_, err = s.pool.Exec(ctx, `UPDATE login_otps SET attempts = attempts + 1 WHERE id = $1`, id)
-		if err != nil {
-			return false, false, err
+		if _, err := tx.Exec(ctx, `UPDATE login_otps SET attempts = attempts + 1 WHERE id = $1`, id); err != nil {
+			return 0, false, false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return 0, false, false, err
 		}
 		if attempts+1 >= OTPMaxAttempts {
-			return false, true, nil
+			return 0, false, true, nil
 		}
-		return false, false, nil
+		return 0, false, false, nil
 	}
-	_, err = s.pool.Exec(ctx, `UPDATE login_otps SET used_at = now(), attempts = attempts + 1 WHERE id = $1`, id)
-	if err != nil {
-		return false, false, err
+	if _, err := tx.Exec(ctx, `UPDATE login_otps SET used_at = now(), attempts = attempts + 1 WHERE id = $1`, id); err != nil {
+		return 0, false, false, err
 	}
-	return true, false, nil
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, false, err
+	}
+	return userID, true, false, nil
 }
 
 // FindByGoogleSub returns the user linked to a Google subject, or
@@ -225,7 +259,15 @@ func (s *Store) FindByEmail(ctx context.Context, email string) (User, int, error
 // CreateClientUser inserts a JIT-provisioned CLIENT from Google sign-in.
 // The password is an unusable placeholder: Google is the credential.
 func (s *Store) CreateClientUser(ctx context.Context, username, email, sub string) (User, int, error) {
-	hash, err := platformauth.HashPassword("unusable-" + username)
+	// A Google-only account must not have a derivable password. The old code
+	// stored bcrypt("unusable-"+username), and username is derived from the
+	// Google display name/email. The placeholder is random and the
+	// password-login route is disabled for this row.
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return User{}, 0, err
+	}
+	hash, err := platformauth.HashPassword(hex.EncodeToString(raw[:]))
 	if err != nil {
 		return User{}, 0, err
 	}
@@ -233,11 +275,12 @@ func (s *Store) CreateClientUser(ctx context.Context, username, email, sub strin
 		u       User
 		version int
 	)
-	err = s.pool.QueryRow(ctx, `INSERT INTO users (username, email, password_hash, role, google_sub)
-		VALUES ($1, $2, $3, 'CLIENT', $4)
-		RETURNING id, username, email, role, token_version`,
+	err = s.pool.QueryRow(ctx, `INSERT INTO users
+		(username, email, password_hash, role, google_sub, password_login_enabled)
+		VALUES ($1, $2, $3, 'CLIENT', $4, false)
+		RETURNING id, username, email, role, token_version, password_login_enabled`,
 		username, NormalizeEmail(email), hash, sub,
-	).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &version)
+	).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &version, &u.PasswordLoginEnabled)
 	if err != nil {
 		return User{}, 0, err
 	}
@@ -260,10 +303,12 @@ type SignupRequest struct {
 	Attempts  int
 }
 
-// CreateSignup stores (or refreshes) a pending signup and returns its id.
-// The email must not already belong to a user. A previous pending row for
-// the same email is replaced, invalidating its old code.
-func (s *Store) CreateSignup(ctx context.Context, username, email, passwordHash, codeHash string, ttl time.Duration) (int64, error) {
+// CreateSignup stores a new pending signup and returns its id. It is
+// deliberately insert-only while an earlier signup for the same email is
+// still pending: the old upsert let any anonymous caller replace a victim's
+// pending password hash and verification code. Expired/consumed rows are
+// removed first so a legitimate retry can proceed after the TTL.
+func (s *Store) CreateSignup(ctx context.Context, username, email, passwordHash, codeHash, secretHash string, ttl time.Duration) (int64, error) {
 	email = NormalizeEmail(email)
 	var exists bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
@@ -274,32 +319,38 @@ func (s *Store) CreateSignup(ctx context.Context, username, email, passwordHash,
 	if exists {
 		return 0, errEmailTaken
 	}
+	_, _ = s.pool.Exec(ctx, `DELETE FROM signup_requests
+		WHERE email = $1 AND (consumed_at IS NOT NULL OR expires_at < now())`, email)
 	// Opportunistic hygiene: dropped-off pending signups are worthless.
 	_, _ = s.pool.Exec(ctx, `DELETE FROM signup_requests
 		WHERE created_at < now() - interval '24 hours'`)
 
 	var id int64
 	err := s.pool.QueryRow(ctx, `INSERT INTO signup_requests
-		(username, email, password_hash, code_hash, expires_at)
-		VALUES ($1,$2,$3,$4, now() + ($5::text)::interval)
-		ON CONFLICT (email) DO UPDATE SET
-			username = EXCLUDED.username,
-			password_hash = EXCLUDED.password_hash,
-			code_hash = EXCLUDED.code_hash,
-			attempts = 0,
-			expires_at = EXCLUDED.expires_at,
-			consumed_at = NULL,
-			created_at = now()
+		(username, email, password_hash, code_hash, secret_hash, expires_at)
+		VALUES ($1,$2,$3,$4,$5, now() + ($6::text)::interval)
+		ON CONFLICT (email) DO NOTHING
 		RETURNING id`,
-		strings.TrimSpace(username), email, passwordHash, codeHash, ttl.String(),
+		strings.TrimSpace(username), email, passwordHash, codeHash, secretHash, ttl.String(),
 	).Scan(&id)
+	if err == pgx.ErrNoRows {
+		return 0, errSignupPending
+	}
 	return id, err
+}
+
+// DeleteSignup removes a pending signup after a delivery failure so a
+// transient mail outage does not squat the address for the full TTL.
+func (s *Store) DeleteSignup(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx,
+		`DELETE FROM signup_requests WHERE id = $1 AND consumed_at IS NULL`, id)
+	return err
 }
 
 // VerifySignup checks a code and atomically creates the CLIENT. It returns
 // (user, tokenVersion, ok, locked). A username race is resolved by trying
 // deterministic suffixes inside the same transaction.
-func (s *Store) VerifySignup(ctx context.Context, signupID int64, code string) (User, int, bool, bool, error) {
+func (s *Store) VerifySignup(ctx context.Context, signupID int64, secret, code string) (User, int, bool, bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return User{}, 0, false, false, err
@@ -316,7 +367,8 @@ func (s *Store) VerifySignup(ctx context.Context, signupID int64, code string) (
 		consumed     pgtype.Timestamptz
 	)
 	err = tx.QueryRow(ctx, `SELECT username, email, password_hash, code_hash, attempts, expires_at, consumed_at
-		FROM signup_requests WHERE id = $1 FOR UPDATE`, signupID,
+		FROM signup_requests WHERE id = $1 AND secret_hash = $2 FOR UPDATE`,
+		signupID, HashSignupSecret(secret),
 	).Scan(&username, &email, &passwordHash, &codeHash, &attempts, &expiry, &consumed)
 	if err != nil {
 		return User{}, 0, false, false, err
@@ -365,12 +417,13 @@ func (s *Store) VerifySignup(ctx context.Context, signupID int64, code string) (
 		if i > 0 {
 			candidate = fmt.Sprintf("%s%d", base, i+1)
 		}
-		err = tx.QueryRow(ctx, `INSERT INTO users (username, email, password_hash, role)
-			VALUES ($1,$2,$3,'CLIENT')
+		err = tx.QueryRow(ctx, `INSERT INTO users
+			(username, email, password_hash, role, password_login_enabled)
+			VALUES ($1,$2,$3,'CLIENT',true)
 			ON CONFLICT DO NOTHING
-			RETURNING id, username, email, role, token_version`,
+			RETURNING id, username, email, role, token_version, password_login_enabled`,
 			candidate, email, passwordHash,
-		).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &version)
+		).Scan(&u.ID, &u.Username, &u.Email, &u.Role, &version, &u.PasswordLoginEnabled)
 		if err == nil {
 			break
 		}
@@ -394,31 +447,52 @@ func (s *Store) VerifySignup(ctx context.Context, signupID int64, code string) (
 }
 
 // ResendSignup rotates the code for a pending signup and returns its email.
-func (s *Store) ResendSignup(ctx context.Context, signupID int64, codeHash string, ttl time.Duration) (string, error) {
+// It requires the original opaque secret and never resets the attempt count:
+// resetting attempts allowed an anonymous caller to brute-force a 6-digit
+// code indefinitely.
+func (s *Store) ResendSignup(ctx context.Context, signupID int64, secret, codeHash string, ttl time.Duration) (string, error) {
 	var email string
 	err := s.pool.QueryRow(ctx, `UPDATE signup_requests
-		SET code_hash = $1, attempts = 0, expires_at = now() + ($3::text)::interval
-		WHERE id = $2 AND consumed_at IS NULL
-		RETURNING email`, codeHash, signupID, ttl.String(),
+		SET code_hash = $1, expires_at = now() + ($4::text)::interval
+		WHERE id = $2 AND secret_hash = $3 AND consumed_at IS NULL
+		  AND expires_at > now()
+		RETURNING email`,
+		codeHash, signupID, HashSignupSecret(secret), ttl.String(),
 	).Scan(&email)
 	return email, err
 }
 
 // ChangePassword verifies the current password, sets the new hash, bumps the
-// token version so other sessions die, and returns the new version.
+// token version so other sessions die, and returns the new version. The read
+// and write share one row-locked transaction: two concurrent requests cannot
+// both validate the old password and then overwrite each other's new hash.
 func (s *Store) ChangePassword(ctx context.Context, userID int64, currentPassword, newHash string) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+
 	var hash string
-	if err := s.pool.QueryRow(ctx, `SELECT password_hash FROM users
-		WHERE id = $1 AND deleted_at IS NULL`, userID).Scan(&hash); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT password_hash FROM users
+		WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, userID).Scan(&hash); err != nil {
 		return 0, err
 	}
 	if !SecureCompare(currentPassword, hash) {
 		return 0, errWrongPassword
 	}
 	var version int
-	err := s.pool.QueryRow(ctx, `UPDATE users SET password_hash = $1, token_version = token_version + 1
-		WHERE id = $2 RETURNING token_version`, newHash, userID).Scan(&version)
-	return version, err
+	if err := tx.QueryRow(ctx, `UPDATE users
+		SET password_hash = $1, password_login_enabled = true,
+		    token_version = token_version + 1
+		WHERE id = $2 AND password_hash = $3 RETURNING token_version`,
+		newHash, userID, hash).Scan(&version); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return version, nil
 }
 
 // TokenVersion returns the current session version for re-issue.
@@ -436,6 +510,11 @@ var errEmailTaken = errSentinel("email already registered")
 
 // errGoogleStaff means a verified Google email matches a staff account.
 var errGoogleStaff = errSentinel("google: staff account must use password")
+
+// errSignupPending means an unexpired signup already exists for this email.
+// The caller must use the secret/code from that first request (or wait for
+// expiry); a second anonymous request may not replace it.
+var errSignupPending = errSentinel("signup already pending")
 
 type errSentinel string
 

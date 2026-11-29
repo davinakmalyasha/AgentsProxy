@@ -1,14 +1,14 @@
 # schema-check.yml — read-only production drift monitor.
 #
-# The deploy workflow applies DDL; this one proves the result stayed true.
-# It never writes: cmd/migrate check runs in a READ ONLY transaction and
-# exits non-zero on pending, checksum drift, missing files, schema/client
-# mismatch, duplicate project schemas, or a project table without
-# ENABLE+FORCE RLS.
+# The deploy workflow hard-gates on this same check; this scheduled run
+# proves the result stayed true. It never writes: cmd/migrate check runs in a
+# READ ONLY transaction and exits non-zero on pending, checksum drift,
+# missing files, schema/client mismatch, duplicate project schemas, or a
+# project table without ENABLE+FORCE RLS.
 #
-# Uses the same admin DSN as db-migrate because the inspection reads both
-# ledgers. It is read-only by construction, so it does not need the manual
-# production gate; move the secret to the environment if you prefer.
+# Uses a read-only schema_reader credential. It reads the ledgers and the
+# registry; it cannot DDL, write a ledger, or bypass RLS. Move it to the
+# production environment with the deploy credentials.
 name: schema-check
 
 on:
@@ -21,18 +21,18 @@ permissions:
 
 jobs:
   check:
-    # Read-only, but it still carries the production admin DSN. Never run a
-    # branch-supplied checkout with that credential.
+    # Read-only and carries only the schema_reader credential. Still never
+    # run a branch-supplied checkout with a production secret.
     if: github.ref == 'refs/heads/main'
     environment: production
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27"
           cache: true
@@ -41,9 +41,12 @@ jobs:
         env:
           ENV: production
           EXPECTED_DB_REF: ${{ vars.PROD_DB_REF }}
-          DATABASE_URL: ${{ secrets.PROD_DATABASE_ADMIN_URL }}
-          DATABASE_ADMIN_URL: ${{ secrets.PROD_DATABASE_ADMIN_URL }}
+          DATABASE_URL: ${{ secrets.PROD_SCHEMA_READER_URL }}
+          DATABASE_ADMIN_URL: ${{ secrets.PROD_SCHEMA_READER_URL }}
         run: |
           set -euo pipefail
-          test -n "$DATABASE_ADMIN_URL" || { echo "PROD_DATABASE_ADMIN_URL is not set"; exit 1; }
-          go run ./cmd/migrate check
+          test -n "$DATABASE_ADMIN_URL" || { echo "PROD_SCHEMA_READER_URL is not set"; exit 1; }
+          # Expand is the rolling-release gate; applied contract migrations
+          # are still checksum/drift checked, but a deferred 111 does not
+          # page during the expand window.
+          go run ./cmd/migrate check --phase expand

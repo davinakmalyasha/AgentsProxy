@@ -10,11 +10,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -37,18 +39,20 @@ func NewHandler(logger *slog.Logger, cfg Config) *Handler {
 	return &Handler{
 		logger: logger,
 		cfg:    cfg,
-		client: &http.Client{Timeout: 30 * time.Second},
+		client: httpx.NewClient(30 * time.Second),
 	}
 }
 
-// RegisterRoutes mounts misc chi routes (mounted under /api/v1, SUPERADMIN-guarded).
-func (h *Handler) RegisterRoutes(r chi.Router, guard func(http.Handler) http.Handler) {
-	r.With(guard).Post("/upload", h.upload)
-	r.With(guard).Get("/whatsapp/status", h.waStatus)
-	r.With(guard).Get("/whatsapp/qr", h.waQR)
-	r.With(guard).Post("/whatsapp/start", h.waStart)
-	r.With(guard).Post("/whatsapp/logout", h.waLogout)
-	r.With(guard).Post("/ai/generate-copy", h.aiCopy)
+// RegisterRoutes mounts misc chi routes (mounted under /api/v1). Media upload
+// and AI copy are content-management actions; WhatsApp admin remains
+// SUPERADMIN-only.
+func (h *Handler) RegisterRoutes(r chi.Router, superGuard, contentGuard func(http.Handler) http.Handler) {
+	r.With(contentGuard).Post("/upload", h.upload)
+	r.With(superGuard).Get("/whatsapp/status", h.waStatus)
+	r.With(superGuard).Get("/whatsapp/qr", h.waQR)
+	r.With(superGuard).Post("/whatsapp/start", h.waStart)
+	r.With(superGuard).Post("/whatsapp/logout", h.waLogout)
+	r.With(contentGuard).Post("/ai/generate-copy", h.aiCopy)
 }
 
 // ---------------------------------------------------------------------------
@@ -62,13 +66,20 @@ var allowedExt = map[string]bool{
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.SupabaseURL == "" || h.cfg.SupabaseServiceKey == "" {
 		response.Fail(w, http.StatusNotImplemented,
-			"Media storage is not configured — set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY",
+			"Media storage is not configured — set SUPABASE_URL and SUPABASE_STORAGE_KEY",
 			"NOT_CONFIGURED")
 		return
 	}
+	// ParseMultipartForm's argument is a memory threshold, not an overall
+	// request cap; file parts spill to disk and an authenticated caller can
+	// stream an unbounded body. Cap the wire before parsing.
+	r.Body = http.MaxBytesReader(w, r.Body, 6<<20)
 	if err := r.ParseMultipartForm(5 << 20); err != nil {
 		response.BadRequest(w, "File too large (max 5MB) or invalid form")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -100,7 +111,9 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	objectKey := fmt.Sprintf("uploads/%d-%s%s", time.Now().Unix(), hex.EncodeToString(key[:]), ext)
-	bucket := h.cfg.SupabaseBucket
+	// Never write public media into REPORT_BUCKET: making that bucket
+	// public to serve images would also expose financial report objects.
+	bucket := strings.TrimSpace(os.Getenv("MEDIA_BUCKET"))
 	if bucket == "" {
 		bucket = "dfd-media"
 	}

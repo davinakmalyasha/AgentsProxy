@@ -4,16 +4,19 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/adkrunner"
 	"github.com/davinakmalyasha/agents-proxy/internal/agentconfig"
+	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
 )
 
@@ -22,6 +25,10 @@ import (
 type TenantHealthDeps struct {
 	ADK  *adkrunner.Runner
 	Pool *pgxpool.Pool // admin pool: quarantine rows are fenced here too
+	// RestFenced is the boot-time bad-project set. TenantReload hot-swaps
+	// only the ADK config; a REST router that was fenced at boot remains a
+	// 503 until a deploy rebuilds it, and the response must say so.
+	RestFenced map[string]error
 }
 
 // TenantHealth lists quarantined tenants (slug → reason) plus serving
@@ -41,8 +48,8 @@ func TenantHealth(deps TenantHealthDeps) http.HandlerFunc {
 // quarantine reason. This is the fix-forward path that avoids a redeploy.
 func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if deps.ADK == nil {
-			writeJSONError(w, http.StatusServiceUnavailable, "agent runner unavailable")
+		if deps.ADK == nil || deps.Pool == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "agent runner or admin pool unavailable")
 			return
 		}
 		var req struct {
@@ -58,6 +65,14 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "tenant_id required")
 			return
 		}
+		// The slug drives a filesystem lookup (projects/<slug>). The
+		// directory is enumerated, but validating the grammar here keeps
+		// "..", separators, and absolute paths out of the request path
+		// entirely rather than relying on that lookup.
+		if !features.ValidProjectSlug(slug) {
+			writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+			return
+		}
 		dir, err := agentconfig.DirForSlug(slug)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, "unknown tenant")
@@ -67,7 +82,7 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 		if err != nil {
 			fenceTenant(r.Context(), deps.Pool, slug, "reload: "+err.Error())
 			slog.Warn("tenant reload failed at load", "tenant", slug, "err", err)
-			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid project configuration")
 			return
 		}
 		if p.Slug != slug {
@@ -78,9 +93,45 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 		if err := agentconfig.Validate(p, agentconfig.DefaultBudget()); err != nil {
 			fenceTenant(r.Context(), deps.Pool, slug, "reload: "+err.Error())
 			slog.Warn("tenant reload failed at validate", "tenant", slug, "err", err)
-			writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+			// The detailed reason stays in the quarantine record and the
+			// server log; returning it would expose project config internals.
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid project configuration")
 			return
 		}
+
+		// A valid agent manifest is not enough to release a fence: the live
+		// clients row is the entitlement source the feature gate reads. If it
+		// is empty or inconsistent, keep the tenant fenced instead of
+		// returning to a silent 403 world.
+		var client features.ClientEntitlement
+		err = deps.Pool.QueryRow(r.Context(),
+			`SELECT tenant_id, db_schema, vertical, features, status
+			   FROM public.clients WHERE tenant_id = $1`, slug).
+			Scan(&client.TenantID, &client.DBSchema, &client.Vertical, &client.Features, &client.Status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			fenceTenant(r.Context(), deps.Pool, slug, "reload: tenant is not provisioned in clients")
+			writeJSONError(w, http.StatusUnprocessableEntity, "tenant is not provisioned")
+			return
+		}
+		if err != nil {
+			slog.Error("tenant reload entitlement lookup", "tenant", slug, "err", err)
+			writeJSONError(w, http.StatusInternalServerError, "entitlement lookup failed")
+			return
+		}
+		if client.Status != "active" {
+			reason := "reload: tenant status is " + client.Status
+			fenceTenant(r.Context(), deps.Pool, slug, reason)
+			writeJSONError(w, http.StatusUnprocessableEntity, reason)
+			return
+		}
+		if issues := features.ValidateClientEntitlement(client, p); len(issues) > 0 {
+			reason := "reload: entitlement: " + strings.Join(issues, "; ")
+			fenceTenant(r.Context(), deps.Pool, slug, reason)
+			slog.Warn("tenant reload refused: entitlement invalid", "tenant", slug, "issues", issues)
+			writeJSONError(w, http.StatusUnprocessableEntity, reason)
+			return
+		}
+
 		if names := agentstools.NewToolSetFor(nil, slug, "owner").Names(); len(names) == 0 {
 			fenceTenant(r.Context(), deps.Pool, slug, "reload: no tools registered")
 			writeJSONError(w, http.StatusUnprocessableEntity, "no tools registered")
@@ -88,8 +139,14 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 		}
 		deps.ADK.UpdateProject(p)
 		releaseTenant(r.Context(), deps.Pool, slug)
-		slog.Info("tenant reloaded", "tenant", slug)
-		writeJSON(w, http.StatusOK, map[string]any{"tenant": slug, "status": "serving", "cold_prefix": true})
+		rest := "serving"
+		if deps.RestFenced[slug] != nil {
+			rest = "deploy_required"
+		}
+		slog.Info("tenant reloaded", "tenant", slug, "rest", rest)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"tenant": slug, "status": "agent_serving", "rest": rest, "cold_prefix": true,
+		})
 	}
 }
 

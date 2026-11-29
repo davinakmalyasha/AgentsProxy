@@ -12,12 +12,14 @@ import (
 
 // DONE: PRD 6.5 (RBAC) / STANDARDS D, H
 
-// TestAppRuntime_CannotMutateClients: production runtime role
-// has SELECT-only on `clients`. Any INSERT/UPDATE/DELETE on that
-// table must fail with SQLSTATE 42501 (insufficient privilege).
+// TestAppRuntime_CannotMutateClients: production runtime role has no
+// direct access to `clients` after migration 102. Any
+// INSERT/UPDATE/DELETE/SELECT on that table must fail with SQLSTATE 42501
+// (insufficient privilege); the narrow lookup definer still works.
 //
 // This is the security boundary that stops a runaway script or a
-// compromised service from self-provisioning a fat quota.
+// compromised service from self-provisioning a fat quota or enumerating
+// the tenant registry.
 func TestAppRuntime_CannotMutateClients(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	adminDSN := os.Getenv("TEST_DATABASE_ADMIN_URL")
@@ -52,6 +54,7 @@ func TestAppRuntime_CannotMutateClients(t *testing.T) {
 		{"insert", `INSERT INTO clients (name, tenant_id, token_hash, monthly_quota_tokens) VALUES ('rbac', 'rbac-tenant', repeat('a',64)::text, 1)`},
 		{"update", `UPDATE clients SET name = 'x' WHERE id IN (SELECT id FROM clients LIMIT 1)`},
 		{"delete", `DELETE FROM clients WHERE id IN (SELECT id FROM clients LIMIT 1)`},
+		{"select", `SELECT id FROM clients LIMIT 1`},
 	}
 	for _, c := range cases {
 		_, err := runtimePool.Exec(ctx, c.sql)
@@ -64,11 +67,21 @@ func TestAppRuntime_CannotMutateClients(t *testing.T) {
 		}
 	}
 
-	// SELECT on clients MUST work (the runtime needs to look up
-	// cached clients).
-	_, err = runtimePool.Exec(ctx, `SELECT id FROM clients LIMIT 1`)
-	if err != nil {
-		t.Errorf("app_runtime SELECT on clients should work, got: %v", err)
+	// Direct SELECT is denied; the registry definer is the only runtime
+	// path. Seed one row through the admin pool first so the positive
+	// lookup assertion below is meaningful.
+	if _, err := adminPool.Exec(ctx,
+		`INSERT INTO clients (name, tenant_id, token_hash, monthly_quota_tokens, status)
+		 VALUES ('rbac', 'rbac-tenant', 'rbac-test-hash', 1000000, 'active')
+		 ON CONFLICT (tenant_id) DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	var tenant string
+	if err := runtimePool.QueryRow(ctx,
+		`SELECT tenant_id FROM private.tenant_lookup('rbac-tenant')`).Scan(&tenant); err != nil {
+		t.Errorf("app_runtime tenant_lookup should work: %v", err)
+	} else if tenant != "rbac-tenant" {
+		t.Errorf("tenant_lookup tenant = %q want rbac-tenant", tenant)
 	}
 }
 
@@ -137,10 +150,16 @@ func bootstrapAppRuntime(ctx context.Context, admin *pgxpool.Pool) error {
 			END IF;
 		END $$`,
 		`GRANT USAGE ON SCHEMA public TO app_runtime`,
-		`GRANT SELECT ON clients TO app_runtime`,
 		`GRANT SELECT, INSERT, UPDATE, DELETE ON tenant_records TO app_runtime`,
-		`GRANT SELECT, INSERT, UPDATE, DELETE ON usage TO app_runtime`,
-		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO app_runtime`,
+		`GRANT INSERT ON usage TO app_runtime`,
+		// The admin audit trail is owner-only (migration 087). The helper
+		// never grants registry/agency tables or sequence privileges; the
+		// migration chain owns those grants after 101/102.
+		`DO $$ BEGIN
+			IF to_regclass('public.admin_audit_log_id_seq') IS NOT NULL THEN
+				REVOKE ALL ON SEQUENCE public.admin_audit_log_id_seq FROM app_runtime;
+			END IF;
+		END $$`,
 	}
 	for _, s := range stmts {
 		if _, err := admin.Exec(ctx, s); err != nil {

@@ -1,17 +1,22 @@
-// DONE: PRD 6.1, 6.2 (usage row + quota cache incr) / STANDARDS A
+// DONE: PRD 6.1, 6.2 (usage ledger + durable quota finalization) / STANDARDS A
 package usage
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/quota"
-	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
 )
+
+// ErrUsageUnknown means the provider returned no authoritative token counts.
+// The caller must leave the durable reservation active rather than record $0
+// or release an estimate for a call that may already have spent tokens.
+var ErrUsageUnknown = errors.New("provider usage is unknown")
 
 // Per-million-token prices (USD), set from config at boot (main.go).
 // The estimate reported to every tenant; a provider swap changes the
@@ -21,45 +26,52 @@ var (
 	CostOutPerMtok = 0.28
 )
 
-// Record inserts a usage row (synchronous, source of truth) and
-// best-effort increments the monthly quota cache in Redis.
-//
-// The counter write is one atomic Lua call (INCRBY + creator-set
-// EXPIREAT): the old read-the-result-then-EXPIRE split misdetected
-// creation whenever the pre-existing value happened to equal the
-// delta, leaking immortal keys — and the 30s-vs-31d dual TTL meant a
-// repopulated key silently became a 30-second key, forcing a full
-// month SUM on the next request.
+// Record appends usage for a deliberately non-reserved caller. The row remains
+// authoritative; Redis is rebuilt from the complete PostgreSQL monthly
+// aggregate after the insert and is never incremented from a one-row seed.
 func Record(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, clientID, model, kind string, tokensIn, tokensOut int) error {
+	tokensIn, tokensOut = clampTokens(tokensIn, tokensOut)
+	if err := recordDB(ctx, db, clientID, model, kind, tokensIn, tokensOut); err != nil {
+		return err
+	}
+	// Cache rebuild failure cannot turn a committed usage row into a failed
+	// metering call (which could invite a duplicate retry).
+	quota.RefreshCache(ctx, db, rdb, clientID, time.Now())
+	return nil
+}
+
+// RecordWithReservation finalizes one reserved provider call. The usage INSERT
+// and active->committed reservation transition happen in one PostgreSQL RPC.
+// A Redis failure is only a cache failure and never deletes/refunds another
+// request's durable reservation.
+func RecordWithReservation(ctx context.Context, db *pgxpool.Pool, rdb *redis.Client, res quota.Reservation, model, kind string, tokensIn, tokensOut int) error {
+	tokensIn, tokensOut = clampTokens(tokensIn, tokensOut)
+	if tokensIn == 0 && tokensOut == 0 {
+		return ErrUsageUnknown
+	}
+	return quota.CommitReservation(ctx, db, rdb, res, model, kind,
+		tokensIn, tokensOut, EstimateCost(tokensIn, tokensOut))
+}
+
+func recordDB(ctx context.Context, db *pgxpool.Pool, clientID, model, kind string, tokensIn, tokensOut int) error {
 	costUSD := EstimateCost(tokensIn, tokensOut)
-	// app.client_id is the RLS check for usage_write_runtime. Set it in the
-	// same transaction as the insert so a pooled statement can never carry
-	// another client's value.
-	tx, err := db.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin usage insert: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx,
-		`SELECT set_config('app.client_id', $1, true)`, clientID); err != nil {
-		return fmt.Errorf("set usage client context: %w", err)
-	}
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO usage (client_id, tokens_in, tokens_out, cost_usd, model, kind) VALUES ($1, $2, $3, $4, $5, $6)`,
+	if _, err := db.Exec(ctx,
+		`SELECT private.record_usage($1::uuid, $2, $3, $4, $5, $6)`,
 		clientID, tokensIn, tokensOut, costUSD, model, kind,
 	); err != nil {
 		return fmt.Errorf("insert usage: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit usage insert: %w", err)
-	}
-	if rdb != nil {
-		if _, err := redisx.IncrByExpireAtRun(ctx, rdb,
-			quota.MonthKey(clientID), int64(tokensIn+tokensOut), quota.MonthExpiry()); err != nil {
-			slog.Warn("quota cache incr failed", "err", err, "client_id", clientID)
-		}
-	}
 	return nil
+}
+
+func clampTokens(in, out int) (int, int) {
+	if in < 0 {
+		in = 0
+	}
+	if out < 0 {
+		out = 0
+	}
+	return in, out
 }
 
 // EstimateCost applies the configured per-million-token price.

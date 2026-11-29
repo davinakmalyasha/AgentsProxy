@@ -103,30 +103,38 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if idemErr != nil {
 		return
 	}
-	if haveIdem {
-		var existing string
-		qerr := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-			return tx.QueryRow(r.Context(),
-				`SELECT id::text FROM sports_payments WHERE tenant_id=$1 AND idempotency_key=$2`,
-				idn.TenantID(), idemKey).Scan(&existing)
-		})
-		if qerr == nil {
-			records.WriteJSON(w, http.StatusOK, map[string]any{"id": existing, "deduplicated": true})
-			return
-		}
-		if qerr != pgx.ErrNoRows {
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
-			return
-		}
-	}
+	// Single transaction (members-topup shape): the dedup check runs
+	// inside the write Tx, not in its own Tx before it. The old
+	// pre-check paid a full Tx (BEGIN/set_config/COMMIT ≈ 4 RTT) on
+	// every keyed call; the partial unique index stays the arbiter and
+	// the fallback below returns the winner on a race.
 	var id string
 	var overpayErr error
+	deduplicated := false
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		// Lock booking for update and get effective price (override_price > price)
+		if haveIdem {
+			qerr := tx.QueryRow(r.Context(),
+				`SELECT id::text FROM sports_payments WHERE tenant_id=$1 AND idempotency_key=$2`,
+				idn.TenantID(), idemKey).Scan(&id)
+			if qerr == nil {
+				deduplicated = true
+				return nil
+			}
+			if qerr != pgx.ErrNoRows {
+				return qerr
+			}
+		}
+		// One row lock + one read: booking price and already-paid sum in a
+		// single SELECT (was two sequential round trips). The trigger still
+		// recomputes payment_status after INSERT — that is correctness, not
+		// redundancy we can drop.
 		var price, overridePrice *float64
+		var paid float64
 		if err := tx.QueryRow(r.Context(),
-			`SELECT price, override_price FROM sports_bookings WHERE id=$1::uuid AND tenant_id=$2 FOR UPDATE`,
-			req.BookingID, idn.TenantID()).Scan(&price, &overridePrice); err != nil {
+			`SELECT b.price, b.override_price,
+			        (SELECT COALESCE(SUM(p.amount),0) FROM sports_payments p WHERE p.booking_id=$1::uuid AND p.tenant_id=$2 AND p.deleted_at IS NULL)
+			   FROM sports_bookings b WHERE b.id=$1::uuid AND b.tenant_id=$2 FOR UPDATE`,
+			req.BookingID, idn.TenantID()).Scan(&price, &overridePrice, &paid); err != nil {
 			return err
 		}
 		effective := 0.0
@@ -134,12 +142,6 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 			effective = *overridePrice
 		} else if price != nil {
 			effective = *price
-		}
-		var paid float64
-		if err := tx.QueryRow(r.Context(),
-			`SELECT COALESCE(SUM(amount),0) FROM sports_payments WHERE booking_id=$1::uuid AND tenant_id=$2 AND deleted_at IS NULL`,
-			req.BookingID, idn.TenantID()).Scan(&paid); err != nil {
-			return err
 		}
 		outstanding := effective - paid
 		if outstanding <= 0 {
@@ -193,6 +195,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	if deduplicated {
+		records.WriteJSON(w, http.StatusOK, map[string]any{"id": id, "deduplicated": true})
 		return
 	}
 	records.WriteJSON(w, http.StatusCreated, map[string]string{"id": id})
@@ -256,38 +262,33 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		sql := `SELECT id::text, tenant_id, booking_id::text, amount, method, paid_at, note, created_at
-		          FROM sports_payments WHERE tenant_id = $1 AND deleted_at IS NULL`
-		args := []any{idn.TenantID()}
-		idx := 2
-		if bookingID != "" {
-			sql += fmt.Sprintf(" AND booking_id = $%d::uuid", idx)
-			args = append(args, bookingID)
-			idx++
-		}
-		if recordedBy != "" {
-			sql += fmt.Sprintf(" AND recorded_by = $%d::uuid", idx)
-			args = append(args, recordedBy)
-			idx++
-		}
-		if from != "" {
-			sql += fmt.Sprintf(" AND (paid_at AT TIME ZONE 'Asia/Jakarta')::date >= $%d::date", idx)
-			args = append(args, from)
-			idx++
-		}
-		if to != "" {
-			sql += fmt.Sprintf(" AND (paid_at AT TIME ZONE 'Asia/Jakarta')::date < $%d::date", idx)
-			args = append(args, to)
-			idx++
-		}
-		// One row past the cap detects truncation without a second COUNT.
-		sql += fmt.Sprintf(" ORDER BY paid_at DESC LIMIT %d", limit+1)
-		rows, err := tx.Query(r.Context(), sql, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
+	sql := `SELECT id::text, tenant_id, booking_id::text, amount, method, paid_at, note, created_at
+	          FROM sports_payments WHERE tenant_id = $1 AND deleted_at IS NULL`
+	args := []any{idn.TenantID()}
+	idx := 2
+	if bookingID != "" {
+		sql += fmt.Sprintf(" AND booking_id = $%d::uuid", idx)
+		args = append(args, bookingID)
+		idx++
+	}
+	if recordedBy != "" {
+		sql += fmt.Sprintf(" AND recorded_by = $%d::uuid", idx)
+		args = append(args, recordedBy)
+		idx++
+	}
+	if from != "" {
+		sql += fmt.Sprintf(" AND (paid_at AT TIME ZONE 'Asia/Jakarta')::date >= $%d::date", idx)
+		args = append(args, from)
+		idx++
+	}
+	if to != "" {
+		sql += fmt.Sprintf(" AND (paid_at AT TIME ZONE 'Asia/Jakarta')::date < $%d::date", idx)
+		args = append(args, to)
+		idx++
+	}
+	// One row past the cap detects truncation without a second COUNT.
+	sql += fmt.Sprintf(" ORDER BY paid_at DESC LIMIT %d", limit+1)
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), sql, args, func(rows pgx.Rows) error {
 		for rows.Next() {
 			var p paymentResp
 			var paidAt, createdAt time.Time
@@ -327,13 +328,19 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	var p paymentResp
 	var paidAt, createdAt time.Time
-	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		return tx.QueryRow(r.Context(),
-			`SELECT id::text, tenant_id, booking_id::text, amount, method, paid_at, note, created_at
-			   FROM sports_payments WHERE id=$1::uuid AND tenant_id=$2 AND deleted_at IS NULL`,
-			id, idn.TenantID(),
-		).Scan(&p.ID, &p.TenantID, &p.BookingID, &p.Amount, &p.Method, &paidAt, &p.Note, &createdAt)
-	})
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
+		`SELECT id::text, tenant_id, booking_id::text, amount, method, paid_at, note, created_at
+		   FROM sports_payments WHERE id=$1::uuid AND tenant_id=$2 AND deleted_at IS NULL`,
+		[]any{id, idn.TenantID()},
+		func(rows pgx.Rows) error {
+			if !rows.Next() {
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				return pgx.ErrNoRows
+			}
+			return rows.Scan(&p.ID, &p.TenantID, &p.BookingID, &p.Amount, &p.Method, &paidAt, &p.Note, &createdAt)
+		})
 	if err != nil {
 		records.WriteJSONError(w, http.StatusNotFound, "not found")
 		return

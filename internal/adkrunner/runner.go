@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
@@ -28,13 +30,16 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
 	"github.com/davinakmalyasha/agents-proxy/internal/llm"
 	"github.com/davinakmalyasha/agents-proxy/internal/mcpclient"
+	"github.com/davinakmalyasha/agents-proxy/internal/quota"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
+	"github.com/davinakmalyasha/agents-proxy/internal/usage"
 )
 
 // Config wires one Runner: the pool tools run against, the tenant projects,
 // the gateway coordinates, and the shared session store.
 type Config struct {
 	Pool      *pgxpool.Pool
+	RDB       *redis.Client
 	Projects  map[string]*agentconfig.Project
 	BaseURL   string
 	APIKey    string
@@ -78,8 +83,14 @@ type Runner struct {
 	// (tenant, role, WIB date). The date rides the key because the
 	// prompt carries today's date; UpdateProject evicts the tenant.
 	cacheMu  sync.RWMutex
+	cacheGen uint64
 	toolSets map[string]*cachedTools
 	prompts  map[string]string
+	// setFlight collapses concurrent cold builds for one
+	// (tenant, toolsRole): without it N simultaneous cold agent turns
+	// each run MCP discovery. Only the built value is shared; refresh
+	// and generation checks still run per caller.
+	setFlight singleflight.Group
 }
 
 // cachedTools is one role-filtered, ADK-adapted tool set.
@@ -96,62 +107,75 @@ func cacheKey(parts ...string) string {
 }
 
 // cachedSet returns the adapted tool set for (tenant, toolsRole),
-// building and caching it on first use. Maps are lazily initialised
-// so test-constructed Runners (which bypass New) work too.
-func (r *Runner) cachedSet(tenantID, toolsRole string) (*cachedTools, error) {
+// building and caching it on first use. The build (including external MCP
+// discovery) runs without the global cache lock; only the final map write
+// is locked. The generation check prevents an in-flight build from
+// repopulating a key after an admin UpdateProject evicted it.
+func (r *Runner) cachedSet(ctx context.Context, tenantID, toolsRole string) (*cachedTools, error) {
 	key := cacheKey(tenantID, toolsRole)
+	p := r.projectFor(tenantID)
+
 	// An MCP server that failed at first use is retried after a short
 	// backoff. The registry half is static, but the MCP half is not, so
 	// drop the cached set when the manager says a reconnect is due.
-	if r.mcp != nil {
-		if p := r.projectFor(tenantID); p != nil && r.mcp.RefreshDue(tenantID, toolsRole, p.Agent.MCP) {
-			r.cacheMu.Lock()
-			delete(r.toolSets, key)
-			r.cacheMu.Unlock()
-		}
+	if r.mcp != nil && p != nil && r.mcp.RefreshDue(tenantID, toolsRole, p.Agent.MCP) {
+		r.cacheMu.Lock()
+		delete(r.toolSets, key)
+		r.cacheMu.Unlock()
 	}
 	r.cacheMu.RLock()
 	ct, ok := r.toolSets[key]
+	gen := r.cacheGen
 	r.cacheMu.RUnlock()
 	if ok {
 		return ct, nil
 	}
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
-	if r.toolSets == nil {
-		r.toolSets = map[string]*cachedTools{}
-	}
-	if ct, ok := r.toolSets[key]; ok {
-		return ct, nil
-	}
-	ts := r.newToolSet(r.cfg.Pool, tenantID, toolsRole)
-	if p := r.projectFor(tenantID); p != nil && len(p.Agent.Tools) > 0 {
-		ts = ts.Only(p.Agent.Tools)
-	}
-	ts = r.withMCP(ts, tenantID, toolsRole)
-	names := ts.Names()
-	adapted := make([]tool.Tool, 0, len(names))
-	for _, name := range names {
-		t, ok := ts.Get(name)
-		if !ok {
-			continue
+
+	// Collapse concurrent cold builds: N simultaneous turns for a fresh
+	// (tenant, role) share one MCP discovery + adaptation. Failures are
+	// not cached -- the store below only runs on success.
+	v, err, _ := r.setFlight.Do(key, func() (any, error) {
+		ts := r.newToolSet(r.cfg.Pool, tenantID, toolsRole)
+		if p != nil && len(p.Agent.Tools) > 0 {
+			ts = ts.Only(p.Agent.Tools)
 		}
-		at, err := adaptTool(t, tenantID)
-		if err != nil {
-			// Native tool schemas are proven at boot. A remote MCP
-			// server can publish a schema the ADK cannot parse; skip
-			// that tool instead of making the whole agent unusable.
-			if strings.HasPrefix(t.Name, "mcp_") {
-				slog.Warn("adkrunner: skipping MCP tool with unparsable schema",
-					"tenant", tenantID, "tool", t.Name, "err", err)
+		ts = r.withMCP(ctx, ts, p, tenantID, toolsRole)
+		names := ts.Names()
+		adapted := make([]tool.Tool, 0, len(names))
+		for _, name := range names {
+			t, ok := ts.Get(name)
+			if !ok {
 				continue
 			}
-			return nil, err
+			at, err := adaptTool(t, tenantID)
+			if err != nil {
+				// Native tool schemas are proven at boot. A remote MCP
+				// server can publish a schema the ADK cannot parse; skip
+				// that tool instead of making the whole agent unusable.
+				if strings.HasPrefix(t.Name, "mcp_") {
+					slog.Warn("adkrunner: skipping MCP tool with unparsable schema",
+						"tenant", tenantID, "tool", t.Name, "err", err)
+					continue
+				}
+				return nil, err
+			}
+			adapted = append(adapted, at)
 		}
-		adapted = append(adapted, at)
+		built := &cachedTools{names: names, adapted: adapted, defs: ts.Definitions()}
+		r.cacheMu.Lock()
+		if r.cacheGen == gen {
+			if r.toolSets == nil {
+				r.toolSets = map[string]*cachedTools{}
+			}
+			r.toolSets[key] = built
+		}
+		r.cacheMu.Unlock()
+		return built, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	ct = &cachedTools{names: names, adapted: adapted, defs: ts.Definitions()}
-	r.toolSets[key] = ct
+	ct, _ = v.(*cachedTools)
 	return ct, nil
 }
 
@@ -159,8 +183,7 @@ func (r *Runner) cachedSet(tenantID, toolsRole string) (*cachedTools, error) {
 // native tool allow-list (agent.tools) is applied before this step, so it
 // keeps meaning "native tools only"; the MCP server's own tools list is the
 // remote allow-list.
-func (r *Runner) withMCP(native *agentstools.ToolSet, tenantID, role string) *agentstools.ToolSet {
-	p := r.projectFor(tenantID)
+func (r *Runner) withMCP(ctx context.Context, native *agentstools.ToolSet, p *agentconfig.Project, tenantID, role string) *agentstools.ToolSet {
 	if r.mcp == nil || p == nil || len(p.Agent.MCP) == 0 {
 		return native
 	}
@@ -183,7 +206,7 @@ func (r *Runner) withMCP(native *agentstools.ToolSet, tenantID, role string) *ag
 	if len(servers) == 0 {
 		return native
 	}
-	for _, remote := range r.mcp.Tools(context.Background(), tenantID, role, servers) {
+	for _, remote := range r.mcp.Tools(ctx, tenantID, role, servers) {
 		if !remote.Allowed(role) {
 			continue
 		}
@@ -248,15 +271,18 @@ func (r *Runner) cachedPrompt(tenantID, role, date string, build func() string) 
 		}
 	}
 	r.cacheMu.RUnlock()
+	// Build outside the write lock: assembly is pure string work and the
+	// old shape blocked every tenant while one prompt built. Double-check
+	// under the lock so concurrent builders store once.
+	p := build()
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
 	if r.prompts == nil {
 		r.prompts = map[string]string{}
 	}
-	if p, ok := r.prompts[key]; ok {
-		return p
+	if existing, ok := r.prompts[key]; ok {
+		return existing
 	}
-	p := build()
 	r.prompts[key] = p
 	for k := range r.prompts {
 		if !strings.HasSuffix(k, "\x00"+date) {
@@ -292,6 +318,9 @@ func (r *Runner) UpdateProject(p *agentconfig.Project) {
 	}
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
+	// Invalidate in-flight cachedSet builds: they may have started with
+	// the previous project snapshot and must not repopulate the cache.
+	r.cacheGen++
 	prefix := p.Slug + "\x00"
 	for k := range r.prompts {
 		if strings.HasPrefix(k, prefix) {
@@ -422,15 +451,17 @@ const TurnTimeout = 80 * time.Second
 // RunWithRole processes one user message and returns the reply. Same
 // signature as the old loop: role selects both the persona and the tool
 // set.
-func (r *Runner) RunWithRole(ctx context.Context, tenantID, vertical, userName, role, message string) (string, error) {
-	return r.RunWithToolsRole(ctx, tenantID, vertical, userName, role, role, message)
+func (r *Runner) RunWithRole(ctx context.Context, clientID, tenantID, vertical, userName, role, message string) (string, error) {
+	return r.RunWithToolsRole(ctx, clientID, tenantID, vertical, userName, role, role, message)
 }
 
 // RunWithToolsRole splits the tiers the old ClientChat paired: the public
 // landing widget runs anon tools (pricing + availability only, safe against
 // a caller-chosen tenant) with the client persona. Every other caller
-// passes the same tier twice.
-func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userName, toolsRole, role, message string) (string, error) {
+// passes the same tier twice. clientID is the authenticated tenant's clients
+// row, used for quota reservation and authoritative token metering. An empty
+// clientID disables metering for tests only.
+func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, vertical, userName, toolsRole, role, message string) (string, error) {
 	// Fail closed: a quarantined tenant never reaches the model. Silence
 	// with an honest 503 (mapped by the handler) instead of a confident
 	// reply from a half-loaded prompt.
@@ -463,14 +494,54 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 	if role == "client" && agentstools.IsOffTopicFor(message, effectiveVertical) {
 		return agentstools.ScopeReplyFor(display, contact), nil
 	}
-	if !agentstools.RPDCapAllowedForUser(ctx, tenantID, role, userName) {
+	// One Redis round trip for both caps (pipelined Lua), same
+	// fail-closed semantics as the two sequential checks.
+	rpdOK, costOK := agentstools.CapsAllowed(ctx, tenantID, role, userName)
+	if !rpdOK {
 		return agentstools.AbuseReplyFor(contact), nil
 	}
-	if !agentstools.CostCapAllowedForRole(ctx, tenantID, role) {
+	if !costOK {
 		return "Daily AI usage limit reached. Try again tomorrow.", nil
 	}
 
-	ts, err := r.cachedSet(tenantID, toolsRole)
+	// Persist a conservative PostgreSQL reservation before any provider
+	// dispatch: five model calls, each with the configured output cap plus
+	// room for the system prompt, tool definitions and history. Redis is only
+	// a rebuildable snapshot and cannot authorize or refund this handle.
+	var meter *usageMeter
+	var reservation quota.Reservation
+	meterModel := ""
+	releaseReservation := false
+	if clientID != "" {
+		var limit int
+		if err := r.cfg.Pool.QueryRow(ctx,
+			`SELECT monthly_quota_tokens FROM private.tenant_lookup($1)`, tenantID).Scan(&limit); err != nil {
+			return "", fmt.Errorf("adkrunner: quota lookup: %w", err)
+		}
+		estimate := maxModelCalls * (r.cfg.MaxTokens + 8192)
+		var err error
+		reservation, err = quota.Reserve(ctx, r.cfg.Pool, r.cfg.RDB, clientID, limit, estimate)
+		if err != nil {
+			return "", err
+		}
+		releaseReservation = true
+		defer func() {
+			if releaseReservation {
+				// No model call happened (setup/runner construction failed).
+				// Release this exact request/month instead of adjusting a
+				// wall-clock Redis counter that may already have rolled over.
+				rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+				if err := reservation.Release(rctx, r.cfg.Pool, r.cfg.RDB); err != nil {
+					slog.Warn("adkrunner: quota release failed", "tenant", tenantID, "err", err)
+				}
+			}
+		}()
+		meter = &usageMeter{}
+		meterModel = r.modelFor(tenantID).Name()
+	}
+
+	ts, err := r.cachedSet(ctx, tenantID, toolsRole)
 	if err != nil {
 		return "", err
 	}
@@ -514,12 +585,20 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 	if err != nil {
 		return "", fmt.Errorf("adkrunner: guard: %w", err)
 	}
+	plugins := []*plugin.Plugin{gp}
+	if meter != nil {
+		up, err := newUsagePlugin(meter)
+		if err != nil {
+			return "", fmt.Errorf("adkrunner: meter: %w", err)
+		}
+		plugins = append(plugins, up)
+	}
 	adk, err := runner.New(runner.Config{
 		AppName:           tenantID,
 		Agent:             ag,
 		SessionService:    r.cfg.Sessions,
 		AutoCreateSession: true,
-		PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{gp}},
+		PluginConfig:      runner.PluginConfig{Plugins: plugins},
 		// Compaction deliberately unset: sliding-window/tail retention
 		// would spend summarizer model calls and change what the model
 		// sees. History growth is bounded instead by the 180-day events
@@ -540,13 +619,16 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 		Role:  genai.RoleUser,
 		Parts: []*genai.Part{genai.NewPartFromText(message)},
 	}
+	// Approval identity is per caller/session and travels in the context;
+	// adapted tools are cached per tenant/role and must never capture it.
+	runCtx := withApprovalTurn(ctx, r.cfg.Pool, tenantID, userName, role)
+	releaseReservation = false // from here on, provider calls may have happened
 	var last string
-	for ev, err := range adk.Run(ctx, userName, role, msg, adkagent.RunConfig{}) {
+	var runErr error
+	for ev, err := range adk.Run(runCtx, userName, role, msg, adkagent.RunConfig{}) {
 		if err != nil {
-			if IsMaxRounds(err) {
-				return maxRoundsMessage, nil
-			}
-			return "", err
+			runErr = err
+			break
 		}
 		if ev == nil {
 			continue
@@ -556,6 +638,36 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, tenantID, vertical, userN
 				last = text
 			}
 		}
+	}
+
+	// Finalize only when every dispatched model call returned complete usage
+	// metadata. On interruption, partial output, or missing metadata, retain
+	// the durable estimate: recording zero would refund successful/unknown
+	// provider spend. A DB failure also leaves the reservation active.
+	if meter != nil && meter.known() {
+		in, out := meter.totals()
+		if in != 0 || out != 0 {
+			mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			err := usage.RecordWithReservation(mctx, r.cfg.Pool, r.cfg.RDB,
+				reservation, meterModel, "agent", in, out)
+			cancel()
+			if err != nil {
+				slog.Error("adkrunner: usage commit failed", "tenant", tenantID, "err", err)
+				if runErr == nil {
+					return "", fmt.Errorf("adkrunner: usage commit: %w", err)
+				}
+			}
+		} else {
+			slog.Warn("adkrunner: provider usage missing; reservation retained", "tenant", tenantID)
+		}
+	} else if meter != nil {
+		slog.Warn("adkrunner: provider usage unknown; reservation retained", "tenant", tenantID)
+	}
+	if runErr != nil {
+		if IsMaxRounds(runErr) {
+			return maxRoundsMessage, nil
+		}
+		return "", runErr
 	}
 	if last == "" {
 		return refusedNoData, nil

@@ -29,8 +29,8 @@ func TestSweepOldReports(t *testing.T) {
 	if err := os.WriteFile(junk, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// old.xlsx is 2h old; new.xlsx is fresh.
-	oldT := time.Now().Add(-2 * time.Hour)
+	// old.xlsx is beyond the 8-day legacy backstop; new.xlsx is fresh.
+	oldT := time.Now().Add(-9 * 24 * time.Hour)
 	if err := os.Chtimes(oldFile, oldT, oldT); err != nil {
 		t.Fatal(err)
 	}

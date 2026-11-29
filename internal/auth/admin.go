@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"log/slog"
 	"net/http"
 	"strings"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
 type adminActorKey struct{}
@@ -20,11 +23,36 @@ func AdminActor(ctx context.Context) string {
 }
 
 // adminFingerprint is stable for one configured key and reveals nothing
-// useful about it: 12 hex characters of SHA-256. It distinguishes keys across
-// rotations without putting the secret in a database or log line.
+// useful about it: 128 bits of SHA-256. The old 48-bit prefix was short
+// enough to be a searchable verifier for a low-entropy key; 128 bits is
+// not. It distinguishes keys across rotations without putting the secret
+// in a database or log line.
 func adminFingerprint(key string) string {
 	sum := sha256.Sum256([]byte(key))
-	return "admin-key:" + hex.EncodeToString(sum[:6])
+	return "admin-key:" + hex.EncodeToString(sum[:16])
+}
+
+// hashKey normalises a secret to a fixed-length digest before a
+// constant-time comparison, so the comparison cannot leak the expected
+// secret's length.
+func hashKey(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return string(sum[:])
+}
+
+// auditAdminDenied records a failed admin authentication. The admin gate
+// runs before AdminAudit, so without this line brute force against the
+// single admin key is completely invisible.
+func auditAdminDenied(r *http.Request, presented string) {
+	attrs := []any{
+		"remote_addr", requestip.ClientIP(r),
+		"path", r.URL.Path,
+	}
+	if presented != "" {
+		sum := sha256.Sum256([]byte(presented))
+		attrs = append(attrs, "presented", "admin-key:"+hex.EncodeToString(sum[:8]))
+	}
+	slog.Warn("admin auth denied", attrs...)
 }
 
 // RequireAdmin validates Authorization: Bearer <ADMIN_API_KEY>.
@@ -38,11 +66,16 @@ func RequireAdmin(adminKey string) func(http.Handler) http.Handler {
 			}
 			h := r.Header.Get("Authorization")
 			if !strings.HasPrefix(h, "Bearer ") {
+				auditAdminDenied(r, "")
 				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 				return
 			}
 			got := strings.TrimPrefix(h, "Bearer ")
-			if !Equal(got, adminKey) {
+			// Hash both sides first: subtle.ConstantTimeCompare leaks the
+			// length of the expected key on a mismatch, and the admin key
+			// is a long-lived singleton.
+			if !Equal(hashKey(got), hashKey(adminKey)) {
+				auditAdminDenied(r, got)
 				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 				return
 			}

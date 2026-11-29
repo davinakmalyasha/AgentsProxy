@@ -1,7 +1,6 @@
-# release.yml — tag push builds multi-arch image and pushes to ghcr.io.
+# release.yml — build, scan, then publish the exact scanned image digests.
 # Mirrors PRD §G and STANDARDS §G.
 
-# DONE: PRD §G (release workflow) / STANDARDS §G
 name: release
 
 on:
@@ -10,40 +9,58 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
-  GO_VERSION: "1.27"
+  GO_VERSION: "1.27.4"
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   build:
-    name: build & push image
+    name: build & scan ${{ matrix.platform }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            slug: amd64
+          - platform: linux/arm64
+            slug: arm64
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require tagged commit on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+            echo "::error::release tags must point to a commit already merged to main"
+            exit 1
+          }
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
-      - name: Log in to ${{ env.REGISTRY }}
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -54,16 +71,128 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ github.ref_name }}
 
-      - name: Build & push (multi-arch)
-        uses: docker/build-push-action@v5
+      - name: Build local OCI layout (no registry write)
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/image-oci,tar=false
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}-${{ matrix.slug }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ github.ref_name }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=release-${{ matrix.slug }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.slug }}
+          sbom: true
+          provenance: mode=max
+
+      - name: Trivy scan exact local layout
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        env:
+          TRIVY_PLATFORM: ${{ matrix.platform }}
+        with:
+          input: ${{ runner.temp }}/image-oci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: 1
+
+      # No registry credential is exposed to the build or scan steps.
+      - name: Log in to ${{ env.REGISTRY }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install pinned crane
+        run: go install github.com/google/go-containerregistry/cmd/crane@v0.20.3
+
+      - name: Push scanned layout by immutable run tag
+        id: push
+        env:
+          PLATFORM_SLUG: ${{ matrix.slug }}
+        run: |
+          set -euo pipefail
+          ref="${REGISTRY}/${IMAGE_NAME}:scan-${GITHUB_SHA}-${PLATFORM_SLUG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          pushed="$(crane push "${RUNNER_TEMP}/image-oci" "$ref")"
+          digest="${pushed##*@}"
+          if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "crane did not return a valid digest for $ref" >&2
+            exit 1
+          fi
+          remote_digest="$(crane digest "$ref")"
+          test "$remote_digest" = "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Published scanned ${PLATFORM_SLUG} layout: ${ref}@${digest}"
+
+  publish:
+    name: publish scanned multi-arch manifest
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract release tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=tag
+            type=sha,prefix=
+
+      - name: Log in to ${{ env.REGISTRY }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install pinned crane
+        run: go install github.com/google/go-containerregistry/cmd/crane@v0.20.3
+
+      - name: Create release manifest from scanned digests
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          mapfile -t tags < <(printf '%s\n' "$IMAGE_TAGS")
+          test "${#tags[@]}" -gt 0
+          args=()
+          for tag in "${tags[@]}"; do
+            test -n "$tag"
+            args+=(-t "$tag")
+          done
+          for slug in amd64 arm64; do
+            ref="${REGISTRY}/${IMAGE_NAME}:scan-${GITHUB_SHA}-${slug}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            digest="$(crane digest "$ref")"
+            if ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              echo "missing or invalid scanned digest for $ref" >&2
+              exit 1
+            fi
+            args+=("${ref}@${digest}")
+          done
+          docker buildx imagetools create "${args[@]}"
+          index_digest="$(crane digest "${tags[0]}")"
+          for tag in "${tags[@]}"; do
+            test "$(crane digest "$tag")" = "$index_digest"
+          done
+          echo "Published ${tags[0]}@${index_digest} from the scanned per-architecture digests"

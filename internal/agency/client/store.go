@@ -21,32 +21,25 @@ type Store struct {
 // NewStore builds a client Store.
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
-// OwnsOrder reports whether the user may access the order. Staff always can;
-// clients own orders created under their account or their linked lead.
+// OwnsOrder reports whether the user may access the order. SUPERADMIN is the
+// only cross-client staff role; EDITOR is content-only. A CLIENT is granted
+// access only through orders.user_id. The old lead_id fallback let any caller
+// who supplied a victim's phone number claim the lead and inherit every order
+// attached to it.
 func (s *Store) OwnsOrder(ctx context.Context, userID int64, role, orderID string) (bool, error) {
-	if role == "SUPERADMIN" || role == "EDITOR" {
+	if role == "SUPERADMIN" {
 		return true, nil
 	}
-	var (
-		leadID    pgtype.Int8
-		orderUser pgtype.Int8
-		orderLead pgtype.Int8
-	)
-	if err := s.pool.QueryRow(ctx, `SELECT lead_id FROM users WHERE id = $1`, userID).Scan(&leadID); err != nil {
-		return false, err
-	}
-	err := s.pool.QueryRow(ctx, `SELECT user_id, lead_id FROM orders
-		WHERE id = $1 AND deleted_at IS NULL`, orderID).Scan(&orderUser, &orderLead)
+	var orderUser pgtype.Int8
+	err := s.pool.QueryRow(ctx, `SELECT user_id FROM orders
+		WHERE id = $1 AND deleted_at IS NULL`, orderID).Scan(&orderUser)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return false, nil
 		}
 		return false, err
 	}
-	if orderUser.Valid && orderUser.Int64 == userID {
-		return true, nil
-	}
-	return leadID.Valid && orderLead.Valid && leadID.Int64 == orderLead.Int64, nil
+	return orderUser.Valid && orderUser.Int64 == userID, nil
 }
 
 // ClientOrder is the portal order view.
@@ -88,21 +81,13 @@ type ClientMilestone struct {
 
 // ListMyOrders returns orders visible to the user.
 func (s *Store) ListMyOrders(ctx context.Context, userID int64, role string) ([]ClientOrder, error) {
-	var leadID pgtype.Int8
-	if err := s.pool.QueryRow(ctx, `SELECT lead_id FROM users WHERE id = $1`, userID).Scan(&leadID); err != nil {
-		return nil, err
-	}
-
 	where := `o.deleted_at IS NULL`
 	args := []any{}
-	if role != "SUPERADMIN" && role != "EDITOR" {
-		// Direct account ownership plus the legacy linked-lead path.
-		where += ` AND (o.user_id = $1 OR o.lead_id = $2)`
-		lead := int64(-1)
-		if leadID.Valid {
-			lead = leadID.Int64
-		}
-		args = append(args, userID, lead)
+	if role != "SUPERADMIN" {
+		// Account ownership only. The old lead_id fallback was claimable by
+		// anyone who knew the customer's WhatsApp number.
+		where += ` AND o.user_id = $1`
+		args = append(args, userID)
 	}
 	rows, err := s.pool.Query(ctx, `SELECT o.id, o.status, o.total_amount, o.brief_data, o.current_step,
 			o.handoff_url, o.drive_folder_url, o.created_at, o.updated_at, p.id, p.name
@@ -172,14 +157,24 @@ func (s *Store) ListMilestones(ctx context.Context, orderID string, userID int64
 }
 
 // MarkViewed records a milestone view.
-func (s *Store) MarkViewed(ctx context.Context, milestoneID, userID int64) error {
+// MarkViewed records a read receipt. orderID is part of the predicate:
+// the handler authorises "may this user see this order", so the write
+// must be scoped to that same order rather than trusting the milestone
+// id alone (which would let an owner of order A mark order B's
+// milestones).
+func (s *Store) MarkViewed(ctx context.Context, orderID string, milestoneID, userID int64) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO milestone_views (milestone_id, user_id, viewed_at)
-		VALUES ($1,$2,now()) ON CONFLICT (milestone_id, user_id) DO UPDATE SET viewed_at = now()`,
-		milestoneID, userID)
+		SELECT m.id, $2, now() FROM order_milestones m
+		 WHERE m.id = $1 AND m.order_id = $3
+		ON CONFLICT (milestone_id, user_id) DO UPDATE SET viewed_at = now()`,
+		milestoneID, userID, orderID)
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `UPDATE order_milestones SET viewed_at = now() WHERE id = $1 AND viewed_at IS NULL`, milestoneID)
+	_, err = s.pool.Exec(ctx,
+		`UPDATE order_milestones SET viewed_at = now()
+		  WHERE id = $1 AND order_id = $2 AND viewed_at IS NULL`,
+		milestoneID, orderID)
 	return err
 }
 
@@ -224,7 +219,7 @@ func (s *Store) DecideMilestone(ctx context.Context, milestoneID, userID int64, 
 		VALUES ($1,$2,$3,$4,$5::jsonb)`, orderID, userID, activityType, message, meta); err != nil {
 		return nil, err
 	}
-	if err := s.MarkViewed(ctx, milestoneID, userID); err != nil {
+	if err := s.MarkViewed(ctx, orderID, milestoneID, userID); err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": milestoneID, "status": status, "decidedAt": decidedAt}, nil

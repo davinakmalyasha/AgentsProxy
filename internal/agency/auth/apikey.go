@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -51,13 +52,48 @@ func NormalizeAPIKey(raw string) (string, error) {
 	return plain, nil
 }
 
-// HasScope reports whether the scope set contains the required scope. The
-// wildcard "*" grants everything.
+// HasScope reports whether the scope set contains the required scope.
+// Wildcards are intentionally not honoured: a key must be granted the exact
+// capability its route requires.
 func HasScope(scopes []string, required string) bool {
 	for _, s := range scopes {
-		if s == "*" || s == required {
+		if strings.TrimSpace(s) == required {
 			return true
 		}
 	}
 	return false
+}
+
+// HasScopeForMethod preserves the legacy "agent" scope while allowing
+// read/write keys to use the narrower agent:read / agent:write grants.
+func HasScopeForMethod(scopes []string, required, method string) bool {
+	if HasScope(scopes, required) {
+		return true
+	}
+	if required != "agent" {
+		return false
+	}
+	if method == http.MethodGet || method == http.MethodHead {
+		return HasScope(scopes, "agent:read")
+	}
+	return HasScope(scopes, "agent:write")
+}
+
+// HasAgentToolScopes checks an explicit per-tool capability list. The legacy
+// "agent" grant stands in for agent:read/agent:write for compatibility, but
+// never for a separate capability such as comms:send.
+func HasAgentToolScopes(scopes, required []string) bool {
+	for _, scope := range required {
+		scope = strings.TrimSpace(scope)
+		if strings.HasPrefix(scope, "agent:") {
+			if !HasScope(scopes, "agent") && !HasScope(scopes, scope) {
+				return false
+			}
+			continue
+		}
+		if !HasScope(scopes, scope) {
+			return false
+		}
+	}
+	return true
 }

@@ -3,11 +3,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,25 +21,31 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/adkrunner"
 	agencynotify "github.com/davinakmalyasha/agents-proxy/internal/agency/notify"
 	agencyworker "github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
+	"github.com/davinakmalyasha/agents-proxy/internal/agentconfig"
 	"github.com/davinakmalyasha/agents-proxy/internal/api"
 	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/cache"
 	"github.com/davinakmalyasha/agents-proxy/internal/config"
 	"github.com/davinakmalyasha/agents-proxy/internal/db"
+	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	// Phase 3 shared features: each registers itself in init().
 	_ "github.com/davinakmalyasha/agents-proxy/internal/platformfeatures"
 	// Phase 4/6 sports-vertical custom features.
+	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
 	"github.com/davinakmalyasha/agents-proxy/internal/llm"
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/notify"
+	"github.com/davinakmalyasha/agents-proxy/internal/projecthooks"
 	_ "github.com/davinakmalyasha/agents-proxy/internal/projectsgen"
 	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
 	"github.com/davinakmalyasha/agents-proxy/internal/reminder"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 	"github.com/davinakmalyasha/agents-proxy/internal/sentry"
+	"github.com/davinakmalyasha/agents-proxy/internal/slo"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenanthealth"
 	"github.com/davinakmalyasha/agents-proxy/internal/usage"
-
-	"github.com/davinakmalyasha/agents-proxy/projects/centrum/backend/bookings"
+	"golang.org/x/sync/errgroup"
 )
 
 //go:generate go run ../../cmd/genprojects
@@ -47,25 +57,20 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--healthcheck" {
 		os.Exit(healthcheck())
 	}
+	bootStart := time.Now()
+	phase := func(name string, start time.Time) {
+		slog.Info("boot phase", "phase", name, "duration_ms", time.Since(start).Milliseconds())
+	}
+	cfgStart := time.Now()
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("config load", "err", err)
 		os.Exit(1)
 	}
-	// Boot-success line (postmortem 2026-10-14): the Oct 10 CORS outage
-	// was diagnosed from this file's absence in the logs — the server
-	// died at config load with nothing prior. Effective env + allowlist
-	// (never secrets) prints on every boot so the next misconfiguration
-	// is diagnosable from the first log screen.
 	if err := cfg.ValidateServerSecrets(); err != nil {
 		slog.Error("config load", "err", err)
 		os.Exit(1)
 	}
-	slog.Info("config loaded",
-		"env", cfg.Env,
-		"allowOrigins", cfg.AllowOrigins,
-		"runMigrations", cfg.RunMigrations,
-		"backgroundTickers", cfg.BackgroundTickers)
 
 	// Sentry after config: a single source for DSN/env/release/rate.
 	// config.Load cannot fail on a missing DSN (empty disables), so the
@@ -94,15 +99,21 @@ func main() {
 	inner := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo, ReplaceAttr: redact})
 	slog.SetDefault(slog.New(sentry.NewSlogHandler(inner)))
 
+	// Boot-success line (postmortem 2026-10-14): the Oct 10 CORS outage was
+	// diagnosed from this file's absence in the logs. One redacted summary
+	// prints every boot so a misconfiguration is visible from the first
+	// screen; Config.String masks keys and DSN credentials.
 	slog.Info("config loaded", "summary", cfg.String())
+	phase("config", cfgStart)
 
-	bootCtx, bootCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	bootCtx, bootCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer bootCancel()
 
 	// Runtime pool connects with the (potentially non-superuser)
 	// app_runtime role. In production this DSN points at the
 	// Supabase Supavisor 6543 pooler with simple protocol; the
 	// admin DSN points at 5432 direct for DDL.
+	poolStart := time.Now()
 	pool, err := db.NewPoolWithOptions(bootCtx, cfg.DatabaseURL, db.NewPoolOptions{
 		MinConns:          cfg.DBPoolMin,
 		MaxConns:          cfg.DBPoolMax,
@@ -114,57 +125,115 @@ func main() {
 		os.Exit(1)
 	}
 	defer pool.Close()
+	phase("db_pool", poolStart)
 	slog.Info("db connected")
 
-	// Migrations use a separate admin connection (default = same DSN).
-	// Production (Supabase) uses postgres user for DDL; the runtime
-	// pooler user is non-superuser so RLS enforces.
-	adminDSN := cfg.DatabaseAdminURL
-	if adminDSN == "" {
-		adminDSN = cfg.DatabaseURL
-	}
-	// Sized deliberately small: this pool talks to DIRECT 5432 in session
-	// mode, where Supabase caps sessions (pool_size 15). The old default
-	// (Min 2 / Max 20) parked idle sessions per instance and cold-start
-	// storms exhausted the cap with EMAXCONNSESSION. Min 0 parks nothing;
-	// Max 3 bounds migrate + admin endpoints + one worker. Idle sessions
-	// close after a minute so cold-start instances stop counting against
-	// the cap almost immediately.
-	adminPool, err := db.NewPoolWithOptions(bootCtx, adminDSN, db.NewPoolOptions{
-		MinConns:        cfg.DBAdminPoolMin,
-		MaxConns:        cfg.DBAdminPoolMax,
-		MaxConnIdleTime: time.Minute,
-		ApplicationName: "agentsproxy/" + cfg.Env + "-admin",
-	})
-	if err != nil {
-		slog.Error("db admin connect", "err", err)
-		os.Exit(1)
-	}
-	defer adminPool.Close()
-	// Migrations are a deploy step on serverless: every cold start
-	// replaying the ledger inside an advisory lock costs 150ms+ and
-	// serializes parallel boots. Vercel sets RUN_MIGRATIONS=false;
-	// long-running hosts keep the default true.
+	// Migrations are a deploy step, never a serving path. When boot
+	// migrations are enabled (local/long-lived hosts), open the admin DSN
+	// for exactly the migration call and close it before the router is
+	// built. cmd/server never serves a request on DATABASE_ADMIN_URL.
 	if cfg.RunMigrations {
-		if err := db.MigrateAll(bootCtx, adminPool); err != nil {
+		adminDSN := cfg.DatabaseAdminURL
+		if adminDSN == "" {
+			adminDSN = cfg.DatabaseURL
+		}
+		adminStart := time.Now()
+		adminPool, err := db.NewPoolWithOptions(bootCtx, adminDSN, db.NewPoolOptions{
+			MinConns:        cfg.DBAdminPoolMin,
+			MaxConns:        cfg.DBAdminPoolMax,
+			MaxConnIdleTime: time.Minute,
+			ApplicationName: "agentsproxy/" + cfg.Env + "-migrate",
+		})
+		if err != nil {
+			slog.Error("db admin connect", "err", err)
+			os.Exit(1)
+		}
+		// Boot migrations are expand-only. Contract migrations require an
+		// explicit post-deploy operator step after old instances drain.
+		if err := db.MigrateAllPhase(bootCtx, adminPool, db.MigrationPhaseExpand); err != nil {
+			adminPool.Close()
 			slog.Error("migrate", "err", err)
 			os.Exit(1)
 		}
+		adminPool.Close()
+		phase("migrations", adminStart)
 		slog.Info("migrations applied")
 	} else {
 		slog.Info("migrations skipped (RUN_MIGRATIONS=false; run as a deploy step)")
 	}
 
+	// platform_admin serves /v1/admin, tenant health, the report worker
+	// RPCs and maintenance. It is NOBYPASSRLS: it cannot read tenant
+	// tables it has no policy for, and it is not the migration credential.
+	platformStart := time.Now()
+	platformPool, err := db.NewPoolWithOptions(bootCtx, cfg.PlatformDatabaseURL, db.NewPoolOptions{
+		MinConns:          cfg.DBAdminPoolMin,
+		MaxConns:          cfg.DBAdminPoolMax,
+		MaxConnIdleTime:   time.Minute,
+		UseSimpleProtocol: cfg.DBSimpleProtocol,
+		ApplicationName:   "agentsproxy/" + cfg.Env + "-platform",
+	})
+	if err != nil {
+		slog.Error("db platform connect", "err", err)
+		os.Exit(1)
+	}
+	defer platformPool.Close()
+	phase("platform_pool", platformStart)
+
+	// agency_runtime owns the DFD agency tables and nothing else. 082
+	// revoked those grants from app_runtime deliberately; this pool is the
+	// only place the agency plane runs SQL.
+	agencyStart := time.Now()
+	agencyPool, err := db.NewPoolWithOptions(bootCtx, cfg.AgencyDatabaseURL, db.NewPoolOptions{
+		MinConns:          cfg.DBPoolMin,
+		MaxConns:          cfg.DBPoolMax,
+		UseSimpleProtocol: cfg.DBSimpleProtocol,
+		ApplicationName:   "agentsproxy/" + cfg.Env + "-agency",
+	})
+	if err != nil {
+		slog.Error("db agency connect", "err", err)
+		os.Exit(1)
+	}
+	defer agencyPool.Close()
+	phase("agency_pool", agencyStart)
+
+	// auth_runtime is intentionally separate from app_runtime: tenant SQL
+	// must never be able to invoke MFA mutation definers for arbitrary users.
+	authStart := time.Now()
+	authPool, err := db.NewPoolWithOptions(bootCtx, cfg.AuthDatabaseURL, db.NewPoolOptions{
+		MinConns:          cfg.DBPoolMin,
+		MaxConns:          cfg.DBPoolMax,
+		UseSimpleProtocol: cfg.DBSimpleProtocol,
+		ApplicationName:   "agentsproxy/" + cfg.Env + "-auth",
+	})
+	if err != nil {
+		slog.Error("db auth connect", "err", err)
+		os.Exit(1)
+	}
+	defer authPool.Close()
+	phase("auth_pool", authStart)
+
 	// Production must not run tenant traffic as a role that can bypass
 	// RLS. This runs after migrations (so a virgin self-hosted database
-	// has app_runtime) but before Redis, the router, or any request.
+	// has the roles) but before Redis, the router, or any request.
 	if cfg.Env == "production" || cfg.Env == "staging" {
-		role, err := db.VerifyRuntimeRole(bootCtx, pool)
-		if err != nil {
-			slog.Error("runtime role check", "err", err)
-			os.Exit(1)
+		for _, p := range []struct {
+			name string
+			pool *pgxpool.Pool
+			want string
+		}{
+			{"DATABASE_URL", pool, "app_runtime"},
+			{"PLATFORM_DATABASE_URL", platformPool, "platform_admin"},
+			{"AGENCY_DATABASE_URL", agencyPool, "agency_runtime"},
+			{"AUTH_DATABASE_URL", authPool, "auth_runtime"},
+		} {
+			role, err := db.VerifyExactRole(bootCtx, p.pool, p.want)
+			if err != nil {
+				slog.Error("runtime role check", "dsn", p.name, "err", err)
+				os.Exit(1)
+			}
+			slog.Info("runtime role verified", "dsn", p.name, "role", role)
 		}
-		slog.Info("runtime role verified", "role", role)
 	}
 
 	rdb, err := redisx.NewClient(bootCtx, cfg.RedisURL)
@@ -173,6 +242,11 @@ func main() {
 		os.Exit(1)
 	}
 	defer rdb.Close()
+	// Traffic-derived SLO histograms: in-process buckets, one EVAL per
+	// class per 5-minute interval. Flush before the Redis client closes on
+	// shutdown; the periodic path runs from the logging middleware.
+	slo.Configure(rdb, "slo")
+	defer slo.Flush()
 	slog.Info("redis connected")
 	agentstools.ReportRDB = rdb // download tokens for chat-generated .xlsx reports
 	agentstools.CapRDB = rdb    // per-tenant daily cost cap
@@ -193,25 +267,7 @@ func main() {
 	// Trust boundary for forwarding headers, from config (not a hidden
 	// os.Getenv): on Vercel this must list the egress ranges or every
 	// client buckets as one IP.
-	api.ConfigureTrustedProxies(cfg.TrustedProxyCIDRs)
-
-	// CORS origin registry (migration 058): exact origins + suffix rules
-	// loaded from the database, merged with the static env list at the
-	// router. Boot-load failure is fatal (fail closed — boot already
-	// exits without a database). Refresh runs gated like every other
-	// background loop; on serverless each cold start reloads instead.
-	origins, err := middleware.NewDBResolver(bootCtx, pool)
-	if err != nil {
-		slog.Error("origins load", "err", err)
-		os.Exit(1)
-	}
-	ex, su := origins.Counts()
-	slog.Info("origins loaded", "exact", ex, "suffix", su)
-	if cfg.BackgroundTickers {
-		// Background context, NOT bootCtx (30s timeout): the loop must
-		// outlive boot. Read-only refresher; dies with the process.
-		origins.Start(context.Background(), time.Minute)
-	}
+	requestip.ConfigureTrustedProxiesWithMode(cfg.TrustedProxyCIDRs, cfg.TrustedProxyMode)
 
 	// Per-tenant agent configuration, collected not thrown: each tenant
 	// validates independently. A bad tenant is quarantined (fenced with
@@ -221,24 +277,100 @@ func main() {
 	// Fatal is still the point for shared mistakes: a config that cannot
 	// even be listed means no tenant can be evaluated, and the deploy
 	// must fail loudly rather than serve an empty world.
-	projects, badTenants, err := agentstools.LoadProjectsCollect(agentstools.AllTools(pool))
+	manifestStart := time.Now()
+	projectCfgs, badProjects := agentconfig.LoadCollect()
+	phase("manifest", manifestStart)
+	for slug, err := range features.ValidateProjectDeclarations(projectCfgs) {
+		badProjects[slug] = err
+		delete(projectCfgs, slug)
+	}
+	// A compiled project feature without a project.json has no schema,
+	// migration ledger, or REST manifest. It must not be mounted from the
+	// registry alone; that was a test-only fallback leaking into production.
+	for _, slug := range features.UnmanifestedProjects(projectCfgs, badProjects) {
+		slog.Error("project features registered without project.json; refusing boot", "project", slug)
+		os.Exit(1)
+	}
+	toolsStart := time.Now()
+	projects, badTenants, err := agentstools.LoadProjectsSnapshot(projectCfgs, badProjects, agentstools.AllTools(pool))
 	if err != nil {
 		slog.Error("agent project config unloadable", "err", err)
 		os.Exit(1)
 	}
+	phase("tools_snapshot", toolsStart)
 	if len(projects) == 0 {
 		slog.Error("agent project config: zero healthy tenants")
 		os.Exit(1)
 	}
+
+	// Independent boot DB reads run in parallel: origins registry,
+	// entitlement audit, and ADK session-table check each cost one
+	// pooler round trip, and sequential boot paid them back-to-back on
+	// every cold start. errgroup preserves fail-closed semantics: any
+	// failure logs and exits, same as the old sequential code.
+	parallelStart := time.Now()
+	bootGroup, _ := errgroup.WithContext(bootCtx)
+	var origins *middleware.DBResolver
+	var entitlementBad map[string]string
+	bootGroup.Go(func() error {
+		start := time.Now()
+		resolver, err := middleware.NewDBResolver(bootCtx, pool)
+		if err != nil {
+			return fmt.Errorf("origins load: %w", err)
+		}
+		origins = resolver
+		phase("origins", start)
+		return nil
+	})
+	bootGroup.Go(func() error {
+		start := time.Now()
+		bad, err := features.AuditProjectEntitlements(bootCtx, platformPool, projects, badTenants)
+		if err != nil {
+			return fmt.Errorf("tenant entitlement audit: %w", err)
+		}
+		entitlementBad = bad
+		phase("entitlement", start)
+		return nil
+	})
+	bootGroup.Go(func() error {
+		start := time.Now()
+		if err := adkrunner.VerifySessionTables(bootCtx, pool); err != nil {
+			return fmt.Errorf("adk session tables: %w", err)
+		}
+		phase("adk_session_tables", start)
+		return nil
+	})
+	if err := bootGroup.Wait(); err != nil {
+		slog.Error("parallel boot checks failed", "err", err)
+		os.Exit(1)
+	}
+	phase("boot_parallel", parallelStart)
+	ex, su := origins.Counts()
+	slog.Info("origins loaded", "exact", ex, "suffix", su)
+	if cfg.BackgroundTickers {
+		// Background context, NOT bootCtx (30s timeout): the loop must
+		// outlive boot. Read-only refresher; dies with the process.
+		origins.Start(context.Background(), time.Minute)
+	}
+	fences := make(map[string]string, len(badTenants)+len(entitlementBad))
 	for slug, reason := range badTenants {
-		tenanthealth.Quarantine(slug, "boot: "+reason)
+		fences[slug] = "boot: " + reason
+	}
+	for slug, reason := range entitlementBad {
+		if _, already := fences[slug]; already {
+			continue
+		}
+		fences[slug] = "boot: entitlement: " + reason
+	}
+	for slug, reason := range fences {
+		tenanthealth.Quarantine(slug, reason)
 		slog.Warn("tenant quarantined at boot", "tenant", slug, "reason", reason)
 	}
 	// Quarantine is durable (tenant_quarantine) so the Supabase driver
-	// honors it too. Reconcile both directions on the admin pool:
-	// boot-fenced rows are written, and rows fenced by a previous
-	// instance (or by hand) are loaded into this process's registry.
-	reconcileQuarantine(bootCtx, adminPool, badTenants)
+	// honors it too. Boot-derived fences are reconciled, not accumulated: a
+	// tenant whose data was repaired is released on the next deploy, while
+	// rows written by an operator or a reload failure stay visible.
+	reconcileQuarantine(bootCtx, pool, fences)
 	names := make([]string, 0, len(projects))
 	for slug, p := range projects {
 		names = append(names, slug+" ("+p.Display+")")
@@ -249,12 +381,8 @@ func main() {
 	// ADK agent loop (cutover from internal/agent's hand-rolled loop):
 	// conversation sessions live on Postgres (migration 041), one
 	// llmagent per (tenant, role) built per call from the tenant's four
-	// folders. Missing session tables fail boot, same fail-loud
-	// philosophy as LoadProjects above.
-	if err := adkrunner.VerifySessionTables(bootCtx, pool); err != nil {
-		slog.Error("adk session tables", "err", err)
-		os.Exit(1)
-	}
+	// folders. Table presence was verified in the parallel boot group
+	// above; same fail-loud philosophy as LoadProjects.
 	sessSvc, err := adkrunner.NewSessionService(pool)
 	if err != nil {
 		slog.Error("adk session service", "err", err)
@@ -262,6 +390,7 @@ func main() {
 	}
 	adkRunner, err := adkrunner.New(adkrunner.Config{
 		Pool:      pool,
+		RDB:       rdb,
 		Projects:  projects,
 		BaseURL:   cfg.LLMBaseURL,
 		APIKey:    cfg.LLMAPIKey,
@@ -281,17 +410,17 @@ func main() {
 	// a job survives a serverless invocation being destroyed
 	// mid-request.
 	//
-	// Enqueue goes through adminPool: the call happens after the
-	// booking transaction is built but before it commits, so there is no
-	// app.tenant_id GUC set, and notify_jobs is FORCE RLS.
-	notifyQ := notify.New(adminPool)
+	// Enqueue/drain run through delivery_worker definers (migration 101),
+	// so the queue no longer needs the admin pool: notify_jobs stays
+	// FORCE RLS and app_runtime holds no table grant.
+	notifyQ := notify.New(pool)
 	if cfg.BackgroundTickers {
 		notifyQ.Start(notify.WaMeSender{})
 	} else {
 		slog.Info("notify drain disabled; Supabase webhook + pg_cron own delivery")
 	}
 	defer notifyQ.Stop()
-	bookings.NotifyFunc = func(ctx context.Context, tenantID, to, text string) {
+	projecthooks.BookingNotify = func(ctx context.Context, tenantID, to, text string) {
 		// Detached: the booking already committed, so a client disconnect
 		// must not drop the notification. Bounded so a hung DB cannot
 		// hold this goroutine forever.
@@ -299,7 +428,7 @@ func main() {
 		defer cancel()
 		// Never let a queue hiccup fail the booking.
 		if err := notifyQ.Enqueue(dctx, tenantID, to, text); err != nil {
-			slog.Warn("notify enqueue", "tenant", tenantID, "to", to, "err", err)
+			slog.Warn("notify enqueue", "tenant", tenantID, "to", notify.MaskRecipient(to), "err", err)
 		}
 	}
 
@@ -315,13 +444,13 @@ func main() {
 	var reminderSend reminder.SendFunc
 	if cfg.VAPIDPublicKey != "" && cfg.VAPIDPrivateKey != "" {
 		reminderSend = (&reminder.PushSender{
-			Pool: adminPool, VAPIDPublic: cfg.VAPIDPublicKey,
+			Pool: pool, VAPIDPublic: cfg.VAPIDPublicKey,
 			VAPIDPrivate: cfg.VAPIDPrivateKey, Subject: cfg.VAPIDSubject,
 		}).Send
 	} else {
 		slog.Info("reminder push sender disabled (no VAPID keys); preserving pending rows")
 	}
-	remSched := reminder.New(adminPool, reminderSend)
+	remSched := reminder.New(pool, reminderSend)
 	if cfg.BackgroundTickers {
 		remSched.Start()
 	} else {
@@ -336,7 +465,7 @@ func main() {
 	if cfg.AgencyJWTSecret != "" && cfg.BackgroundTickers {
 		agencyNotify := agencynotify.New(slog.Default(), cfg.AgencyWhatsapp)
 		agencyTelegram := agencynotify.NewTelegram(slog.Default(), "", "")
-		agencyWorker := agencyworker.New(slog.Default(), adminPool, agencyNotify, agencyTelegram, cfg.AgencyWhatsapp, agencyworker.BackupConfig{})
+		agencyWorker := agencyworker.New(slog.Default(), agencyPool, agencyNotify, agencyTelegram, cfg.AgencyWhatsapp, agencyworker.BackupConfig{})
 		agencyCtx, agencyCancel := context.WithCancel(context.Background())
 		defer agencyCancel()
 		go agencyWorker.Run(agencyCtx)
@@ -344,22 +473,29 @@ func main() {
 		slog.Info("agency worker disabled (JWT_SECRET unset or BACKGROUND_TICKERS=false)")
 	}
 
-	authH := authapi.New(pool, rdb)
+	authH := authapi.New(pool, rdb, authPool)
 	authH.LoginRatePerMinute = cfg.LoginRateLimitPerMinute
 	authH.LoginLockoutFailures = cfg.LoginLockoutFailures
 	authH.LoginLockout = time.Duration(cfg.LoginLockoutMinutes) * time.Minute
+	if err := authH.ConfigureMFA(cfg.MFAEncryptionKey, cfg.RequireOwnerMFA); err != nil {
+		slog.Error("mfa config", "err", err)
+		os.Exit(1)
+	}
 
 	router := api.NewRouter(api.Deps{
-		Cfg:       cfg,
-		Pool:      pool,
-		Redis:     rdb,
-		Cache:     cli,
-		LLM:       llmCli,
-		ADK:       adkRunner,
-		Auth:      authH,
-		Version:   Version,
-		AdminPool: adminPool,
-		Origins:   origins,
+		Cfg:            cfg,
+		Pool:           pool,
+		Redis:          rdb,
+		Cache:          cli,
+		LLM:            llmCli,
+		ADK:            adkRunner,
+		Auth:           authH,
+		Version:        Version,
+		PlatformPool:   platformPool,
+		AgencyPool:     agencyPool,
+		Origins:        origins,
+		ProjectConfigs: projectCfgs,
+		BadProjects:    badProjects,
 	})
 
 	// Background reclaim for chat-generated .xlsx (not on the
@@ -376,36 +512,34 @@ func main() {
 		slog.Info("report sweeper disabled; Supabase owns reclaim")
 	}
 
-	// Retention janitor: expired sessions + old sent/dead reminders
-	// (migration 027). Hourly, best-effort, on the admin pool (sees all
-	// tenants; the deletes are by status/timestamp, not tenant-scoped).
-	// Same gate: without it the janitor fires once per cold start on
-	// serverless and then never ticks.
+	// Retention janitor. The actual deletes live in
+	// private.maintenance_tick_v2() (migrations 101/110), owned by
+	// maintenance_owner: platform_admin can run the fixed-cutoff purge but
+	// cannot DELETE audit history directly. Hourly, best-effort. The same
+	// gate as every loop: without it the janitor fires once per cold start
+	// on serverless and then never ticks (pg_cron owns retention there).
 	janitorStop := make(chan struct{})
 	if cfg.BackgroundTickers {
 		go func() {
 			t := time.NewTicker(time.Hour)
 			defer t.Stop()
 			runJanitor := func() {
-				cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+				cctx, ccancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer ccancel()
-				if _, err := adminPool.Exec(cctx, `DELETE FROM public.staff_sessions WHERE expires_at < now() - interval '7 days'`); err != nil {
-					slog.Warn("janitor sessions", "err", err)
+				if _, err := platformPool.Exec(cctx, `SELECT private.maintenance_tick_v2()`); err != nil {
+					slog.Warn("janitor maintenance tick", "err", err)
 				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM agent_reminders WHERE status='sent' AND created_at < now() - interval '90 days'`); err != nil {
-					slog.Warn("janitor sent reminders", "err", err)
-				}
-				if _, err := adminPool.Exec(cctx, `DELETE FROM agent_reminders WHERE status='dead' AND created_at < now() - interval '30 days'`); err != nil {
-					slog.Warn("janitor dead reminders", "err", err)
+				if _, err := platformPool.Exec(cctx, `SELECT private.agent_approval_retention()`); err != nil {
+					slog.Warn("janitor approval retention", "err", err)
 				}
 			}
-			runJanitor()
+			safe.Run("janitor", runJanitor)
 			for {
 				select {
 				case <-janitorStop:
 					return
 				case <-t.C:
-					runJanitor()
+					safe.Run("janitor", runJanitor)
 				}
 			}
 		}()
@@ -413,17 +547,39 @@ func main() {
 		slog.Info("retention janitor disabled; pg_cron owns retention")
 	}
 
+	// Local benchmark profiling only. Keep this restricted to an explicit
+	// development process: staging is reachable and a heap profile contains
+	// tokens, request bodies and tenant data.
+	if addr := os.Getenv("PPROF_ADDR"); addr != "" && cfg.Env == "development" {
+		// A heap profile contains tokens and request bodies. Even in
+		// development, bind it to loopback unless the operator opted into
+		// a reachable address with PPROF_ALLOW_REMOTE=1.
+		if !strings.HasPrefix(addr, "127.0.0.1:") && !strings.HasPrefix(addr, "localhost:") &&
+			!strings.HasPrefix(addr, "[::1]:") && os.Getenv("PPROF_ALLOW_REMOTE") != "1" {
+			slog.Warn("pprof address is not loopback; refusing to expose profiles", "addr", addr)
+		} else {
+			go func() {
+				slog.Info("pprof listening", "addr", addr)
+				if err := http.ListenAndServe(addr, nil); err != nil && err != http.ErrServerClosed {
+					slog.Error("pprof listen", "err", err)
+				}
+			}()
+		}
+	}
+
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		// WriteTimeout covers the slowest response path: one agent turn
-		// (adkrunner.TurnTimeout) plus slack to flush the reply. The
-		// turn has its own deadline and maps overruns to 504, so this
-		// is strictly a backstop, derived from the same constant.
-		WriteTimeout: adkrunner.TurnTimeout + 10*time.Second,
-		IdleTimeout:  120 * time.Second,
+		// WriteTimeout covers the slowest response path. An agent turn
+		// (adkrunner.TurnTimeout) fits with slack; the deferred report
+		// worker is the real bound: pg_cron posts with a 150s budget and
+		// Build runs synchronously for up to 150s. At 90s the server
+		// killed every large report mid-flight and pg_net retried it.
+		// 160s is the worker budget plus flush slack.
+		WriteTimeout: 160 * time.Second,
+		IdleTimeout:  60 * time.Second,
 		// 16KB rejects junk headers early; the largest legitimate
 		// header here is a session token. ErrorLog routes net/http
 		// internal errors through slog instead of the stdlib logger,
@@ -438,7 +594,8 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
-		slog.Info("listening", "addr", srv.Addr, "env", cfg.Env, "model", cfg.LLMModel)
+		slog.Info("listening", "addr", srv.Addr, "env", cfg.Env, "model", cfg.LLMModel,
+			"boot_ms", time.Since(bootStart).Milliseconds())
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("listen", "err", err)
 			os.Exit(1)
@@ -460,27 +617,34 @@ func main() {
 }
 
 // reconcileQuarantine syncs the in-memory registry with the durable
-// tenant_quarantine table (both directions, admin pool):
+// tenant_quarantine table through one runtime-pool RPC (migration 091):
 //   - rows fenced at this boot are written, so the Supabase driver honors
 //     them and a restart does not silently unfence;
-//   - rows already present (previous instance, or fenced by hand) are
-//     loaded into this process's registry.
+//   - stale boot/reload-derived rows are deleted when the current manifest
+//     and entitlement are healthy, so a fixed tenant is not fenced forever;
+//   - all remaining rows (operator fences, other processes) are loaded into
+//     this process's registry.
 //
-// A boot failure here is fatal: silent divergence between the registry
-// and the table would fence tenants for one driver but not the other.
-func reconcileQuarantine(ctx context.Context, adminPool *pgxpool.Pool, badTenants map[string]string) {
-	for slug, reason := range badTenants {
-		if _, err := adminPool.Exec(ctx,
-			`INSERT INTO tenant_quarantine (tenant_id, reason) VALUES ($1, $2)
-			 ON CONFLICT (tenant_id) DO UPDATE SET reason = EXCLUDED.reason, quarantined_at = now()`,
-			slug, "boot: "+reason); err != nil {
-			slog.Error("quarantine persist failed", "tenant", slug, "err", err)
-			os.Exit(1)
-		}
+// A boot failure here is fatal: silent divergence between the registry and
+// the table would fence tenants for one driver but not the other.
+//
+// Using the runtime pool means a serverless cold start never opens the
+// direct-5432 admin pool just to reconcile fences; that pool stays lazy
+// unless an admin request or a long-lived-host worker actually needs it.
+func reconcileQuarantine(ctx context.Context, pool *pgxpool.Pool, fences map[string]string) {
+	if fences == nil {
+		fences = map[string]string{}
 	}
-	rows, err := adminPool.Query(ctx, `SELECT tenant_id, reason FROM tenant_quarantine`)
+	payload, err := json.Marshal(fences)
 	if err != nil {
-		slog.Error("quarantine load failed", "err", err)
+		slog.Error("quarantine payload marshal failed", "err", err)
+		os.Exit(1)
+	}
+	rows, err := pool.Query(ctx,
+		`SELECT tenant_id, reason FROM private.sync_tenant_quarantine($1::jsonb)`,
+		string(payload))
+	if err != nil {
+		slog.Error("quarantine sync failed", "err", err)
 		os.Exit(1)
 	}
 	defer rows.Close()
@@ -490,8 +654,8 @@ func reconcileQuarantine(ctx context.Context, adminPool *pgxpool.Pool, badTenant
 			slog.Error("quarantine scan failed", "err", err)
 			os.Exit(1)
 		}
-		if _, have := badTenants[slug]; !have {
-			slog.Warn("tenant quarantined by previous state", "tenant", slug, "reason", reason)
+		if _, have := fences[slug]; !have {
+			slog.Warn("tenant quarantined by previous state or operator", "tenant", slug, "reason", reason)
 		}
 		tenanthealth.Quarantine(slug, reason)
 	}
@@ -508,7 +672,7 @@ func healthcheck() int {
 	if port == "" {
 		port = "8080"
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := httpx.NewClient(5 * time.Second)
 	resp, err := client.Get("http://127.0.0.1:" + port + "/healthz")
 	if err != nil {
 		return 1

@@ -114,7 +114,11 @@ Add separate entries instead.
 | `ENV` | `staging` |
 | `ALLOW_REMOTE_DB` | `true` |
 | `DATABASE_URL` | staging `app_runtime` pooler, port `6543`, `?pgbouncer=true` |
-| `DATABASE_ADMIN_URL` | staging `postgres` direct, port `5432` |
+| `PLATFORM_DATABASE_URL` | staging `platform_admin` pooler, port `6543` |
+| `AGENCY_DATABASE_URL` | staging `agency_runtime` pooler, port `6543` |
+| `AUTH_DATABASE_URL` | staging `auth_runtime` pooler, port `6543` |
+| `DATABASE_ADMIN_URL` | unset from Preview; migration CLI only |
+| `TRUSTED_PROXY_MODE` | `overwrite` (or `append` for an appending proxy) |
 | `EXPECTED_DB_REF` | staging Supabase project ref (blocks a copied production DSN) |
 | `DB_USE_SIMPLE_PROTOCOL` | `true` |
 | `DB_POOL_MIN` / `DB_POOL_MAX` | `0` / `2` |
@@ -139,10 +143,9 @@ The client plane is a full rehearsal: separate database, Redis, migrations,
 Centrum project routes, and agent calls. The agency plane is enabled by the staging-only `JWT_SECRET`; seed a
 staging `users` row before testing `/api/v1/auth/*`, the portal, or admin
 screens. `/api/v1/auth/config` should report `signupEnabled:false`.
-Without `RESEND_API_KEY`, OTP/signup codes are logged to the staging
-function logs instead of emailed; that is acceptable for staging, not for
-production. Google login and Supabase Storage stay disabled unless their
-staging-scoped values are added.
+Without `RESEND_API_KEY`, staging OTP/signup delivery fails closed; codes are
+never logged outside development. Google login and Supabase Storage stay
+disabled unless their staging-scoped values are added.
 
 Use a separate LLM key or a hard provider-side budget for staging. The
 runbook permits sharing the provider key, but nothing in the app enforces a
@@ -163,8 +166,9 @@ runtime role verified
 origins loaded
 ```
 
-`runtime role verified` only runs when `ENV=production`; on staging it is
-expected to be absent. The database check is `/healthz` and a tenant read.
+`runtime role verified` runs for staging and production and must list the
+exact `app_runtime`, `platform_admin`, `agency_runtime`, and `auth_runtime`
+roles. The database check is `/healthz` and a tenant read.
 
 ## 6. Rehearse releases
 

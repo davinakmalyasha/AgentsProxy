@@ -42,10 +42,11 @@ func TestNotifyDrivers_PublicExecuteClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// app_runtime must be denied on every notify driver + probe. pgx
+	// The Go tickers execute the claim/ack drivers through app_runtime
+	// (migration 101). The read-only due probes remain Edge-only. pgx
 	// surfaces 42501 lazily, so iterate before checking rows.Err(). The
-	// statements are side-effect-safe if a denial ever regresses: notify
-	// jobs are empty here and the id arguments match nothing.
+	// statements are side-effect-safe: notify jobs are empty and the id
+	// arguments match nothing.
 	runtimePool, err := NewPool(ctx, toRuntimeDSN(dsn))
 	if err != nil {
 		t.Fatal(err)
@@ -55,6 +56,19 @@ func TestNotifyDrivers_PublicExecuteClosed(t *testing.T) {
 		`SELECT count(*) FROM private.claim_notifications(1, interval '1 minute')`,
 		`SELECT private.delete_notification(1)`,
 		`SELECT private.archive_notification(1)`,
+	} {
+		rows, qerr := runtimePool.Query(ctx, stmt)
+		if qerr == nil {
+			for rows.Next() {
+			}
+			qerr = rows.Err()
+			rows.Close()
+		}
+		if qerr != nil {
+			t.Errorf("app_runtime driver %q should work: %v", stmt, qerr)
+		}
+	}
+	for _, stmt := range []string{
 		`SELECT private.any_notifications_queued()`,
 		`SELECT private.any_reminders_due()`,
 	} {

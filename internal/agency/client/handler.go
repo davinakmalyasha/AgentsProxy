@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -120,7 +120,7 @@ func (h *Handler) viewMilestone(w http.ResponseWriter, r *http.Request) {
 		response.Forbidden(w, "Forbidden")
 		return
 	}
-	if err := h.store.MarkViewed(r.Context(), milestoneID, actor.UserID); err != nil {
+	if err := h.store.MarkViewed(r.Context(), orderID, milestoneID, actor.UserID); err != nil {
 		writeErr(w, h.logger, err)
 		return
 	}
@@ -228,6 +228,19 @@ func (h *Handler) createRequest(w http.ResponseWriter, r *http.Request) {
 	var orderID *string
 	if body.OrderID != nil && strings.TrimSpace(*body.OrderID) != "" {
 		v := strings.TrimSpace(*body.OrderID)
+		if _, err := uuid.Parse(v); err != nil {
+			response.ValidationError(w, "Invalid order", map[string]string{"orderId": "invalid id"})
+			return
+		}
+		allowed, err := h.store.OwnsOrder(r.Context(), actor.UserID, actor.Role, v)
+		if err != nil {
+			writeErr(w, h.logger, err)
+			return
+		}
+		if !allowed {
+			response.Forbidden(w, "Forbidden")
+			return
+		}
 		orderID = &v
 	}
 	row, err := h.store.CreateRequest(r.Context(), actor.UserID, orderID, reqType,
@@ -379,12 +392,8 @@ func pathInt64(w http.ResponseWriter, r *http.Request, name string) (int64, bool
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil || len(raw) == 0 {
-		response.BadRequest(w, "Request body is required")
-		return false
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		response.BadRequest(w, "Invalid JSON body")
 		return false
 	}

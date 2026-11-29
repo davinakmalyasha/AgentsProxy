@@ -40,12 +40,17 @@ import (
 	_ "github.com/davinakmalyasha/agents-proxy/internal/projectsgen"
 )
 
-const usage = `usage: migrate [apply|status|check|plan] [--json]
+const usage = `usage: migrate [apply|status|check|plan] [--phase all|expand|contract] [--json]
 
   apply   apply platform + project migrations (default)
   status  show applied, pending, drift, and missing migrations
-  check   exit non-zero unless every migration is applied and unchanged
+  check   exit non-zero unless every migration in the phase is applied and unchanged
   plan    show only migrations that apply would still run
+
+Phases:
+  all       apply/check every migration (fresh databases and final verification)
+  expand    apply/check backward-compatible migrations; defer contract migrations (default)
+  contract  apply/check post-deploy contract migrations only
 `
 
 func main() {
@@ -62,6 +67,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	jsonOut := flags.Bool("json", false, "emit machine-readable JSON")
+	phaseRaw := flags.String("phase", "expand", "migration phase: all, expand, or contract")
 	flags.Usage = func() {
 		_, _ = fmt.Fprint(stderr, usage)
 	}
@@ -73,6 +79,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if flags.NArg() != 0 {
 		_, _ = fmt.Fprintf(stderr, "migrate: unexpected argument %q\n\n%s", flags.Arg(0), usage)
+		return 2
+	}
+	phase, err := db.ParseMigrationPhase(*phaseRaw)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "migrate: %v\n", err)
 		return 2
 	}
 
@@ -112,7 +123,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if command == "apply" {
-		if err := db.MigrateAll(ctx, pool); err != nil {
+		if err := db.MigrateAllPhase(ctx, pool, phase); err != nil {
 			slog.Error("migrate", "err", err)
 			return 1
 		}
@@ -120,7 +131,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	status, err := db.InspectMigrations(ctx, pool)
+	status, err := db.InspectMigrationsPhase(ctx, pool, phase)
 	if err != nil {
 		slog.Error("inspect migrations", "err", err)
 		return 1
@@ -170,82 +181,44 @@ func projectMetadataIssues(ctx context.Context, pool *pgxpool.Pool) ([]string, e
 		if err := agentconfig.Validate(p, agentconfig.DefaultBudget()); err != nil {
 			issues = append(issues, fmt.Sprintf("project %q: %v", slug, err))
 		}
-		for _, f := range p.Features {
-			if f == "records" {
-				continue
-			}
-			if !features.IsKnownProjectFeature(slug, f) {
-				issues = append(issues, fmt.Sprintf(
-					"project %q: project.json feature %q is not registered in the project registry", slug, f))
-				continue
-			}
-			if !features.ProjectFeatureAllowed(slug, f, p.Vertical) {
-				issues = append(issues, fmt.Sprintf(
-					"project %q: project.json feature %q is not allowed for vertical %q", slug, f, p.Vertical))
-			}
-		}
+	}
+	for slug, err := range features.ValidateProjectDeclarations(projects) {
+		issues = append(issues, fmt.Sprintf("project %q: %v", slug, err))
+	}
+	for _, slug := range features.UnmanifestedProjects(projects, bad) {
+		issues = append(issues, fmt.Sprintf(
+			"project %q has compiled features but no projects/%s/project.json", slug, slug))
 	}
 
-	rows, err := pool.Query(ctx,
-		`SELECT tenant_id, db_schema, vertical, features FROM public.clients`)
+	clients, err := features.LoadClientEntitlements(ctx, pool)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var tenant, schema, vertical string
-		var feats []string
-		if err := rows.Scan(&tenant, &schema, &vertical, &feats); err != nil {
-			return nil, err
-		}
-		p, ok := projects[tenant]
+	for _, c := range clients {
+		p, ok := projects[c.TenantID]
 		if !ok {
 			// A client without a folder is a platform tenant (or the
 			// undeclared-schema issue db already reports). Platform
 			// tenants may only enable global features allowed for their
-			// vertical.
-			for _, f := range feats {
-				if !features.IsKnownFeature(f) || !features.AllowedForVertical(f, vertical) {
-					issues = append(issues, fmt.Sprintf(
-						"client %q: feature %q is not allowed for vertical %q", tenant, f, vertical))
-				}
+			// vertical, and may legitimately have an empty set.
+			for _, issue := range features.ValidateClientEntitlement(c, nil) {
+				issues = append(issues, fmt.Sprintf("client %q: %s", c.TenantID, issue))
 			}
 			continue
 		}
-		if p.Schema != schema {
+		if p.Schema != c.DBSchema {
 			// db.InspectMigrations reports the schema mismatch with the
 			// project ledger context; do not duplicate it.
 			continue
 		}
-		if p.Vertical != vertical {
-			issues = append(issues, fmt.Sprintf(
-				"project %q: clients.vertical is %q but project.json declares %q",
-				tenant, vertical, p.Vertical))
+		// An empty entitlement is almost always an un-migrated row: every
+		// gated feature is denied, including public landing reads, while the
+		// always-on records surface still works and hides the problem. The
+		// shared validator also catches unknown, duplicate, or vertical-
+		// mismatched names so boot and migrate check cannot drift.
+		for _, issue := range features.ValidateClientEntitlement(c, p) {
+			issues = append(issues, fmt.Sprintf("project %q: %s", c.TenantID, issue))
 		}
-		// project.json.features is the default for new tenants, not a
-		// minimum entitlement: a tenant may intentionally run a subset.
-		// What must not drift is the meaning of a name that IS present.
-		for _, f := range feats {
-			if features.IsKnownProjectFeature(tenant, f) {
-				if !features.ProjectFeatureAllowed(tenant, f, vertical) {
-					issues = append(issues, fmt.Sprintf(
-						"project %q: project feature %q is not allowed for vertical %q", tenant, f, vertical))
-				}
-				continue
-			}
-			if features.IsKnownFeature(f) {
-				if !features.AllowedForVertical(f, vertical) {
-					issues = append(issues, fmt.Sprintf(
-						"project %q: feature %q is not allowed for vertical %q", tenant, f, vertical))
-				}
-				continue
-			}
-			issues = append(issues, fmt.Sprintf(
-				"project %q: clients.features contains unknown feature %q", tenant, f))
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	sort.Strings(issues)
 	return issues, nil
@@ -268,14 +241,18 @@ func printStatus(w io.Writer, s *db.MigrationStatus) {
 	for _, issue := range s.Issues {
 		_, _ = fmt.Fprintf(w, "\nISSUE %s\n", issue)
 	}
-	_, _ = fmt.Fprintf(w, "\nsummary: pending=%d issues=%d\n", s.Pending, len(s.Issues))
+	_, _ = fmt.Fprintf(w, "\nsummary: pending=%d deferred=%d issues=%d\n", s.Pending, len(s.Deferred), len(s.Issues))
 }
 
 func printPlan(w io.Writer, s *db.MigrationStatus) {
 	wrote := false
+	deferred := make(map[string]bool, len(s.Deferred))
+	for _, e := range s.Deferred {
+		deferred[e.Version] = true
+	}
 	printPending := func(prefix string, entries []db.MigrationEntry) {
 		for _, e := range entries {
-			if e.State == db.MigrationApplied {
+			if e.State == db.MigrationApplied || deferred[e.Version] {
 				continue
 			}
 			wrote = true
@@ -283,8 +260,10 @@ func printPlan(w io.Writer, s *db.MigrationStatus) {
 		}
 	}
 	printPending("", s.Platform)
-	for _, p := range s.Projects {
-		printPending("project/"+p.Slug+"/", p.Migrations)
+	if s.Phase != db.MigrationPhaseContract {
+		for _, p := range s.Projects {
+			printPending("project/"+p.Slug+"/", p.Migrations)
+		}
 	}
 	if !wrote {
 		_, _ = fmt.Fprintln(w, "no pending migrations")

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/agentconfig"
 )
 
@@ -38,6 +40,14 @@ func testMCPServer(t *testing.T, hits *atomic.Int32, wantAuth string) *httptest.
 		InputSchema: json.RawMessage(`{"type":"object"}`),
 	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "secret"}}}, nil
+	})
+	server.AddTool(&mcp.Tool{
+		Name:        "lookup",
+		Description: "read-only lookup",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "found"}}}, nil
 	})
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +86,42 @@ func TestToolsListsCallsAndFiltersByAllowList(t *testing.T) {
 	out := tool.Run(context.Background(), "acme", json.RawMessage(`{"text":"hi"}`))
 	if out != "echo:hi" {
 		t.Errorf("result=%q", out)
+	}
+}
+
+func TestExternalMCPToolScopesFollowAnnotations(t *testing.T) {
+	srv := testMCPServer(t, nil, "")
+	defer srv.Close()
+	m := NewManagerWithLookup(nil)
+	defer m.Close()
+	servers := []agentconfig.MCPServer{{Name: "echo", URL: srv.URL, Tools: []string{"echo", "lookup"}}}
+	tools := m.Tools(context.Background(), "acme", "owner", servers)
+	if len(tools) != 2 {
+		t.Fatalf("tools=%d, want 2", len(tools))
+	}
+	byName := map[string]Tool{}
+	for _, tool := range tools {
+		byName[tool.Name] = tool
+	}
+	lookup := byName["mcp_echo_lookup"]
+	if lookup.Mutating || len(lookup.Scopes) != 1 || lookup.Scopes[0] != "agent:read" {
+		t.Fatalf("lookup metadata: mutating=%v scopes=%v", lookup.Mutating, lookup.Scopes)
+	}
+	echo := byName["mcp_echo_echo"]
+	if !echo.Mutating || len(echo.Scopes) != 1 || echo.Scopes[0] != "agent:write" {
+		t.Fatalf("echo metadata: mutating=%v scopes=%v", echo.Mutating, echo.Scopes)
+	}
+
+	readCtx := auth.WithActor(context.Background(), auth.Actor{Type: "agent", Scopes: []string{"agent:read"}})
+	if out := lookup.Run(readCtx, "acme", json.RawMessage(`{}`)); out != "found" {
+		t.Fatalf("read lookup=%q", out)
+	}
+	if out := echo.Run(readCtx, "acme", json.RawMessage(`{"text":"blocked"}`)); !strings.Contains(out, "agent:write") {
+		t.Fatalf("write tool with read key=%q, want forbidden", out)
+	}
+	writeCtx := auth.WithActor(context.Background(), auth.Actor{Type: "agent", Scopes: []string{"agent:write"}})
+	if out := echo.Run(writeCtx, "acme", json.RawMessage(`{"text":"ok"}`)); out != "echo:ok" {
+		t.Fatalf("write echo=%q", out)
 	}
 }
 

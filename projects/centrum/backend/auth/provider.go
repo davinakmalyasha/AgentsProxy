@@ -50,8 +50,10 @@ func (p *Provider) Authenticate(ctx context.Context, tenantID, email string) (au
 			return err
 		}
 		return tx.QueryRow(ctx,
-			`SELECT db_schema FROM public.clients WHERE tenant_id = $1`, tenantID).
-			Scan(&c.User.DBSchema)
+			`SELECT id::text, db_schema, vertical, features
+			   FROM private.tenant_lookup($1)`, tenantID).
+			Scan(&c.User.ClientID, &c.User.DBSchema, &c.User.Vertical,
+				&c.User.Features)
 	})
 	if errors.Is(err, pgx.ErrNoRows) ||
 		errors.Is(err, tenantdb.ErrUnknownTenant) ||
@@ -79,8 +81,35 @@ func (p *Provider) Profile(ctx context.Context, tenantID, userID string) (authap
 			return err
 		}
 		return tx.QueryRow(ctx,
-			`SELECT db_schema FROM public.clients WHERE tenant_id = $1`, tenantID).
-			Scan(&u.DBSchema)
+			`SELECT id::text, db_schema, vertical, features
+			   FROM private.tenant_lookup($1)`, tenantID).
+			Scan(&u.ClientID, &u.DBSchema, &u.Vertical, &u.Features)
+	})
+	if errors.Is(err, pgx.ErrNoRows) ||
+		errors.Is(err, tenantdb.ErrUnknownTenant) ||
+		errors.Is(err, tenantdb.ErrInactiveTenant) {
+		return u, authapi.ErrInvalidCredentials
+	}
+	if err != nil {
+		return u, err
+	}
+	u.TenantID = tenantID
+	return u, nil
+}
+
+// ProfileInSchema is the fast path used by the platform session resolver:
+// the session statement already returned the tenant's schema and status, so
+// only the project user row is read. A deactivated/deleted user still
+// invalidates the session immediately.
+func (p *Provider) ProfileInSchema(ctx context.Context, tenantID, userID, schema string) (authapi.User, error) {
+	var u authapi.User
+	err := tenantdb.WithTxSchema(ctx, p.Pool, tenantID, schema, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT id::text, email, role, full_name, COALESCE(phone, '')
+			  FROM sports_users
+			 WHERE id = $1::uuid AND tenant_id = $2 AND is_active`,
+			userID, tenantID,
+		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone)
 	})
 	if errors.Is(err, pgx.ErrNoRows) ||
 		errors.Is(err, tenantdb.ErrUnknownTenant) ||
@@ -115,8 +144,9 @@ func (p *Provider) Register(ctx context.Context, tenantID string, in authapi.Reg
 			return err
 		}
 		return tx.QueryRow(ctx,
-			`SELECT db_schema FROM public.clients WHERE tenant_id = $1`, tenantID).
-			Scan(&u.DBSchema)
+			`SELECT id::text, db_schema, vertical, features
+			   FROM private.tenant_lookup($1)`, tenantID).
+			Scan(&u.ClientID, &u.DBSchema, &u.Vertical, &u.Features)
 	})
 	if isUniqueViolation(err) {
 		return authapi.User{}, authapi.ErrEmailTaken

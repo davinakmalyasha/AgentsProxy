@@ -1,14 +1,27 @@
 # Secrets — never commit
 .env
+.env.*
+!.env.example
+!.env.*.example
 .env.local
 .env.*.local
 .env.test
 .env.staging
 
+# Vercel project link state (project/team ids — not a secret, but never needed)
+.vercel/
+
+# Backups and profiling/bench artifacts
+backups/
+*.pprof
+perf.json
+perf-*.json
+
 # Binaries
 bin/
 *.exe
 /tmp/
+/.tmp/
 
 # Logs
 *.log

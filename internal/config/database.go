@@ -21,6 +21,13 @@ func LoadDatabase() (*Config, error) {
 		DatabaseAdminURL: strings.TrimSpace(os.Getenv("DATABASE_ADMIN_URL")),
 		ExpectedDBRef:    strings.TrimSpace(os.Getenv("EXPECTED_DB_REF")),
 	}
+	// Fallback is a local-development convenience only. In staging and
+	// production, silently promoting the runtime DSN to the migration
+	// credential is exactly the privilege mix this guard exists to stop
+	// (app_runtime cannot DDL; postgres as runtime bypasses RLS).
+	if c.DatabaseAdminURL == "" && c.DatabaseURL != "" && env != "development" {
+		return nil, errors.New("DATABASE_ADMIN_URL is required outside development; refusing to reuse DATABASE_URL as the migration credential")
+	}
 	if c.DatabaseAdminURL == "" {
 		c.DatabaseAdminURL = c.DatabaseURL
 	}

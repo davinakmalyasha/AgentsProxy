@@ -27,7 +27,7 @@ func mustGet(t *testing.T, url string) *http.Response {
 }
 
 func TestSecurityHeaders(t *testing.T) {
-	h := SecurityHeaders()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := SecurityHeaders(true)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	srv := httptest.NewServer(h)
@@ -39,7 +39,7 @@ func TestSecurityHeaders(t *testing.T) {
 		"X-Content-Type-Options": "nosniff",
 		"X-Frame-Options":        "DENY",
 		"Referrer-Policy":        "strict-origin-when-cross-origin",
-		"Permissions-Policy":     "camera=(), microphone=(), geolocation=()",
+		"Permissions-Policy":     "camera=(), microphone=(), geolocation=(), display-capture=(), fullscreen=(), web-share=()",
 		"Cache-Control":          "no-store",
 	} {
 		if got := resp.Header.Get(k); got != want {
@@ -103,6 +103,7 @@ func TestCORS_Wildcard(t *testing.T) {
 	defer srv.Close()
 	req, _ := http.NewRequest("OPTIONS", srv.URL, nil)
 	req.Header.Set("Origin", "https://x.test")
+	req.Header.Set("Access-Control-Request-Method", "GET")
 	resp := mustDo(t, req)
 	defer resp.Body.Close()
 	if resp.StatusCode != 204 {
@@ -206,6 +207,12 @@ func TestLogging_RecordsFields(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 201 {
 		t.Errorf("status=%d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Instance-Id") == "" {
+		t.Error("missing X-Instance-Id")
+	}
+	if !strings.HasPrefix(resp.Header.Get("Server-Timing"), "app;dur=") {
+		t.Errorf("missing Server-Timing: %q", resp.Header.Get("Server-Timing"))
 	}
 	if !strings.Contains(buf.String(), `"path":"/"`) {
 		t.Errorf("log missing path: %s", buf.String())

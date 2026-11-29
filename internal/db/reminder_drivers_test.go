@@ -192,30 +192,22 @@ func TestReminderDrivers_AsDeliveryCaller(t *testing.T) {
 		t.Errorf("fail on non-sending row = %q, want NULL", *status)
 	}
 
-	// Least privilege: the runtime role cannot execute the drivers.
-	// NOTE: pgx surfaces server errors lazily — Query itself returns
-	// nil and the 42501 arrives at rows.Err() after iteration. Checking
-	// only the Query error would false-pass this pin.
+	// The Go ticker calls the claim driver through app_runtime. It holds
+	// EXECUTE only; table access still belongs to delivery_worker.
 	runtimePool, err := NewPool(ctx, toRuntimeDSN(dsn))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer runtimePool.Close()
 	rows2, err := runtimePool.Query(ctx, `SELECT j FROM private.claim_due_reminders(1) AS j`)
-	denied := err != nil
 	if err == nil {
-		defer rows2.Close()
 		for rows2.Next() {
 		}
-		if rerr := rows2.Err(); rerr != nil {
-			denied = true
-			err = rerr
-		}
+		err = rows2.Err()
+		rows2.Close()
 	}
-	if !denied {
-		t.Error("claim as app_runtime succeeded, want 42501 denial")
-	} else if !strings.Contains(err.Error(), "42501") && !strings.Contains(err.Error(), "permission denied") {
-		t.Errorf("claim as app_runtime: unexpected error %v (want permission denied)", err)
+	if err != nil {
+		t.Errorf("claim as app_runtime should work through the definer: %v", err)
 	}
 }
 
@@ -237,8 +229,8 @@ func toCallerDSN(dsn string) string {
 
 // TestReminderPushRPCs_AsDeliveryCaller pins migration 059: the Edge
 // driver's RPC-only surface. delivery_caller executes the push helpers
-// and release_reminder but still holds NO table grants; app_runtime
-// executes none of them.
+// and release_reminder but still holds NO table grants; app_runtime now
+// executes the same RPCs for the long-lived Go ticker (migration 101).
 //
 // Covered, through the real functions on a migrated database:
 //   - push_subscriptions_for: tenant+ref scoped, empty ref returns none.
@@ -467,10 +459,10 @@ func TestReminderPushRPCs_AsDeliveryCaller(t *testing.T) {
 		t.Error("release_reminder on non-sending row = true, want false")
 	}
 
-	// Least privilege: app_runtime cannot execute any 059 RPC. pgx
-	// surfaces 42501 lazily, so iterate before checking rows.Err().
-	// The statements are harmless if a denial ever regresses silently:
-	// they match no rows for tenant 'x'.
+	// The Go ticker and push sender execute the 059 RPCs through
+	// app_runtime. Table access still belongs to delivery_worker. pgx
+	// surfaces server errors lazily, so iterate before checking rows.Err().
+	// The statements match no rows for tenant 'x'.
 	runtimePool, err := NewPool(ctx, toRuntimeDSN(dsn))
 	if err != nil {
 		t.Fatal(err)
@@ -483,20 +475,14 @@ func TestReminderPushRPCs_AsDeliveryCaller(t *testing.T) {
 		`SELECT private.release_reminder('00000000-0000-0000-0000-000000000000'::uuid, now())`,
 	} {
 		rows3, qerr := runtimePool.Query(ctx, stmt)
-		denied := qerr != nil
 		if qerr == nil {
 			for rows3.Next() {
 			}
-			if rerr := rows3.Err(); rerr != nil {
-				denied = true
-				qerr = rerr
-			}
+			qerr = rows3.Err()
 			rows3.Close()
 		}
-		if !denied {
-			t.Errorf("app_runtime executed %q, want 42501", stmt)
-		} else if !strings.Contains(qerr.Error(), "42501") && !strings.Contains(qerr.Error(), "permission denied") {
-			t.Errorf("app_runtime on %q: unexpected error %v (want permission denied)", stmt, qerr)
+		if qerr != nil {
+			t.Errorf("app_runtime driver %q should work through the definer: %v", stmt, qerr)
 		}
 	}
 

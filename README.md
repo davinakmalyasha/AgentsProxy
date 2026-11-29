@@ -54,7 +54,7 @@ supabase/functions/    deliver-notification, deliver-reminders (serverless drive
 | `GET /healthz` | probes | none |
 | `/v1/chat`, `/v1/agent/*` | client sites, widgets | `X-Client-Token` / public (rate-limited) |
 | `/v1/auth/*` | staff login | email+password â†’ `X-Session-Token` |
-| `/v1/reports/*` | xlsx downloads | token-in-URL, 30-min TTL |
+| `/v1/reports/*` | xlsx downloads | one-time 256-bit capability, 10-min ticket TTL |
 | `/v1/{vertical}/*` | platform tenants only | `X-Client-Token` + `RequireFeature` gate |
 | `/v1/p/{slug}/*` | project-scoped runtime | `X-Client-Token` + project gate |
 | `/v1/admin/*` | operator | `Bearer ADMIN_API_KEY` |
@@ -62,7 +62,7 @@ supabase/functions/    deliver-notification, deliver-reminders (serverless drive
 | `POST /api/v1/leads` | WhatsApp/custom inquiry | IP rate-limit |
 | `POST /api/v1/orders` | signed-in web checkout | JWT cookie + idempotency key |
 | `GET/POST /api/v1/auth/*` | agency humans | config/register/login/Google; JWT cookie for `/me`, `/logout` |
-| `/api/v1/client/*` | client portal | cookie `CLIENT,SUPERADMIN,EDITOR` |
+| `/api/v1/client/*` | client portal | cookie `CLIENT,SUPERADMIN` (EDITOR is content-only) |
 | `/api/v1/*` (admin) | back-office | cookie `SUPERADMIN` |
 | `/api/v1/agent/*`, `/api/agent/*`, `/mcp` | machines | bearer key (`agent` scope) |
 
@@ -87,6 +87,7 @@ make run                                    # :8080; RUN_MIGRATIONS=true is loca
 node --env-file=.env scripts/seed-dev.mjs   # tenant "centrum", vertical "sports"
 curl -s http://localhost:8080/healthz
 make test                                   # TEST_* from .env.test; never DATABASE_URL
+make bench                                  # fresh bench DB + pprof/EXPLAIN evidence
 ```
 
 `ENV=development` refuses any database host other than localhost. Staging is
@@ -96,7 +97,10 @@ other previews carry no production secrets.
 
 DB-backed tests read `TEST_DATABASE_URL`, `TEST_DATABASE_ADMIN_URL`, and
 `TEST_REDIS_URL` only. `make test` requires all three to be loopback, and the
-test helpers refuse a remote target even on a direct `go test` run.
+test helpers refuse a remote target even on a direct `go test` run. Each run
+creates a fresh `agents_proxy_test_*` database and drops it on exit; Redis DB
+15 is reserved for tests. `scripts/bench.sh` uses a separate
+`agents_proxy_bench_*` database and Redis DB 14.
 
 ## How one backend serves many frontends
 
@@ -125,3 +129,7 @@ features mount at `/v1/p/<slug>/...` and own their schema.
 Agency: add a handler under `internal/agency/<domain>/` and mount it in
 `internal/agency/router.go`. Run `make test` (or `go test -p 1 ./...`
 against the local test targets) + curl smoke.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE). If you fork or reuse this code, keep the license file and copyright notice.

@@ -3,7 +3,6 @@ package intake
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -56,7 +55,7 @@ func (h *Handler) createLead(w http.ResponseWriter, r *http.Request) {
 		response.Internal(w)
 		return
 	}
-	h.logger.InfoContext(r.Context(), "new lead", "id", lead.ID, "name", lead.Name)
+	h.logger.InfoContext(r.Context(), "new lead", "id", lead.ID)
 	worker.Emit(r.Context(), h.pool, "lead.created", "lead", itoa64(lead.ID), lead)
 	response.Created(w, lead, "Lead received")
 }
@@ -99,16 +98,8 @@ func (h *Handler) createOrder(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		response.BadRequest(w, "Unable to read request body")
-		return false
-	}
-	if len(body) == 0 {
-		response.BadRequest(w, "Request body is required")
-		return false
-	}
-	if err := json.Unmarshal(body, dst); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		response.BadRequest(w, "Invalid JSON body")
 		return false
 	}
