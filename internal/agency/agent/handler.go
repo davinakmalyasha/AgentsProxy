@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -66,8 +65,11 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/articles", h.listArticles)
 	r.Post("/articles", h.createArticle)
 	r.Patch("/articles/{id}", h.updateArticle)
+}
 
-	r.Post("/whatsapp/send", h.whatsappSend)
+// WhatsAppSend is mounted separately with an explicit comms:send guard.
+func (h *Handler) WhatsAppSend(w http.ResponseWriter, r *http.Request) {
+	h.whatsappSend(w, r)
 }
 
 func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
@@ -429,7 +431,7 @@ func (h *Handler) whatsappSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.notifier.SendWhatsApp(r.Context(), req.To, req.Message); err != nil {
-		h.logger.ErrorContext(r.Context(), "whatsapp send failed", "error", err, "to", req.To)
+		h.logger.ErrorContext(r.Context(), "whatsapp send failed", "error", err, "to", maskRecipient(req.To))
 		response.Fail(w, http.StatusBadGateway, "WhatsApp delivery failed", "DELIVERY_FAILED")
 		return
 	}
@@ -439,6 +441,14 @@ func (h *Handler) whatsappSend(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+func maskRecipient(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= 4 {
+		return "***"
+	}
+	return "***" + s[len(s)-4:]
+}
 
 func pagination(r *http.Request) (limit, offset int) {
 	limit = 50
@@ -470,16 +480,10 @@ func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-	if err != nil {
-		response.BadRequest(w, "Unable to read request body")
-		return false
-	}
-	if len(body) == 0 {
-		response.BadRequest(w, "Request body is required")
-		return false
-	}
-	if err := json.Unmarshal(body, dst); err != nil {
+	// MaxBytesReader fails closed on overflow; LimitReader truncated
+	// silently and could unmarshal a valid prefix of an oversized body.
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
 		response.BadRequest(w, "Invalid JSON body")
 		return false
 	}
@@ -497,7 +501,10 @@ func writeStoreError(w http.ResponseWriter, logger *slog.Logger, err error) {
 			response.ValidationError(w, "Related resource does not exist", map[string]string{"reference": "invalid"})
 			return
 		case pgerrcode.CheckViolation, pgerrcode.InvalidTextRepresentation, pgerrcode.NotNullViolation:
-			response.ValidationError(w, "Invalid value", map[string]string{"value": pgErr.Message})
+			// Never echo pgErr.Message: it names columns, constraints and
+			// the failing value, which is schema disclosure.
+			logger.Warn("agent validation rejected", "code", pgErr.Code, "constraint", pgErr.ConstraintName)
+			response.ValidationError(w, "Invalid value", map[string]string{"value": "invalid"})
 			return
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
@@ -30,6 +31,14 @@ func New(logger *slog.Logger, agencyWhatsapp string) *Service {
 	return &Service{logger: logger, agencyWhatsapp: agencyWhatsapp, client: httpx.NewClient(15 * time.Second)}
 }
 
+func maskRecipient(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= 4 {
+		return "***"
+	}
+	return "***" + s[len(s)-4:]
+}
+
 // WithResend enables real email delivery via Resend. Without it SendEmail
 // stays log-only (dev); callers needing delivery must fail closed.
 func (s *Service) WithResend(apiKey, from string) *Service {
@@ -47,8 +56,8 @@ func (s *Service) SendWhatsApp(ctx context.Context, to, message string) error {
 	// A provider adapter (Meta Cloud API, Fonnte, Wablast) implements the same
 	// call without changing the API contract.
 	s.logger.InfoContext(ctx, "whatsapp outbox",
-		"to", to,
-		"agency_whatsapp", s.agencyWhatsapp,
+		"to", maskRecipient(to),
+		"agency_whatsapp", maskRecipient(s.agencyWhatsapp),
 		"message_len", len(message),
 	)
 	return nil
@@ -57,7 +66,7 @@ func (s *Service) SendWhatsApp(ctx context.Context, to, message string) error {
 // SendEmail delivers via Resend, or logs when unconfigured (dev).
 func (s *Service) SendEmail(ctx context.Context, to, subject, html string) error {
 	if !s.ResendConfigured() {
-		s.logger.InfoContext(ctx, "email outbox (unconfigured)", "to", to, "subject", subject)
+		s.logger.InfoContext(ctx, "email outbox (unconfigured)", "to", maskRecipient(to), "subject_len", len(subject))
 		return nil
 	}
 	body, _ := json.Marshal(map[string]any{"from": s.resendFrom, "to": []string{to}, "subject": subject, "html": html})
@@ -73,8 +82,8 @@ func (s *Service) SendEmail(ctx context.Context, to, subject, html string) error
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("resend: status %d: %s", resp.StatusCode, string(b))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("resend: status %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -107,12 +116,13 @@ func (t *Telegram) Post(ctx context.Context, message string) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return err
+		// The URL contains the bot token; never return the *url.Error.
+		return fmt.Errorf("telegram: request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("telegram: status %d: %s", resp.StatusCode, string(b))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("telegram: status %d", resp.StatusCode)
 	}
 	return nil
 }

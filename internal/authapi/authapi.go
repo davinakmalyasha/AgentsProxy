@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +27,9 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
+	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
 // Auth is the platform staff-auth handler. Providers are constructed from the
@@ -38,7 +41,12 @@ import (
 // the next request, not after a TTL. The session directory lookup plus one
 // project profile read is the price of that guarantee.
 type Auth struct {
-	Pool      *pgxpool.Pool
+	// Pool is the tenant/business runtime pool used by project Providers.
+	Pool *pgxpool.Pool
+	// AuthPool is the dedicated auth_runtime pool used for sessions, MFA,
+	// enrollment capabilities, and auth audit writes. It must never be the
+	// app_runtime pool in production. Nil falls back to Pool for local tests.
+	AuthPool  *pgxpool.Pool
 	RDB       *redis.Client
 	Providers map[string]Provider
 
@@ -52,6 +60,9 @@ type Auth struct {
 	LoginLockoutFailures int
 	// LoginLockout is the sliding failure window and lockout duration.
 	LoginLockout time.Duration
+
+	mfaKey          []byte
+	requireOwnerMFA bool
 }
 
 const (
@@ -63,9 +74,17 @@ const (
 // New builds the handler and one provider per registered project. A nil
 // Redis client disables the login limiter (tests and local shells); the
 // server always passes the real client.
-func New(pool *pgxpool.Pool, rdb *redis.Client) *Auth {
+//
+// authPool is optional for source compatibility with local/test callers. The
+// server must pass its dedicated auth_runtime pool as the third argument.
+func New(pool *pgxpool.Pool, rdb *redis.Client, authPool ...*pgxpool.Pool) *Auth {
+	var authDB *pgxpool.Pool
+	if len(authPool) > 0 {
+		authDB = authPool[0]
+	}
 	return &Auth{
 		Pool:                 pool,
+		AuthPool:             authDB,
 		RDB:                  rdb,
 		Providers:            newProviders(pool),
 		LoginRatePerMinute:   defaultLoginRatePerMinute,
@@ -74,14 +93,32 @@ func New(pool *pgxpool.Pool, rdb *redis.Client) *Auth {
 	}
 }
 
+// authDB returns the isolated authentication pool. The fallback keeps tests
+// and local shells usable; production wiring must provide AuthPool.
+func (a *Auth) authDB() *pgxpool.Pool {
+	if a != nil && a.AuthPool != nil {
+		return a.AuthPool
+	}
+	if a != nil {
+		return a.Pool
+	}
+	return nil
+}
+
 // Routes returns the /v1/auth chi router (mounted under /v1/auth by
 // api/router.go).
 func (a *Auth) Routes() http.Handler {
 	r := chi.NewRouter()
 	r.Post("/login", a.login)
+	r.Post("/login/mfa", a.loginMFA)
 	r.Post("/logout", a.logout)
 	r.Get("/me", a.me)
 	r.Post("/register", a.register)
+	r.Get("/mfa/status", a.mfaStatus)
+	r.Post("/mfa/enroll", a.mfaEnroll)
+	r.Post("/mfa/verify", a.mfaVerifyEnrollment)
+	r.Post("/mfa/recovery-codes", a.mfaRecoveryCodes)
+	r.Post("/mfa/disable", a.mfaDisable)
 	return r
 }
 
@@ -103,16 +140,48 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "tenant_id, email, password required")
 		return
 	}
-
-	// Per-account throttle and lockout before any password work. The key is
-	// a hash of tenant+email, so Redis never holds a raw address.
-	subject := loginSubject(req.TenantID, req.Email)
-	if retry, locked := a.loginLocked(r.Context(), subject); locked {
-		w.Header().Set("Retry-After", strconv.Itoa(retry))
-		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
+	// Grammar and length bounds before any Redis key is built: the
+	// subject hash was previously derived from unbounded caller input,
+	// which let an attacker mint an unlimited number of limiter keys.
+	if !tenantRefRe.MatchString(req.TenantID) {
+		writeErr(w, http.StatusBadRequest, "invalid tenant_id")
 		return
 	}
+	if len(req.Email) > 254 {
+		writeErr(w, http.StatusBadRequest, "invalid email")
+		return
+	}
+	// bcrypt ignores bytes past 72. Registration rejects that length;
+	// login must not silently accept a truncated credential either.
+	if len(req.Password) > 72 {
+		verifyDummyPassword(req.Password)
+		a.recordLoginFailure(r.Context(), loginSubject(req.TenantID, req.Email))
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
+		writeErr(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+
+	// Per-account throttle and lockout. The key is a hash of tenant+email,
+	// so Redis never holds a raw address. The lockout is evaluated again
+	// after the password check: a correct password must still work, or an
+	// attacker who knows an email can permanently deny the owner by
+	// sending five bad passwords every window.
+	subject := loginSubject(req.TenantID, req.Email)
+	lockRetry, locked := a.loginLocked(r.Context(), subject)
+	lockedFailure := func() bool {
+		if !locked {
+			return false
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "locked")
+		if lockRetry < 1 {
+			lockRetry = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(lockRetry))
+		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
+		return true
+	}
 	if retry, limited := a.loginRateLimited(r.Context(), subject); limited {
+		a.auditLogin(r, req.TenantID, req.Email, "rate_limited")
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
 		return
@@ -125,6 +194,10 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		// identical to a real account with a wrong password.
 		verifyDummyPassword(req.Password)
 		a.recordLoginFailure(r.Context(), subject)
+		if lockedFailure() {
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -132,6 +205,10 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, ErrInvalidCredentials) {
 		verifyDummyPassword(req.Password)
 		a.recordLoginFailure(r.Context(), subject)
+		if lockedFailure() {
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -140,8 +217,15 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	if !creds.Active || !VerifyPassword(creds.PasswordHash, req.Password) {
+	// Always run the bcrypt comparison, even for an inactive account, so a
+	// deactivated user is not a timing oracle.
+	passwordOK := VerifyPassword(creds.PasswordHash, req.Password)
+	if !creds.Active || !passwordOK {
 		a.recordLoginFailure(r.Context(), subject)
+		if lockedFailure() {
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "invalid")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
@@ -149,28 +233,55 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 	// write. A later token/DB error is not a password failure.
 	a.clearLoginFailures(r.Context(), subject)
 
-	raw, tokenHash, err := GenerateSessionToken()
+	rec, _, err := a.loadMFA(r.Context(), req.TenantID, creds.User.ID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "token gen")
+		writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
 		return
 	}
-	// The platform session directory has no project knowledge. The provider
-	// has just verified the user/password pair for this tenant; the definer
-	// writes the session row and validates that the tenant is active.
-	var sessionID *string
-	if err := a.Pool.QueryRow(r.Context(),
-		`SELECT private.staff_session_create($1, $2::uuid, $3, now() + $4::interval)::text`,
-		req.TenantID, creds.User.ID, tokenHash, SessionTTL.String(),
-	).Scan(&sessionID); err != nil {
+	if rec.Enabled {
+		challenge, err := a.createMFAChallenge(r.Context(), req.TenantID, creds.User.ID, creds.User.Email)
+		if err != nil {
+			slog.Error("mfa challenge create", "tenant", req.TenantID, "err", err)
+			writeErr(w, http.StatusServiceUnavailable, "MFA challenge unavailable")
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "mfa_required")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mfaRequired": true,
+			"mfaToken":    challenge,
+			"expires_in":  int(mfaChallengeTTL.Seconds()),
+		})
+		return
+	}
+	if a.requireOwnerMFA && creds.User.Role == clientctx.RoleOwner {
+		capability, err := a.issueMFAEnrollmentCapability(r.Context(), req.TenantID, creds.User.ID, mfaPurposeEnroll)
+		if err != nil {
+			slog.Error("mfa enrollment capability create", "tenant", req.TenantID, "err", err)
+			writeErr(w, http.StatusServiceUnavailable, "MFA enrollment unavailable")
+			return
+		}
+		a.auditLogin(r, req.TenantID, req.Email, "mfa_enrollment_required")
+		// Password verification authorizes bootstrap, but never a full staff
+		// session. The opaque capability is short-lived and single-use.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"mfaEnrollmentRequired": true,
+			"enrollmentToken":       capability,
+			"expires_in":            int(mfaEnrollmentTTL.Seconds()),
+		})
+		return
+	}
+	raw, active, err := a.createStaffSession(r.Context(), req.TenantID, creds.User.ID)
+	if err != nil {
 		slog.Error("login session insert", "tenant", req.TenantID, "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	if sessionID == nil {
-		// The tenant paused between the password check and here.
+	if !active {
+		a.auditLogin(r, req.TenantID, req.Email, "inactive")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
+	a.auditLogin(r, req.TenantID, req.Email, "success")
 
 	u := creds.User
 	u.TenantID = req.TenantID
@@ -178,6 +289,29 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) {
 		"token": raw,
 		"user":  u,
 	})
+}
+
+// createStaffSession is shared by password login and the MFA second step.
+// The definer validates that the tenant is still active.
+func (a *Auth) revokeUserSessions(ctx context.Context, tenantID, userID string) error {
+	_, err := a.authDB().Exec(ctx,
+		`SELECT private.staff_session_revoke_user($1,$2)`, tenantID, userID)
+	return err
+}
+
+func (a *Auth) createStaffSession(ctx context.Context, tenantID, userID string) (string, bool, error) {
+	raw, tokenHash, err := GenerateSessionToken()
+	if err != nil {
+		return "", false, err
+	}
+	var sessionID *string
+	if err := a.authDB().QueryRow(ctx,
+		`SELECT private.staff_session_create($1, $2::uuid, $3, now() + $4::interval)::text`,
+		tenantID, userID, tokenHash, SessionTTL.String(),
+	).Scan(&sessionID); err != nil {
+		return "", false, err
+	}
+	return raw, sessionID != nil, nil
 }
 
 // dummyPasswordHash keeps unknown-tenant and unknown-email login responses
@@ -197,11 +331,46 @@ func verifyDummyPassword(password string) {
 	}
 }
 
+// tenantRefRe mirrors the provisioned tenant grammar (agentconfig.SlugRe).
+// Kept local because authapi must not import the records feature (it
+// imports authapi), and this is a request-boundary check, not a policy.
+var tenantRefRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
 // loginSubject is the limiter key. Hashing keeps raw emails out of Redis
 // (keys can be inspected operationally) while preserving exact scoping.
 func loginSubject(tenant, email string) string {
 	sum := sha256.Sum256([]byte(tenant + "\x00" + email))
 	return hex.EncodeToString(sum[:])
+}
+
+// auditLogin appends a durable login outcome. Redis keeps a 15-minute
+// failure window; this table answers the after-the-fact question ("who
+// guessed passwords against this account last week") that the window
+// cannot. It stores the same hashed subject as the limiter, never the
+// raw address. Best-effort: an audit outage must not block sign-in.
+func (a *Auth) auditLogin(r *http.Request, tenant, email, result string) {
+	a.auditAuth(r, tenant, email, "login", result)
+}
+
+// auditAuth records password, MFA, recovery, and step-up outcomes on the
+// isolated auth pool. event is platform vocabulary; result is bounded by
+// migration 109.
+func (a *Auth) auditAuth(r *http.Request, tenant, email, event, result string) {
+	pool := a.authDB()
+	if pool == nil {
+		return
+	}
+	rid, _ := r.Context().Value(middleware.CtxRequestID).(string)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+	defer cancel()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO public.auth_audit_log
+		   (tenant_id, subject_hash, event, result, remote_addr, request_id)
+		 VALUES ($1, $2, $3, $4, $5, $6)`,
+		tenant, loginSubject(tenant, email), event, result,
+		requestip.ClientIP(r), rid); err != nil {
+		slog.Warn("auth audit insert failed", "tenant", tenant, "event", event, "result", result, "err", err)
+	}
 }
 
 func (a *Auth) loginPolicy() (rate, failures int, lockout time.Duration) {
@@ -266,7 +435,17 @@ func (a *Auth) loginRateLimited(ctx context.Context, subject string) (int, bool)
 	key := fmt.Sprintf("auth:login:rate:%s:%s", subject, now.Format("200601021504"))
 	n, err := redisx.IncrExpireRun(ctx, a.RDB, key, 65*time.Second)
 	if err != nil {
-		slog.Warn("login rate check, failing open", "err", err)
+		// Redis lost: fall back to a per-process bucket with the same
+		// per-account limit. Perfect cross-instance accuracy is not
+		// possible here, but unlimited guessing is not acceptable.
+		slog.Warn("login rate check, using process-local bucket", "err", err)
+		if !middleware.AllowLocal("auth-login", subject, rate) {
+			retry := 60 - now.Second()
+			if retry < 1 {
+				retry = 60
+			}
+			return retry, true
+		}
 		return 0, false
 	}
 	if int(n) > rate {
@@ -308,9 +487,14 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) {
 	tok := sessionToken(r)
 	if tok != "" {
 		// Definer function, not a direct DELETE: the runtime role has no
-		// direct DML on public.staff_sessions.
-		_, _ = a.Pool.Exec(r.Context(),
-			`SELECT private.delete_session($1)`, HashToken(tok))
+		// direct DML on public.staff_sessions. Do not claim success if
+		// revocation failed: a stolen token would still be valid.
+		if _, err := a.authDB().Exec(r.Context(),
+			`SELECT private.delete_session($1)`, HashToken(tok)); err != nil {
+			slog.Error("logout session delete", "err", err)
+			writeErr(w, http.StatusInternalServerError, "internal")
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
@@ -348,6 +532,16 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "owner only")
 		return
 	}
+	recent, err := a.sessionRecent(r.Context(), sess)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "authentication unavailable")
+		return
+	}
+	if !recent {
+		a.auditLogin(r, u.TenantID, u.Email, "step_up_required")
+		writeErr(w, http.StatusUnauthorized, "recent authentication required")
+		return
+	}
 
 	var req struct {
 		Email    string `json:"email"`
@@ -355,6 +549,7 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 		FullName string `json:"full_name"`
 		Phone    string `json:"phone"`
 		Role     string `json:"role"` // pegawai (default) | owner
+		Code     string `json:"code"` // required when the owner has MFA enabled
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -362,12 +557,18 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	req.FullName = strings.TrimSpace(req.FullName)
-	if !strings.Contains(req.Email, "@") {
+	if !strings.Contains(req.Email, "@") || len(req.Email) > 254 {
 		writeErr(w, http.StatusBadRequest, "email invalid")
 		return
 	}
 	if len(req.Password) < 8 {
 		writeErr(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	// bcrypt silently ignores bytes past 72. Reject instead of accepting
+	// two different long passwords that unlock the same account.
+	if len(req.Password) > 72 {
+		writeErr(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		return
 	}
 	newRole := req.Role
@@ -377,6 +578,27 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 	if newRole != clientctx.RoleOwner && newRole != clientctx.RoleStaff {
 		writeErr(w, http.StatusBadRequest, "role must be owner or pegawai")
 		return
+	}
+	rec, _, err := a.loadMFA(r.Context(), u.TenantID, u.ID)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
+		return
+	}
+	if rec.Enabled {
+		if strings.TrimSpace(req.Code) == "" {
+			a.auditLogin(r, u.TenantID, u.Email, "step_up_required")
+			writeErr(w, http.StatusUnauthorized, "MFA step-up required")
+			return
+		}
+		ok, err := a.verifyMFACode(r.Context(), u.TenantID, u.ID, req.Code)
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
+			return
+		}
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "invalid MFA code")
+			return
+		}
 	}
 	hash, err := HashPassword(req.Password)
 	if err != nil {

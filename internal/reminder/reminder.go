@@ -16,17 +16,23 @@
 // flipping status to 'sending' and stamping claimed_at; drivers only
 // read status='pending', so the other driver can never see a claimed
 // row. private.reap_stale_claims() hands back rows orphaned by a crash.
-// See migrations 030_reminder_claim.sql and 031_delivery_roles.sql.
+// The claim/complete RPCs are owned by delivery_worker and granted to
+// app_runtime, so this scheduler no longer needs the admin pool.
+// See migrations 030_reminder_claim.sql, 031_delivery_roles.sql and
+// 101_least_privilege_roles.sql.
 //
 // DONE: Phase 5 (reminders) / STANDARDS A, E
 package reminder
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -69,20 +75,25 @@ func (s *Scheduler) Stop() {
 func (s *Scheduler) loop() {
 	ticker := time.NewTicker(s.Every)
 	defer ticker.Stop()
-	s.Tick() // fire once immediately
+	safe.Run("reminder.tick", s.Tick) // fire once immediately
 	for {
 		select {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			s.Tick()
+			safe.Run("reminder.tick", s.Tick)
 		}
 	}
 }
 
 type dueReminder struct {
-	id, tenant, recipient, recipientRef, text string
-	claimedAt                                 time.Time
+	id           string
+	tenant       string
+	recipient    string
+	recipientRef string
+	text         string
+	attempts     int
+	claimedAt    time.Time
 }
 
 // Tick processes one batch of due reminders.
@@ -97,37 +108,12 @@ func (s *Scheduler) Tick() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// CLAIM due, pending reminders. The UPDATE in the same statement
-	// flips status to 'sending' and stamps claimed_at, so the claim is
-	// atomic with the read and the other driver cannot see these rows.
-	// FOR UPDATE SKIP LOCKED keeps two concurrent ticks (or a tick
-	// racing the Supabase driver) from colliding.
-	//
-	// The scheduler is internal infra (not a client endpoint), so it is
-	// constructed with the admin pool: the SELECT must see every
-	// tenant's due rows, which FORCE ROW LEVEL SECURITY would hide for
-	// the runtime role (no tenant GUC). The per-row completion UPDATEs
-	// still scope by claimed_at so a stale send cannot clobber a row
-	// the reaper handed back.
-	//
-	// Claim rows without joining a delivery transport: transport-specific
-	// addressing belongs to the sender, not the claim.
+	// CLAIM due, pending reminders through the delivery_worker definer
+	// (migration 059). The function flips status to 'sending', stamps
+	// claimed_at and skips quarantined tenants in one statement, so the
+	// runtime credential no longer needs BYPASSRLS or table grants.
 	rows, err := s.Pool.Query(ctx,
-		`WITH due AS (
-			SELECT r.id FROM agent_reminders r
-			 WHERE r.status = 'pending' AND r.remind_at <= now()
-			 ORDER BY r.remind_at
-			 LIMIT $1
-			 FOR UPDATE SKIP LOCKED
-		), claimed AS (
-			UPDATE agent_reminders r
-			   SET status = 'sending', claimed_at = clock_timestamp()
-			  FROM due WHERE r.id = due.id
-			RETURNING r.id, r.tenant_id, r.chat_id, r.recipient_ref, r.text, r.attempts,
-			          r.claimed_at
-		)
-		SELECT c.id::text, c.tenant_id, c.chat_id, c.recipient_ref, c.text, c.claimed_at
-		  FROM claimed c`, 50)
+		`SELECT private.claim_due_reminders($1)::text`, 50)
 	if err != nil {
 		slog.Warn("reminder query", "err", err)
 		return
@@ -135,12 +121,30 @@ func (s *Scheduler) Tick() {
 	defer rows.Close()
 	var batch []dueReminder
 	for rows.Next() {
-		var d dueReminder
-		if err := rows.Scan(&d.id, &d.tenant, &d.recipient, &d.recipientRef, &d.text, &d.claimedAt); err != nil {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
 			slog.Warn("reminder scan", "err", err)
 			return
 		}
-		batch = append(batch, d)
+		var payload struct {
+			ID           string    `json:"id"`
+			TenantID     string    `json:"tenant_id"`
+			ChatID       string    `json:"chat_id"`
+			Text         string    `json:"text"`
+			Attempts     int       `json:"attempts"`
+			RecipientRef string    `json:"recipient_ref"`
+			ClaimedAt    time.Time `json:"claimed_at"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			slog.Warn("reminder payload", "err", err)
+			continue
+		}
+		batch = append(batch, dueReminder{
+			id: payload.ID, tenant: payload.TenantID,
+			recipient: payload.ChatID, recipientRef: payload.RecipientRef,
+			text: payload.Text, attempts: payload.Attempts,
+			claimedAt: payload.ClaimedAt,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		slog.Warn("reminder rows", "err", err)
@@ -167,7 +171,15 @@ func (s *Scheduler) Tick() {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
-				defer func() { <-sem }()
+				// Release the slot even if sendOne panics. Without this
+				// defer, one poison row permanently consumes a slot; eight
+				// of them stall reminders for every tenant.
+				defer func() {
+					<-sem
+					if p := recover(); p != nil {
+						slog.Error("reminder send panic recovered", "id", d.id, "tenant", d.tenant, "panic", p)
+					}
+				}()
 			case <-ctx.Done():
 				return
 			}
@@ -204,24 +216,17 @@ func (s *Scheduler) sendOne(ctx context.Context, d dueReminder) {
 		s.bumpAttempts(ctx, d)
 		return
 	}
-	// Mark sent. Scoped by claimed_at: if the reaper already handed
-	// this row back to another driver, the update matches nothing and we
-	// must NOT report success.
-	//
-	// Single statement, no transaction: this is one PK update, and the
-	// scheduler runs on the admin pool (see Tick), so no tenant GUC is
-	// needed — the explicit tenant_id predicate scopes the row. A
-	// transaction here would cost BEGIN + set_config + COMMIT (3 wasted
-	// round trips) per reminder, 4× the work on the size-3 admin pool.
-	tag, err := s.Pool.Exec(ctx,
-		`UPDATE agent_reminders SET status='sent', claimed_at=NULL
-		  WHERE id=$1::uuid AND tenant_id=$2 AND status='sending' AND claimed_at=$3`,
-		d.id, d.tenant, d.claimedAt)
-	if err != nil {
+	// Mark sent. Scoped by claimed_at inside the definer: if the reaper
+	// already handed this row back to another driver, the function returns
+	// false and we must NOT report success.
+	var ok bool
+	if err := s.Pool.QueryRow(ctx,
+		`SELECT private.complete_reminder_v2($1::uuid, $2, 'sent')`,
+		d.id, d.claimedAt).Scan(&ok); err != nil {
 		slog.Warn("reminder mark sent failed, will retry", "id", d.id, "err", err)
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if !ok {
 		slog.Warn("reminder claim lost before mark sent", "id", d.id)
 	}
 }
@@ -250,31 +255,25 @@ const maxAttempts = 5
 // row must be reset to 'pending' explicitly or it stays invisible to
 // every driver forever.
 func (s *Scheduler) bumpAttempts(ctx context.Context, d dueReminder) {
-	// Single statement (see mark-sent above for why no transaction).
-	tag, err := s.Pool.Exec(ctx,
-		`UPDATE agent_reminders
-		    SET attempts = attempts + 1,
-		        status = CASE WHEN attempts + 1 >= $4 THEN 'dead' ELSE 'pending' END,
-		        claimed_at = NULL
-		  WHERE id=$1::uuid AND tenant_id=$2 AND status='sending' AND claimed_at=$3`,
-		d.id, d.tenant, d.claimedAt, maxAttempts)
-	if err != nil {
+	var ok bool
+	if err := s.Pool.QueryRow(ctx,
+		`SELECT private.bump_reminder($1::uuid, $2, $3)`,
+		d.id, d.claimedAt, maxAttempts).Scan(&ok); err != nil {
 		slog.Warn("reminder bump failed, will retry", "id", d.id, "err", err)
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if !ok {
 		slog.Warn("reminder claim lost before bump", "id", d.id)
 	}
 }
 
 // releaseClaim hands a claimed row back to pending without touching
 // attempts. Used for quarantine holds: the row must wait, not retry.
-// Single statement (see mark-sent above for why no transaction).
 func (s *Scheduler) releaseClaim(ctx context.Context, d dueReminder) {
-	if _, err := s.Pool.Exec(ctx,
-		`UPDATE agent_reminders SET status='pending', claimed_at=NULL
-		  WHERE id=$1::uuid AND tenant_id=$2 AND status='sending' AND claimed_at=$3`,
-		d.id, d.tenant, d.claimedAt); err != nil {
+	var ok bool
+	if err := s.Pool.QueryRow(ctx,
+		`SELECT private.release_reminder($1::uuid, $2)`,
+		d.id, d.claimedAt).Scan(&ok); err != nil {
 		slog.Warn("reminder release failed, reaper will recover", "id", d.id, "err", err)
 	}
 }
@@ -282,16 +281,14 @@ func (s *Scheduler) releaseClaim(ctx context.Context, d dueReminder) {
 func (s *Scheduler) markDead(ctx context.Context, d dueReminder, reason string) {
 	// Dead-lettering is permanent data loss signal: it pages.
 	slog.Error("reminder dead-lettered", "id", d.id, "reason", reason)
-	// Single statement (see mark-sent above for why no transaction).
-	tag, err := s.Pool.Exec(ctx,
-		`UPDATE agent_reminders SET status='dead', claimed_at=NULL
-		  WHERE id=$1::uuid AND tenant_id=$2 AND status='sending' AND claimed_at=$3`,
-		d.id, d.tenant, d.claimedAt)
-	if err != nil {
+	var ok bool
+	if err := s.Pool.QueryRow(ctx,
+		`SELECT private.complete_reminder_v2($1::uuid, $2, 'dead')`,
+		d.id, d.claimedAt).Scan(&ok); err != nil {
 		slog.Error("reminder dead-letter write failed", "id", d.id, "err", err)
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if !ok {
 		slog.Warn("reminder claim lost before dead-letter", "id", d.id)
 	}
 }

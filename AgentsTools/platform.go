@@ -24,7 +24,7 @@ func init() {
 				}
 				var name, vertical, status string
 				err := pool.QueryRow(ctx,
-					`SELECT name, vertical, status FROM clients WHERE tenant_id = $1`,
+					`SELECT name, vertical, status FROM private.tenant_lookup($1)`,
 					tenantID).Scan(&name, &vertical, &status)
 				if err != nil {
 					return fmt.Sprintf(`{"error":%q}`, "tenant not found")

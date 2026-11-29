@@ -48,13 +48,16 @@ device test catches crypto bugs.
    ```
 
    `--use-api` bundles server-side (no Docker). Keep `verify_jwt=false`:
-   the claim protocol, not the URL, is the security boundary.
+   the publicly routable URL is protected by the shared Bearer token, and
+   the atomic claim protocol remains the second boundary.
 
 4. Edge secrets:
 
    ```bash
+   # Generate once with: openssl rand -hex 32
    supabase secrets set \
      DELIVERY_DATABASE_URL='postgresql://delivery_caller.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require' \
+     DELIVERY_AUTH_TOKEN='<the same 64-character random token stored in Vault>' \
      VAPID_PUBLIC_KEY='<raw 65-byte b64url>' \
      VAPID_PRIVATE_KEY='<raw 32-byte b64url>' \
      VAPID_SUBJECT='mailto:ops@example.com'
@@ -62,6 +65,11 @@ device test catches crypto bugs.
 
    - Session-mode pooler (5432), tenant-qualified username
      `delivery_caller.<ref>`.
+   - `DELIVERY_AUTH_TOKEN` is mandatory and must be at least 32 characters.
+     Store the exact same value in Vault as `delivery_auth_token`; the Edge
+     Function denies every request when its environment token is missing or
+     short, and `ops/schedule-reminders.sql` sends no HTTP call unless the
+     Vault URL is HTTPS and the token meets that minimum.
    - VAPID keys: raw uncompressed P-256 public (65 bytes) and raw scalar
      (32 bytes), unpadded base64url. The frontend must ship the **same**
      public key as `NEXT_PUBLIC_VAPID_PUBLIC_KEY`.
@@ -77,7 +85,17 @@ device test catches crypto bugs.
    The role can only `EXECUTE` the delivery RPCs — no table grants, no
    `USAGE` on `public`.
 
-6. Schedules:
+6. Store the scheduler secrets in Vault (out-of-band; never in a migration):
+
+   ```sql
+   select vault.create_secret(
+     'https://<project-ref>.functions.supabase.co/functions/v1',
+     'delivery_functions_url');
+   select vault.create_secret('<same DELIVERY_AUTH_TOKEN>', 'delivery_auth_token');
+   ```
+
+   Rotate both the Edge secret and Vault value together. Then install the
+   schedules:
 
    ```bash
    psql "$DATABASE_ADMIN_URL" -f ops/schedule-reminders.sql
@@ -109,7 +127,10 @@ select tenant_id, user_ref, last_used_at from push_subscriptions;
 ```
 
 With a due reminder: `reminder-tick` rows say `1 row` and
-`net._http_response` shows `200 {"claimed":1,"sent":1,...}`.
+`net._http_response` shows `200 {"claimed":1,"sent":1,...}`. A `401` means
+the Edge `DELIVERY_AUTH_TOKEN` and Vault `delivery_auth_token` differ (or the
+Edge secret is missing/short). With either scheduler secret missing, the
+probe-gated tick returns `0` and makes no Edge request.
 
 Function logs (dashboard) record:
 

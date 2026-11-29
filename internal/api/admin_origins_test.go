@@ -23,6 +23,10 @@ func TestAdmin_OriginsCRUD(t *testing.T) {
 
 	adminReq := func(method, path, token, body string) *http.Response {
 		t.Helper()
+		// This test exercises the origin CRUD contract, not the dedicated
+		// 10/min admin brute-force bucket. Reset the throwaway Redis DB so
+		// the sequence is not throttled by an unrelated security guard.
+		h.redis.FlushDB(ctx)
 		var rdr *bytes.Reader
 		if body != "" {
 			rdr = bytes.NewReader([]byte(body))

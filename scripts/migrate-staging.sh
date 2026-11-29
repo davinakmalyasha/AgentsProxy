@@ -7,12 +7,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ -f .env.staging ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . ./.env.staging
-    set +a
-fi
+# shellcheck source=load-env.sh
+. ./scripts/load-env.sh
+load_env .env.staging
 
 : "${DATABASE_ADMIN_URL:?set DATABASE_ADMIN_URL in .env.staging (staging admin 5432 DSN)}"
 : "${DATABASE_URL:?set DATABASE_URL in .env.staging (staging admin 5432 DSN is fine)}"
@@ -34,4 +31,4 @@ case "$DATABASE_ADMIN_URL" in
 esac
 
 echo "[staging] applying platform + project migrations"
-go run ./cmd/migrate
+go run ./cmd/migrate apply --phase expand

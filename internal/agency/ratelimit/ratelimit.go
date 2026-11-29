@@ -46,11 +46,16 @@ func (l *RateLimiter) Limit(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bucket := time.Now().Unix() / windowSecs
-		key := "rl:agency:" + l.scope + ":" + requestip.ClientIP(r) + ":" + strconv.FormatInt(bucket, 10)
+		key := "rl:agency:" + l.scope + ":" + requestip.RateKey(requestip.ClientIP(r)) + ":" + strconv.FormatInt(bucket, 10)
 		n, err := redisx.IncrExpireRun(r.Context(), l.rdb, key, l.window+time.Second)
 		if err != nil {
-			slog.Warn("agency rate limit redis, failing open", "scope", l.scope, "err", err)
-			next.ServeHTTP(w, r)
+			// Fail closed. These windows are hours (intake 3/hour, login
+			// 5/15min); a process-local minute bucket would silently
+			// widen them by an order of magnitude exactly when abuse is
+			// easiest. A short 503 is the honest outcome.
+			slog.Warn("agency rate limit redis unavailable, denying", "scope", l.scope, "err", err)
+			response.Fail(w, http.StatusServiceUnavailable,
+				"Service temporarily unavailable, please retry", "RATE_LIMIT_UNAVAILABLE")
 			return
 		}
 		if int(n) > l.limit {

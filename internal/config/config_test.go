@@ -199,8 +199,20 @@ func TestLoad_PoolSizesStayPositive(t *testing.T) {
 	t.Setenv("DATABASE_URL", "x")
 	t.Setenv("LLM_API_KEY", "x")
 	t.Setenv("ADMIN_API_KEY", "x")
+
+	// A zero/negative pool size is a configuration bug, not a request
+	// for the default: a silent fallback made a typo look healthy.
 	t.Setenv("DB_POOL_MAX", "0")
-	t.Setenv("REPORT_MAX_BYTES", "0")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DB_POOL_MAX") {
+		t.Fatalf("DB_POOL_MAX=0 must be a boot error, got %v", err)
+	}
+	t.Setenv("DB_POOL_MAX", "-1")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DB_POOL_MAX") {
+		t.Fatalf("DB_POOL_MAX=-1 must be a boot error, got %v", err)
+	}
+
+	t.Setenv("DB_POOL_MAX", "")
+	t.Setenv("REPORT_MAX_BYTES", "")
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -270,13 +282,30 @@ func baseEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("ENV", "development")
 	t.Setenv("VERCEL_ENV", "")
-	t.Setenv("DATABASE_URL", "postgres://u@localhost:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://app_runtime@localhost:5432/db")
+	t.Setenv("PLATFORM_DATABASE_URL", "postgres://platform_admin@localhost:5432/db")
+	t.Setenv("AGENCY_DATABASE_URL", "postgres://agency_runtime@localhost:5432/db")
+	t.Setenv("AUTH_DATABASE_URL", "postgres://auth_runtime@localhost:5432/db")
 	t.Setenv("DATABASE_ADMIN_URL", "")
-	t.Setenv("LLM_API_KEY", "x")
+	t.Setenv("LLM_API_KEY", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
 	t.Setenv("ADMIN_API_KEY", "x")
+	// Non-development deployments require TLS cache traffic; tests that
+	// flip ENV inherit a valid URL and override it only when testing the
+	// downgrade guard itself.
+	t.Setenv("REDIS_URL", "rediss://default:redispass@redis.example.com:6379")
 	t.Setenv("RUN_MIGRATIONS", "")
 	t.Setenv("ALLOW_REMOTE_DB", "")
 	t.Setenv("ALLOW_ORIGINS", "*")
+	t.Setenv("TRUSTED_PROXY_MODE", "overwrite")
+}
+
+func TestLoad_RejectsInvalidProxyMode(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("ENV", "staging")
+	t.Setenv("TRUSTED_PROXY_MODE", "guess")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXY_MODE") {
+		t.Fatalf("expected proxy mode error, got %v", err)
+	}
 }
 
 func TestLoad_RejectsInvalidENV(t *testing.T) {
@@ -289,7 +318,7 @@ func TestLoad_RejectsInvalidENV(t *testing.T) {
 
 func TestLoad_RejectsRemoteDatabaseInDevelopment(t *testing.T) {
 	baseEnv(t)
-	t.Setenv("DATABASE_URL", "postgres://u@db.example.com:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://app_runtime.example@db.example.com:5432/db?sslmode=require")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "remote host") {
 		t.Fatalf("expected remote DB error, got %v", err)
 	}
@@ -305,7 +334,7 @@ func TestLoad_RejectsRemoteAdminDatabaseInDevelopment(t *testing.T) {
 
 func TestLoad_DevelopmentCannotOptIntoRemoteDB(t *testing.T) {
 	baseEnv(t)
-	t.Setenv("DATABASE_URL", "postgres://u@db.example.com:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://app_runtime.example@db.example.com:5432/db?sslmode=require")
 	t.Setenv("ALLOW_REMOTE_DB", "true")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "remote host") {
 		t.Fatalf("ALLOW_REMOTE_DB must not unlock development, got %v", err)
@@ -315,7 +344,7 @@ func TestLoad_DevelopmentCannotOptIntoRemoteDB(t *testing.T) {
 func TestLoad_StagingRemoteNeedsExplicitOptIn(t *testing.T) {
 	baseEnv(t)
 	t.Setenv("ENV", "staging")
-	t.Setenv("DATABASE_URL", "postgres://u@db.example.com:5432/db")
+	t.Setenv("DATABASE_URL", "postgres://app_runtime.example@db.example.com:5432/db?sslmode=require")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "ALLOW_REMOTE_DB") {
 		t.Fatalf("staging without opt-in must fail, got %v", err)
 	}
@@ -331,12 +360,49 @@ func TestLoad_StagingRemoteNeedsExplicitOptIn(t *testing.T) {
 	}
 }
 
-func TestLoad_ProductionRequiresAdminURL(t *testing.T) {
+func TestLoad_ProductionRequiresDatabaseTLS(t *testing.T) {
 	baseEnv(t)
 	t.Setenv("ENV", "production")
 	t.Setenv("ALLOW_ORIGINS", "https://dfdagency.vercel.app")
+	t.Setenv("EXPECTED_DB_REF", "example")
+	for name, role := range map[string]string{
+		"DATABASE_URL": "app_runtime", "PLATFORM_DATABASE_URL": "platform_admin",
+		"AGENCY_DATABASE_URL": "agency_runtime", "AUTH_DATABASE_URL": "auth_runtime",
+	} {
+		t.Setenv(name, "postgres://"+role+".example@db.example.com:5432/db")
+	}
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "sslmode=require") {
+		t.Fatalf("expected database TLS error, got %v", err)
+	}
+	t.Setenv("ALLOW_INSECURE_DB", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "ALLOW_INSECURE_DB") {
+		t.Fatalf("production must reject the local insecure-db opt-in, got %v", err)
+	}
+	t.Setenv("ALLOW_INSECURE_DB", "false")
+	for name, role := range map[string]string{
+		"DATABASE_URL": "app_runtime", "PLATFORM_DATABASE_URL": "platform_admin",
+		"AGENCY_DATABASE_URL": "agency_runtime", "AUTH_DATABASE_URL": "auth_runtime",
+	} {
+		t.Setenv(name, "postgres://"+role+".example@db.example.com:5432/db?sslmode=require")
+	}
+	if _, err := Load(); err != nil {
+		t.Fatalf("TLS-enabled production config should load: %v", err)
+	}
+}
+
+func TestLoad_ProductionAdminURLOnlyForBootMigrations(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("ENV", "production")
+	t.Setenv("ALLOW_ORIGINS", "https://dfdagency.vercel.app")
+	// The server no longer serves on the admin DSN, so it is not required
+	// when migrations are a separate deploy step.
+	if _, err := Load(); err != nil {
+		t.Fatalf("production without ADMIN URL should load when RUN_MIGRATIONS=false: %v", err)
+	}
+
+	t.Setenv("RUN_MIGRATIONS", "true")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DATABASE_ADMIN_URL") {
-		t.Fatalf("expected admin URL requirement, got %v", err)
+		t.Fatalf("expected admin URL requirement for boot migrations, got %v", err)
 	}
 
 	t.Setenv("DATABASE_ADMIN_URL", "postgres://u@localhost:5432/db")
@@ -349,8 +415,8 @@ func TestLoad_ExpectedDBRefRejectsAnotherEnvironment(t *testing.T) {
 	baseEnv(t)
 	t.Setenv("ENV", "staging")
 	t.Setenv("ALLOW_REMOTE_DB", "true")
-	t.Setenv("DATABASE_URL", "postgres://app_runtime.stagingref@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres")
-	t.Setenv("DATABASE_ADMIN_URL", "postgres://postgres.stagingref@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres")
+	t.Setenv("DATABASE_URL", "postgres://app_runtime.stagingref@aws-0-ap-southeast-1.pooler.supabase.com:6543/postgres?sslmode=require")
+	t.Setenv("DATABASE_ADMIN_URL", "postgres://postgres.stagingref@aws-0-ap-southeast-1.pooler.supabase.com:5432/postgres?sslmode=require")
 	t.Setenv("EXPECTED_DB_REF", "prodref")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "EXPECTED_DB_REF") {
 		t.Fatalf("expected DB identity mismatch, got %v", err)
@@ -359,6 +425,26 @@ func TestLoad_ExpectedDBRefRejectsAnotherEnvironment(t *testing.T) {
 	t.Setenv("EXPECTED_DB_REF", "stagingref")
 	if _, err := Load(); err != nil {
 		t.Fatalf("matching staging ref should load: %v", err)
+	}
+}
+
+func TestLoad_AuthDatabaseRefMustMatch(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("ENV", "staging")
+	t.Setenv("ALLOW_REMOTE_DB", "true")
+	t.Setenv("EXPECTED_DB_REF", "prodref")
+	t.Setenv("AUTH_DATABASE_URL", "postgres://auth_runtime.otherref@pooler.example.com:6543/postgres?sslmode=require")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AUTH_DATABASE_URL") {
+		t.Fatalf("mismatched auth project ref must fail boot: %v", err)
+	}
+}
+
+func TestDSNHostEmptyIsNotRemote(t *testing.T) {
+	if host, ok := dsnHost(""); ok || host != "" {
+		t.Fatalf("empty DSN resolved to host=%q ok=%v; it must be treated as unset", host, ok)
+	}
+	if host, ok := dsnHost("   "); ok || host != "" {
+		t.Fatalf("blank DSN resolved to host=%q ok=%v; it must be treated as unset", host, ok)
 	}
 }
 
@@ -470,5 +556,63 @@ func TestLoad_StagingPreviewLoadsWithoutMigrations(t *testing.T) {
 	}
 	if c.RunMigrations {
 		t.Fatal("staging preview must not run migrations")
+	}
+}
+
+func TestLoad_KeywordDSNEnforcesRemoteTLS(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("ENV", "production")
+	t.Setenv("ALLOW_ORIGINS", "https://dfdagency.vercel.app")
+	t.Setenv("EXPECTED_DB_REF", "example")
+	t.Setenv("DATABASE_URL", "host=db.example.com user=app_runtime.example password='secret with spaces' sslmode=disable")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "sslmode=require") {
+		t.Fatalf("keyword DSN must not bypass TLS policy: %v", err)
+	}
+	t.Setenv("DATABASE_URL", "host=db.example.com user=app_runtime.example password='secret with spaces' sslmode=require")
+	if _, err := Load(); err != nil {
+		t.Fatalf("TLS keyword DSN should load: %v", err)
+	}
+}
+
+func TestLoad_RequiresExactServingRoles(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("ENV", "production")
+	t.Setenv("ALLOW_ORIGINS", "https://dfdagency.vercel.app")
+	t.Setenv("AUTH_DATABASE_URL", "postgres://app_runtime@localhost:5432/db")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AUTH_DATABASE_URL must use role \"auth_runtime\"") {
+		t.Fatalf("wrong auth role must fail boot: %v", err)
+	}
+}
+
+func TestLoad_AuthDatabaseURLRequiredOutsideDevelopment(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("ENV", "production")
+	t.Setenv("ALLOW_ORIGINS", "https://dfdagency.vercel.app")
+	t.Setenv("AUTH_DATABASE_URL", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "AUTH_DATABASE_URL") {
+		t.Fatalf("missing auth DSN must fail outside development: %v", err)
+	}
+}
+
+func TestLoad_InvalidFloatErrors(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("TRACES_SAMPLE_RATE", "oops")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TRACES_SAMPLE_RATE") {
+		t.Fatalf("invalid sample rate must fail boot: %v", err)
+	}
+	t.Setenv("TRACES_SAMPLE_RATE", "0.2")
+	t.Setenv("LLM_COST_IN_PER_MTOK", "NaN")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "LLM_COST_IN_PER_MTOK") {
+		t.Fatalf("NaN price must fail boot: %v", err)
+	}
+}
+
+func TestRedactDSNKeywordQuotedPassword(t *testing.T) {
+	got := redactDSN("host=localhost user=app_runtime password='secret with spaces' dbname=agents")
+	if strings.Contains(got, "secret") || strings.Contains(got, "with spaces") {
+		t.Fatalf("keyword password leaked: %s", got)
+	}
+	if !strings.Contains(got, "host=localhost") || !strings.Contains(got, "user=app_runtime") {
+		t.Fatalf("useful non-secret fields missing: %s", got)
 	}
 }

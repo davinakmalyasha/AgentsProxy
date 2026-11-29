@@ -24,7 +24,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -131,17 +133,38 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// isLoopbackURL reports whether the benchmark target is this machine.
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	var o options
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&o.baseURL, "base-url", "http://127.0.0.1:8080", "server base URL")
 	fs.StringVar(&o.tenant, "tenant", "centrum", "project tenant")
-	fs.StringVar(&o.clientTok, "client-token", "bench-client-token", "client token")
-	fs.StringVar(&o.staffTok, "staff-token", "bench-staff-token", "staff session token")
+	fs.StringVar(&o.clientTok, "client-token", envOr("BENCH_CLIENT_TOKEN", "bench-client-token"), "client token (prefer BENCH_CLIENT_TOKEN; a flag is visible in process listings)")
+	fs.StringVar(&o.staffTok, "staff-token", envOr("BENCH_STAFF_TOKEN", "bench-staff-token"), "staff session token (prefer BENCH_STAFF_TOKEN)")
 	fs.StringVar(&o.staffEmail, "staff-email", "bench-owner@example.test", "staff login email")
-	fs.StringVar(&o.staffPass, "staff-password", "bench-password", "staff login password")
-	fs.StringVar(&o.adminKey, "admin-key", "", "admin API key (optional; admin scenarios skipped without it)")
+	fs.StringVar(&o.staffPass, "staff-password", envOr("BENCH_STAFF_PASSWORD", "bench-password"), "staff login password (prefer BENCH_STAFF_PASSWORD; a flag is visible in process listings)")
+	fs.StringVar(&o.adminKey, "admin-key", os.Getenv("BENCH_ADMIN_KEY"), "admin API key (prefer BENCH_ADMIN_KEY; a flag is visible in process listings)")
 	fs.IntVar(&o.conc, "concurrency", 16, "in-flight requests per scenario")
 	fs.DurationVar(&o.warmup, "warmup", 10*time.Second, "warmup duration per scenario")
 	fs.DurationVar(&o.duration, "duration", 30*time.Second, "measurement duration per scenario")
@@ -161,6 +184,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if o.conc < 1 {
 		o.conc = 1
+	}
+	// A benchmark is a load generator. An unbounded worker count turns a
+	// typo into a self-DDoS (and, against a non-local base URL, a real
+	// one). Clamp the concurrency and the measurement window; also
+	// refuse to run the write scenarios against a non-loopback host
+	// unless BENCH_ALLOW_REMOTE=1 is set explicitly.
+	if o.conc > 256 {
+		fmt.Fprintf(stderr, "bench: -concurrency clamped from %d to 256\n", o.conc)
+		o.conc = 256
+	}
+	if o.duration > 5*time.Minute {
+		fmt.Fprintf(stderr, "bench: -duration clamped from %s to 5m\n", o.duration)
+		o.duration = 5 * time.Minute
+	}
+	if !isLoopbackURL(o.baseURL) && os.Getenv("BENCH_ALLOW_REMOTE") != "1" {
+		fmt.Fprintln(stderr, "bench: refusing a non-loopback -base-url without BENCH_ALLOW_REMOTE=1")
+		return 2
 	}
 
 	client := &http.Client{

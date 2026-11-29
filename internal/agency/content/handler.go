@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 
+	platformauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
 )
 
@@ -36,9 +37,21 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Get("/settings", h.getSettings)
 }
 
+// canSeeDrafts allows an editor/superadmin session to include hidden
+// rows. The route is public, so the flag is ignored for anonymous
+// callers; previously ?includeInactive=true leaked drafts and hidden
+// pricing to anyone.
+func canSeeDrafts(r *http.Request) bool {
+	actor, ok := platformauth.ActorFrom(r.Context())
+	if !ok || actor.Type != "user" {
+		return false
+	}
+	return actor.Role == "SUPERADMIN" || actor.Role == "EDITOR"
+}
+
 func (h *Handler) listPackages(w http.ResponseWriter, r *http.Request) {
 	packages, err := h.store.ListPackages(r.Context(),
-		r.URL.Query().Get("includeInactive") == "true",
+		canSeeDrafts(r) && r.URL.Query().Get("includeInactive") == "true",
 		r.URL.Query().Get("hasDiscount") == "true")
 	if err != nil {
 		writeErr(w, h.logger, err)
@@ -78,7 +91,7 @@ func (h *Handler) getProject(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) listArticles(w http.ResponseWriter, r *http.Request) {
 	limit, offset := pagination(r)
 	articles, err := h.store.ListPublishedArticles(r.Context(),
-		r.URL.Query().Get("includeUnpublished") == "true", limit, offset)
+		canSeeDrafts(r) && r.URL.Query().Get("includeUnpublished") == "true", limit, offset)
 	if err != nil {
 		writeErr(w, h.logger, err)
 		return
@@ -129,12 +142,12 @@ func pagination(r *http.Request) (limit, offset int) {
 		limit = 200
 	}
 	if raw := r.URL.Query().Get("offset"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 1_000_000 {
 			offset = v
 		}
 	}
 	if raw := r.URL.Query().Get("page"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 1 {
+		if v, err := strconv.Atoi(raw); err == nil && v > 1 && v <= 1_000_000 {
 			offset = (v - 1) * limit
 		}
 	}

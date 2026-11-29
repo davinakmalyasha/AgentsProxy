@@ -211,10 +211,30 @@ func isSensitive(k string) bool {
 	switch kl {
 	case "authorization", "x-client-token", "client_token", "x-admin-key",
 		"x-session-token", "session_token", "cookie", "set-cookie",
-		"api_key", "apikey", "dsn", "database_url", "token":
+		"api_key", "apikey", "dsn", "database_url", "token",
+		"x-report-worker-token", "report_worker_token",
+		"supabase_storage_key", "storage_key", "resend_api_key",
+		"vapid_private_key", "vapid_private", "private_key",
+		"otp", "code", "verification_code", "idempotency_key",
+		"password_hash", "refresh_token", "access_token",
+		// PII: these identifiers must not reach a third-party error
+		// tracker verbatim. Structured ops logs keep tenant/client ids;
+		// Sentry does not need them to group an error.
+		"email", "phone", "to_phone", "chat_id", "remote_addr",
+		"client_ip", "user_agent", "p256dh", "endpoint",
+		"to", "recipient", "link", "name", "subject", "message", "body":
 		return true
 	}
-	return strings.Contains(kl, "password") || strings.Contains(kl, "secret")
+	for _, needle := range []string{
+		"password", "secret", "token", "apikey", "api_key",
+		"authorization", "cookie", "otp", "storage_key", "dsn",
+		"database_url", "redis_url",
+	} {
+		if strings.Contains(kl, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func redactKey(k string) string {

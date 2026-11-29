@@ -142,15 +142,16 @@ Rules: identity middleware before rate-limit (limiter buckets on identity);
 | `X-Session-Token` | staff (`owner/pegawai`) | role-limited per request |
 | `Bearer ADMIN_API_KEY` | operator | provision + cross-tenant (server-side only) |
 | JWT cookie (`token`) | agency human | `SUPERADMIN/EDITOR/CLIENT` roles, tokenVersion revocation |
-| Bearer agency key | machine agent | SHA-256 hash, `scopes[]` (`agent`) |
+| Bearer agency key | machine agent | SHA-256 hash, exact `agent`/`agent:read`/`agent:write`/`comms:send` scopes, expiry, optional source CIDRs |
 
 Agency auth is one identity model: email/username + password (SUPERADMIN adds
 a 6-digit Resend email code), Google one-click for CLIENT only, and
 email-verified CLIENT self-signup (`signup_requests` → user on code verify).
-Sessions are 30-day JWTs (`JWT_TTL_HOURS=720`) refreshed while active under
-7 days; `tokenVersion` revokes every session on logout/password change.
-Google never links a staff account. Web orders require a session and bind
-`orders.user_id`; the legacy `users.lead_id` link still grants portal access.
+Agency JWTs default to 24 hours (`JWT_TTL_HOURS=24`, maximum 24) with an
+immutable 7-day absolute ceiling; staff sessions also live 7 days.
+`tokenVersion` revokes sessions on logout/password change. Google never links
+a staff account. Web orders require a session and bind `orders.user_id`;
+lead-only relationships no longer grant portal access.
 
 bcrypt passwords, `subtle.ConstantTimeCompare` on hashes, JWT ≥32 chars,
 cookies `HttpOnly` + `SameSite=Strict` (`Secure` outside explicit local development), no token/secret in logs
@@ -158,15 +159,20 @@ cookies `HttpOnly` + `SameSite=Strict` (`Secure` outside explicit local developm
 
 ## 5. Cache / delivery / ops
 
-Redis is a hot layer, never source of truth: `ck:{hash}` 15m (evicted on
-PATCH), `rl:{id}:{min}` 60s (fail-open when down), `quota:{id}:{month}` 30s.
+Redis is a hot layer, never source of truth: `ck:{hash}` 60s (evicted on
+PATCH), `rl:{id}:{min}` 60s (bounded LRU process fallback when down). Durable
+quota reservations and usage live in PostgreSQL; Redis quota values are
+rebuildable short-lived snapshots.
 Caller IPs come from one trust-boundary-aware resolver (`internal/requestip`)
 used by platform rate limits, public history, agency limits, and audit rows.
 The agency public-write limiter is Redis-backed; a per-process map would not
-survive Vercel's multiple instances. Public `/healthz` exposes only an
-aggregate fence count; tenant-level quarantine detail is admin-only.
+survive Vercel's multiple instances. Public `/healthz` is a two-second-cached
+liveness response (`status`, `version`, `db`, `redis`) with no tenant or pool
+detail.
 Delivery is claim-based so both deploys work: Go tickers
 (`BACKGROUND_TICKERS=true`, Railway/VPS) or `pg_cron` + Edge Functions
 (`false`, Vercel) — atomic claim means exactly one driver sends each row.
-Pool: runtime `Min 2/Max 20` (`Min 0/Max 2` on Vercel), admin `0/3` direct 5432,
+Pools: tenant `app_runtime`, platform `platform_admin`, agency
+`agency_runtime`, and auth `auth_runtime`. Runtime `Min 2/Max 20`
+(`Min 0/Max 2` on Vercel), admin `0/3` direct 5432, and
 `DB_USE_SIMPLE_PROTOCOL=true` on Supavisor 6543.

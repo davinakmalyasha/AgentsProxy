@@ -13,7 +13,14 @@ import (
 )
 
 // SessionTTL is how long a login lasts before re-auth.
-const SessionTTL = 30 * 24 * time.Hour
+// Staff sessions live 7 days. The old 30-day duration meant a stolen
+// bearer token stayed valid for a month with no rotation; seven days
+// bounds the exposure while keeping weekly re-auth tolerable.
+const SessionTTL = 7 * 24 * time.Hour
+
+// recentAuthTTL bounds password/MFA-authenticated sessions that may perform
+// MFA recovery/disable or create staff accounts without logging in again.
+const recentAuthTTL = 15 * time.Minute
 
 // HashPassword bcrypt-hashes a password (cost 10 default).
 func HashPassword(pw string) (string, error) {
@@ -94,7 +101,7 @@ func (a *Auth) UserByToken(ctx context.Context, tok string) (*User, error) {
 
 	var userID, tenantID, clientID, schema, status, vertical string
 	var features []string
-	err := a.Pool.QueryRow(ctx,
+	err := a.authDB().QueryRow(ctx,
 		`SELECT user_id::text, tenant_id, client_id::text, db_schema, status, vertical, features
 		   FROM private.staff_session_resolve_v2($1)`, hash).
 		Scan(&userID, &tenantID, &clientID, &schema, &status, &vertical, &features)
@@ -130,4 +137,24 @@ func (a *Auth) UserByToken(ctx context.Context, tok string) (*User, error) {
 	u.Vertical = vertical
 	u.Features = features
 	return &u, nil
+}
+
+// sessionRecent proves the session was created by a recent password/MFA
+// authentication. last_seen_at is intentionally irrelevant: ordinary requests
+// refresh it and must not turn a stolen old session into a step-up credential.
+// SessionRecent exposes the recent-auth check to approval endpoints without
+// exposing the session hash or allowing callers to bypass it.
+func (a *Auth) SessionRecent(ctx context.Context, token string) (bool, error) {
+	return a.sessionRecent(ctx, token)
+}
+
+func (a *Auth) sessionRecent(ctx context.Context, token string) (bool, error) {
+	if a == nil || a.authDB() == nil || strings.TrimSpace(token) == "" {
+		return false, nil
+	}
+	var recent bool
+	err := a.authDB().QueryRow(ctx,
+		`SELECT private.staff_session_recent($1, $2::interval)`,
+		HashToken(token), recentAuthTTL.String()).Scan(&recent)
+	return recent, err
 }

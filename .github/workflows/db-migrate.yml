@@ -29,7 +29,16 @@ on:
           - status
           - check
           - plan
-        default: apply
+          - provision-roles
+        default: status
+      phase:
+        description: "all = every migration; expand = backward-compatible; contract = post-deploy only"
+        type: choice
+        options:
+          - all
+          - expand
+          - contract
+        default: expand
 
 permissions:
   contents: read
@@ -60,6 +69,7 @@ jobs:
           cache: true
 
       - name: Run migration command
+        if: inputs.command != 'provision-roles'
         env:
           ENV: production
           EXPECTED_DB_REF: ${{ vars.PROD_DB_REF }}
@@ -68,7 +78,35 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$DATABASE_ADMIN_URL" || { echo "PROD_DATABASE_ADMIN_URL is not set"; exit 1; }
-          go run ./cmd/migrate "${{ inputs.command }}"
+          go run ./cmd/migrate "${{ inputs.command }}" --phase "${{ inputs.phase }}"
+
+      - name: Provision runtime role passwords
+        if: inputs.command == 'provision-roles'
+        env:
+          DATABASE_ADMIN_URL: ${{ secrets.PROD_DATABASE_ADMIN_URL }}
+          PLATFORM_PASSWORD: ${{ secrets.PROVISION_PLATFORM_ADMIN_PASSWORD }}
+          AGENCY_PASSWORD: ${{ secrets.PROVISION_AGENCY_RUNTIME_PASSWORD }}
+          AUTH_PASSWORD: ${{ secrets.PROVISION_AUTH_RUNTIME_PASSWORD }}
+          SCHEMA_PASSWORD: ${{ secrets.PROVISION_SCHEMA_READER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$DATABASE_ADMIN_URL" || { echo "PROD_DATABASE_ADMIN_URL is not set"; exit 1; }
+          for v in PLATFORM_PASSWORD AGENCY_PASSWORD AUTH_PASSWORD SCHEMA_PASSWORD; do
+            test -n "${!v}" || { echo "$v is not set; refusing to blank a role password"; exit 1; }
+            pw="${!v}"
+            test "${#pw}" -ge 32 || { echo "$v must be at least 32 characters"; exit 1; }
+          done
+          psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1 \
+            -v platform="$PLATFORM_PASSWORD" \
+            -v agency="$AGENCY_PASSWORD" \
+            -v auth="$AUTH_PASSWORD" \
+            -v schema="$SCHEMA_PASSWORD" <<'SQL'
+          ALTER ROLE platform_admin PASSWORD :'platform';
+          ALTER ROLE agency_runtime PASSWORD :'agency';
+          ALTER ROLE auth_runtime PASSWORD :'auth';
+          ALTER ROLE schema_reader PASSWORD :'schema';
+          SQL
+          echo "runtime role passwords updated"
 
       - name: Verify ledger is clean after apply
         if: inputs.command == 'apply'
@@ -80,7 +118,13 @@ jobs:
           ALLOW_ORIGINS: https://dfdagency.vercel.app
           LLM_API_KEY: migrate-unused
           ADMIN_API_KEY: migrate-unused
-        run: go run ./cmd/migrate check
+        run: |
+          set -euo pipefail
+          if [[ "${{ inputs.phase }}" == "contract" ]]; then
+            go run ./cmd/migrate check --phase all
+          else
+            go run ./cmd/migrate check --phase "${{ inputs.phase }}"
+          fi
 
       - name: Show ledger
         env:

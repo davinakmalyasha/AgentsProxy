@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -13,8 +14,9 @@ import (
 // fresh database used to come up with these tables unprotected behind
 // the permissive policies.
 //
-// Also proves the enable did not lock the runtime out: app_runtime must
-// still read clients and append usage through the policies.
+// Also proves the runtime still appends usage and can resolve clients
+// through the narrow registry definer after migration 102 revoked direct
+// SELECT on the table.
 func TestClientsUsageRLSEnabled(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	adminDSN := os.Getenv("TEST_DATABASE_ADMIN_URL")
@@ -56,10 +58,12 @@ func TestClientsUsageRLSEnabled(t *testing.T) {
 
 	// The policies the runtime depends on are present.
 	want := map[string][]string{
-		"clients": {"clients_read_runtime"},
+		// clients reads go through private.tenant_lookup after 102, so the
+		// blanket app_runtime policy must be absent.
+		"clients": {"clients_registry_reader", "clients_platform_admin"},
 		// Reads go through private.month_tokens; 084 removes the blanket
 		// read policy that 063 accidentally restored.
-		"usage": {"usage_write_runtime"},
+		"usage": {"usage_write_runtime", "usage_platform_admin"},
 	}
 	rows, err := adminPool.Query(ctx,
 		`SELECT tablename, policyname FROM pg_policies WHERE tablename IN ('clients','usage')`)
@@ -88,12 +92,15 @@ func TestClientsUsageRLSEnabled(t *testing.T) {
 			}
 		}
 	}
+	if have["clients"]["clients_read_runtime"] {
+		t.Error("clients_read_runtime must be absent; direct registry reads belong to private.client_by_token/tenant_lookup")
+	}
 	if have["usage"]["usage_read_runtime"] {
 		t.Error("usage_read_runtime must be absent; all-tenant usage reads belong to private.month_tokens")
 	}
 
-	// Behavior: app_runtime reads clients and appends usage via the
-	// policies (cleanup on the admin pool).
+	// Behavior: app_runtime cannot read clients directly; the registry
+	// definer resolves the seeded row (cleanup stays on the admin pool).
 	const tenant = "rls63-test"
 	t.Cleanup(func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -121,11 +128,17 @@ func TestClientsUsageRLSEnabled(t *testing.T) {
 
 	var n int
 	if err := runtimePool.QueryRow(ctx,
-		`SELECT count(*) FROM clients WHERE tenant_id = $1`, tenant).Scan(&n); err != nil {
-		t.Fatalf("app_runtime SELECT clients under RLS: %v", err)
+		`SELECT count(*) FROM clients WHERE tenant_id = $1`, tenant).Scan(&n); err == nil {
+		t.Fatal("app_runtime SELECT clients must be denied after migration 102")
+	} else if !strings.Contains(err.Error(), "42501") {
+		t.Fatalf("app_runtime SELECT clients: expected 42501, got %v", err)
+	}
+	if err := runtimePool.QueryRow(ctx,
+		`SELECT count(*) FROM private.tenant_lookup($1) WHERE tenant_id = $1`, tenant).Scan(&n); err != nil {
+		t.Fatalf("app_runtime tenant_lookup under RLS: %v", err)
 	}
 	if n != 1 {
-		t.Errorf("app_runtime sees %d client rows, want 1 (policy should be permissive)", n)
+		t.Errorf("app_runtime tenant_lookup sees %d client rows, want 1", n)
 	}
 	var clientID string
 	if err := adminPool.QueryRow(ctx,

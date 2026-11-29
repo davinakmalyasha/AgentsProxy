@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 )
 
@@ -45,6 +46,10 @@ type suffixRow struct {
 func (a *Admin) OriginsList(w http.ResponseWriter, r *http.Request) {
 	qv := r.URL.Query()
 	tenant := qv.Get("tenant_id")
+	if tenant != "" && !records.TenantSlugRe.MatchString(tenant) {
+		writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+		return
+	}
 	rows, err := a.Pool.Query(r.Context(),
 		`SELECT tenant_id, origin, label, created_by, created_at
 		   FROM frontend_origins
@@ -110,6 +115,28 @@ func (a *Admin) OriginsCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "tenant_id required")
 		return
 	}
+	if !records.TenantSlugRe.MatchString(req.TenantID) {
+		writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
+		return
+	}
+	if len([]rune(req.Label)) > 120 {
+		writeJSONError(w, http.StatusBadRequest, "label too long")
+		return
+	}
+	// An origin row for a tenant that does not exist would be inherited
+	// by a future tenant of the same slug and pre-authorize a domain the
+	// operator never reviewed for it.
+	var exists bool
+	if err := a.Pool.QueryRow(r.Context(),
+		`SELECT EXISTS (SELECT 1 FROM public.clients WHERE tenant_id = $1)`,
+		req.TenantID).Scan(&exists); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	if !exists {
+		writeJSONError(w, http.StatusBadRequest, "unknown tenant")
+		return
+	}
 	origin, err := middleware.ValidateOrigin(req.Origin)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -134,6 +161,10 @@ func (a *Admin) OriginsDelete(w http.ResponseWriter, r *http.Request) {
 	tenant, raw := qv.Get("tenant_id"), qv.Get("origin")
 	if tenant == "" || raw == "" {
 		writeJSONError(w, http.StatusBadRequest, "tenant_id and origin required")
+		return
+	}
+	if !records.TenantSlugRe.MatchString(tenant) {
+		writeJSONError(w, http.StatusBadRequest, "invalid tenant_id")
 		return
 	}
 	origin, err := middleware.ValidateOrigin(raw)
@@ -169,6 +200,10 @@ func (a *Admin) SuffixCreate(w http.ResponseWriter, r *http.Request) {
 	suf, err := middleware.ParseSuffix(req.Suffix)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len([]rune(req.Note)) > 500 {
+		writeJSONError(w, http.StatusBadRequest, "note too long")
 		return
 	}
 	if _, err := a.Pool.Exec(r.Context(),

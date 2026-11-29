@@ -68,10 +68,12 @@ func (LocalReportStore) Save(ctx context.Context, tenant, name string, data []by
 		return "", fmt.Errorf("bad report name")
 	}
 	dir := filepath.Join(ReportsDir, t)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	// Reports contain revenue, customer names and phone numbers. Owner-only
+	// permissions; the previous 0750/0640 left group-read on shared hosts.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, base), data, 0o640); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, base), data, 0o600); err != nil {
 		return "", err
 	}
 	return base, nil
@@ -82,6 +84,10 @@ func (LocalReportStore) Load(ctx context.Context, tenant, objectKey string) (str
 	base := filepath.Base(objectKey)
 	if base == "" || base != objectKey {
 		return "", nil, fmt.Errorf("bad ticket")
+	}
+	info, err := os.Stat(filepath.Join(ReportsDir, t, base))
+	if err != nil || info.Size() > int64(ReportMaxBytes) {
+		return "", nil, fmt.Errorf("file gone or too large")
 	}
 	b, err := os.ReadFile(filepath.Join(ReportsDir, t, base))
 	if err != nil {
@@ -181,7 +187,7 @@ func (s *SupabaseReportStore) Save(ctx context.Context, tenant, name string, dat
 }
 
 func (s *SupabaseReportStore) Load(ctx context.Context, tenant, objectKey string) (string, []byte, error) {
-	if !strings.HasPrefix(objectKey, "reports/") {
+	if !validTenantObjectKey(tenant, objectKey) {
 		return "", nil, fmt.Errorf("bad ticket")
 	}
 	r, err := s.req(ctx, http.MethodGet, "object/authenticated/"+s.Bucket+"/"+escapeKey(objectKey), nil, "")
@@ -200,12 +206,29 @@ func (s *SupabaseReportStore) Load(ctx context.Context, tenant, objectKey string
 	if err != nil {
 		return "", nil, err
 	}
+	if len(b) > ReportMaxBytes {
+		return "", nil, fmt.Errorf("report too large")
+	}
 	parts := strings.Split(objectKey, "/")
 	return parts[len(parts)-1], b, nil
 }
 
+// validTenantObjectKey confines a stored object to the tenant prefix. A
+// ticket is server-minted, but defense in depth keeps a bad/legacy job row
+// from reading another tenant's object.
+func validTenantObjectKey(tenant, objectKey string) bool {
+	if strings.Contains(objectKey, "..") || strings.Contains(objectKey, "\\") {
+		return false
+	}
+	prefix := "reports/" + SafeTenant(tenant) + "/"
+	if !strings.HasPrefix(objectKey, prefix) {
+		return false
+	}
+	return strings.HasSuffix(objectKey, ".xlsx")
+}
+
 func (s *SupabaseReportStore) Delete(ctx context.Context, tenant, objectKey string) error {
-	if !strings.HasPrefix(objectKey, "reports/") {
+	if !validTenantObjectKey(tenant, objectKey) {
 		return nil
 	}
 	r, err := s.req(ctx, http.MethodDelete, "object/"+s.Bucket+"/"+escapeKey(objectKey), nil, "")

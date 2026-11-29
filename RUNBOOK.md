@@ -11,7 +11,9 @@ curl -s https://<host>/healthz
 # {"status":"ok","version":"<sha>","db":true,"redis":true}
 ```
 
-If `db` or `redis` is `false`, see "Service Down" below.
+The public health response is liveness-only and cached for two seconds. Pool
+metrics and tenant counts are intentionally not exposed. If `db` or `redis` is
+`false`, see "Service Down" below.
 
 UptimeRobot should ping `GET /healthz` every 5 min and alert on 5xx.
 
@@ -19,9 +21,10 @@ UptimeRobot should ping `GET /healthz` every 5 min and alert on 5xx.
 
 ## 1a. Agency auth, email, sessions
 
-* **Sessions:** 30 days (`JWT_TTL_HOURS=720`). The cookie is refreshed when
-  under 7 days remain, so active users stay signed in; idle >30 days is a
-  clean redirect to login. Logout/revoke/password change bump `tokenVersion`.
+* **Sessions:** agency tokens default to 24 hours (`JWT_TTL_HOURS=24`) and have
+  an immutable 7-day ceiling from first issue. Staff session tokens (`authapi`)
+  also live 7 days. Refresh never extends the absolute ceiling. Logout, revoke,
+  and password change invalidate existing sessions.
 * **Superadmin:** password + 6-digit email code. `ENV=production` with no
   Resend config fails closed (`OTP_UNAVAILABLE`) — password alone never logs in.
 * **Client signup:** email + password + 6-digit code. Check
@@ -107,8 +110,12 @@ vercel logs https://agents-proxy-nine.vercel.app | jq 'select(.request_id=="<id>
 ### 3.4 Redis Down
 
 - `GET /healthz` returns 500 with `redis:false`.
-- Cache misses fall back to DB. `rate-limit` middleware fails-open (allows the request) — this is by design, see `middleware/ratelimit.go`. So Redis being down means loss of caching only, not a hard outage.
-- Fix: restart Redis. Verify with `redis-cli -h <host> ping`.
+- Cache misses fall back to the database. General rate limits use bounded
+  process-local fallback buckets; agency hour-window intake/login throttles and
+  quota admission fail closed. Durable quota reservations remain authoritative
+  in PostgreSQL even when Redis is unavailable.
+- Fix: restart Redis. Verify with `redis-cli -h <host> ping`, then confirm
+  quota/rate-limit recovery in logs.
 
 ### 3.5 Sentry Not Receiving Events
 
@@ -144,22 +151,25 @@ not a revert.
 **Compatibility floor:** migrations 079/080, 081, and Centrum 0005 and
 0009–0011 removed `clients.project_key`, `project_centrum.sports_sessions`,
 the legacy auth functions, `public.agent_staff_payments`,
-`private.range_summary`, and `money_reader`. Do not promote a binary older
-than this contract release: it will fail on writes or auth. Roll back to a
-binary from this release line, or re-add a compatibility object with a
-deliberate migration.
+`private.range_summary`, and `money_reader`. Migration 111 additionally
+removes direct `app_runtime` registry access, and migrations 104–109 add API
+key/MFA enforcement. Do not promote a binary older than this contract release:
+it will fail on writes or auth and can restore password-only behavior. Roll
+back only to a binary at or above this compatibility floor, or re-add a
+compatibility object with a deliberate migration.
 
-For data incidents, restore from `ops/backup.sh` output. The dump includes
-object ownership and ACLs, so pre-create the cluster roles first:
+For data incidents, restore from the encrypted offsite backup described in
+`ops/BACKUP.md`. Download the `.age` object and its checksum, verify the
+checksum, decrypt with the offline identity, then pre-create the cluster roles:
 ```bash
 psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1 -f scripts/restore-roles.sql
-gunzip -c backups/agents_proxy-2026-08-31T17-00-00Z.sql.gz \
+gunzip -c backups/db-backup.sql.gz \
   | psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1
 ```
 The dump already contains both migration ledgers; do not re-run `migrate
 apply` against a restored database. Verify as the runtime role:
 ```bash
-psql "$DATABASE_ADMIN_URL" -c "SET ROLE app_runtime; SELECT count(*) FROM clients"
+psql "$DATABASE_ADMIN_URL" -c "SET ROLE app_runtime; SELECT count(*) FROM private.tenant_lookup('centrum')"
 ```
 Supply `DATABASE_ADMIN_URL` ad hoc from the password manager. It must not
 live in a local `.env`; the app refuses a remote database in development.
@@ -172,16 +182,23 @@ live in a local `.env`; the app refuses a remote database in development.
 |---|---|---|
 | `PORT` | 8080 | |
 | `ENV` | development | strict enum: `development` / `staging` / `production`; anything else fails boot |
-| `DATABASE_URL` | required | runtime pool — **must be `app_runtime` (NOBYPASSRLS) in production**; boot rejects superuser/BYPASSRLS |
-| `DATABASE_ADMIN_URL` | empty | migrations + admin endpoints — superuser (Supabase 5432 direct); required when `ENV=production` |
-| `EXPECTED_DB_REF` | empty | required for a remote staging/production DSN; both DSNs must belong to that Supabase project or boot fails |
+| `DATABASE_URL` | required | tenant runtime pool — **must be `app_runtime` (NOBYPASSRLS) in production**; boot rejects superuser/BYPASSRLS |
+| `PLATFORM_DATABASE_URL` | dev fallback | **`platform_admin` (NOBYPASSRLS)**; `/v1/admin`, tenant health, report-worker and maintenance RPCs |
+| `AGENCY_DATABASE_URL` | dev fallback | **`agency_runtime` (NOBYPASSRLS)**; `/api/v1`, `/api/agent`, `/mcp` and agency worker |
+| `AUTH_DATABASE_URL` | dev fallback | **`auth_runtime` (NOBYPASSRLS)**; staff sessions and MFA only |
+| `PUBLIC_API_HOST` | production default | canonical bare API hostname used for direct-origin HTTPS redirects |
+| `DATABASE_ADMIN_URL` | empty | migrations/provisioning only; `cmd/server` opens it only when `RUN_MIGRATIONS=true`, then closes it |
+| `EXPECTED_DB_REF` | empty | required for remote staging/production DSNs; every DSN must belong to that Supabase project |
 | `ALLOW_REMOTE_DB` | false | staging-only opt-in for a remote database; development always rejects remote |
+| `ALLOW_INSECURE_DB` | false | local docker-compose only; Vercel rejects it. Remote staging/production otherwise requires `sslmode=require` or stronger |
 | `RUN_MIGRATIONS` | true in development, false otherwise | Vercel preview/production may never set true |
 | `REDIS_URL` | localhost:6379 | production: `rediss://...` for TLS |
 | `LLM_BASE_URL` | https://api.deepseek.com | |
 | `LLM_API_KEY` | required | |
 | `LLM_MODEL` | deepseek-chat | |
 | `ADMIN_API_KEY` | required | 32+ bytes; the only thing that can call `/v1/admin/*` |
+| `MFA_ENCRYPTION_KEY` | empty | base64 32-byte AES key for staff TOTP secrets; required for enrollment and `REQUIRE_OWNER_MFA` |
+| `REQUIRE_OWNER_MFA` | false | enforce owner MFA after every owner has enrolled |
 | `MAX_TOKENS_PER_REQUEST` | 2048 | |
 | `RATE_LIMIT_PER_MINUTE` | 60 | per `client_id` post-auth; per `ip` pre-auth (`/v1/chat`) |
 | `LOGIN_RATE_LIMIT_PER_MINUTE` | 10 | per tenant/email staff-login attempts per minute (Redis) |
@@ -194,6 +211,8 @@ live in a local `.env`; the app refuses a remote database in development.
 | `DB_POOL_MIN` | 2 | runtime pool minimum connections; **0 on Vercel** |
 | `DB_POOL_MAX` | 20 | runtime pool maximum connections; **2 on Vercel** |
 | `DB_USE_SIMPLE_PROTOCOL` | false | **must be `true` on Vercel/Supavisor 6543** |
+| `TRUSTED_PROXY_CIDRS` | empty | comma-separated trusted proxy ranges; `/0` rejected |
+| `TRUSTED_PROXY_MODE` | overwrite in dev/Vercel | **required outside development**: `overwrite` or `append` |
 | `JWT_SECRET` | empty | agency plane; 32+ chars when set; empty disables `/api/v1` with 503 |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | empty | PWA push; empty preserves pending reminders |
 | `SUPABASE_URL` / `SUPABASE_STORAGE_KEY` | empty | durable report storage; empty writes local ephemeral files |
@@ -202,7 +221,43 @@ live in a local `.env`; the app refuses a remote database in development.
 | `TEST_DATABASE_ADMIN_URL` | empty | tests only; local throwaway DB as `postgres` |
 | `TEST_REDIS_URL` | empty | tests only; local Redis, DB 15 reserved (`redis://localhost:6379/15`) |
 
-### 5a. Environment safety (enforced before any DB connection)
+### 5a. Runtime role provisioning
+
+Migrations 101 and 107 create `platform_admin`, `agency_runtime`,
+`schema_reader`, and `auth_runtime` without passwords. Set independent random
+passwords out-of-band (for example in the Supabase SQL editor, never in a
+migration or repository file):
+
+```sql
+ALTER ROLE platform_admin PASSWORD '<random-64-hex>';
+ALTER ROLE agency_runtime PASSWORD '<random-64-hex>';
+ALTER ROLE auth_runtime PASSWORD '<random-64-hex>';
+ALTER ROLE schema_reader PASSWORD '<random-64-hex>';
+```
+
+Then configure:
+
+```text
+PLATFORM_DATABASE_URL=postgres://platform_admin.<ref>:<password>@<pooler>:6543/postgres?sslmode=require&pgbouncer=true
+AGENCY_DATABASE_URL=postgres://agency_runtime.<ref>:<password>@<pooler>:6543/postgres?sslmode=require&pgbouncer=true
+AUTH_DATABASE_URL=postgres://auth_runtime.<ref>:<password>@<pooler>:6543/postgres?sslmode=require&pgbouncer=true
+PROD_SCHEMA_READER_URL=postgres://schema_reader.<ref>:<password>@<pooler>:5432/postgres?sslmode=require
+```
+
+`PROD_SCHEMA_READER_URL` belongs to the GitHub `production` Environment, not
+Vercel. `DATABASE_ADMIN_URL` belongs only to `cmd/migrate`/`cmd/provision` (and
+the optional boot-migration path on long-lived hosts). The server verifies
+the exact four serving role names and rejects superuser, BYPASSRLS,
+CREATEROLE, CREATEDB, or replication attributes before it starts.
+
+The audited alternative to the SQL editor is `db-migrate.yml` with
+`command=provision-roles`. It reads `PROVISION_PLATFORM_ADMIN_PASSWORD`,
+`PROVISION_AGENCY_RUNTIME_PASSWORD`, `PROVISION_AUTH_RUNTIME_PASSWORD`, and
+`PROVISION_SCHEMA_READER_PASSWORD` from the `production` environment, refuses
+empty or short values, and runs the same `ALTER ROLE` statements. Remove those
+secrets after the values are stored in the password manager and Vercel.
+
+### 5b. Environment safety (enforced before any DB connection)
 
 * `ENV=development` + any non-loopback database host → boot fails. A
   production DSN on a laptop cannot be used, even with
@@ -215,13 +270,14 @@ live in a local `.env`; the app refuses a remote database in development.
 * `VERCEL_ENV=production` requires `ENV=production`; `VERCEL_ENV=preview`
   rejects `ENV=production`.
 * `RUN_MIGRATIONS=true` on Vercel preview/production → boot fails.
-* `ENV=production` + a runtime role with `rolsuper` or `rolbypassrls` →
-  boot fails. The log line is `runtime role verified role=app_runtime`.
+* `ENV=production` + any serving role with `rolsuper` or `rolbypassrls` →
+  boot fails. The log lines identify `DATABASE_URL`, `PLATFORM_DATABASE_URL`
+  and `AGENCY_DATABASE_URL` with their verified role names.
 * Vercel Preview must have **no** production variables. A backend preview
   fails with `DATABASE_URL is required`; that is the intended fail-closed
   state until the staging project exists.
 
-### 5b. Secret rotation
+### 5c. Secret rotation
 
 Generate URL-safe values (`openssl rand -hex 24`), store them in the password
 manager first, then rotate in this order. Never paste a secret into chat or a
@@ -230,9 +286,13 @@ shell history.
 | Role | Used by | Rotate | Update | Verify |
 |---|---|---|---|---|
 | `app_runtime` | Vercel Production `DATABASE_URL` | `ALTER ROLE` in Supabase SQL editor | Vercel Production env, then redeploy | `/healthz` + one tenant read |
-| `postgres` | Vercel Production `DATABASE_ADMIN_URL` | Supabase dashboard → **Reset database password** (not raw SQL; pg_net/internal services) | Vercel Production env, then redeploy | `db-migrate` workflow `check` + admin read |
+| `platform_admin` | Vercel Production `PLATFORM_DATABASE_URL` | `ALTER ROLE` | Vercel Production env, then redeploy | `/v1/admin` read + report worker claim |
+| `agency_runtime` | Vercel Production `AGENCY_DATABASE_URL` | `ALTER ROLE` | Vercel Production env, then redeploy | agency login + one portal read |
+| `schema_reader` | GitHub `PROD_SCHEMA_READER_URL` | `ALTER ROLE` | GitHub production environment secret | `schema-check` workflow |
+| `postgres` | GitHub production `PROD_DATABASE_ADMIN_URL` only | Supabase dashboard → **Reset database password** (not raw SQL; pg_net/internal services) | GitHub production environment secret; never Vercel runtime | `db-migrate` workflow `check` |
 | `backup_reader` | GitHub `BACKUP_DATABASE_URL` | `ALTER ROLE` | GitHub secret | run the backup workflow |
 | `delivery_caller` | Edge Function `DELIVERY_DATABASE_URL` | `ALTER ROLE` | Supabase Edge Function secret | next reminder tick / function log |
+| MFA encryption key | Vercel Production `MFA_ENCRYPTION_KEY` | generate a new 32-byte key only during a planned re-enrollment window | secret manager + Vercel Production env | owner enrolls with the new key before `REQUIRE_OWNER_MFA` |
 | Vercel project token | GitHub `production` / `VERCEL_TOKEN` | Vercel Account Tokens; project scope, 90-day expiry | GitHub production secret | run `deploy.yml` |
 | Vercel bypass | GitHub `production` / `VERCEL_AUTOMATION_BYPASS_SECRET` | Vercel Deployment Protection → Protection Bypass for Automation | GitHub production secret | staged smoke in `deploy.yml` |
 
@@ -261,7 +321,7 @@ recover it from logs or a deployment.
 
 ## 6. Feature toggle (instant or ≤15 min)
 
-`PATCH /v1/admin/clients/{id} {"features":["records","menu","booking"]}` — the cache entry is evicted on the way out, so the next request sees the new feature set. If Redis is down, the cached entry lives up to 15 minutes (the cache TTL); use `redis-cli DEL ck:<sha256>` to force the eviction.
+`PATCH /v1/admin/clients/{id} {"features":["records","menu","booking"]}` — the cache entry is evicted on the way out, so the next request sees the new feature set. The client cache TTL is now 60 seconds (was 15 minutes), so a Redis outage bounds stale entitlements to one minute. For an immediate cross-instance fence use `PATCH {"status":"paused"}`, which also fences at the database (every tenant transaction re-checks `clients.status`).
 
 ## 7. Escape-hatch decision rule
 
@@ -406,10 +466,11 @@ points at a shared dev database or the default Redis DB.
 `deploy.yml` is the only path that can move the production alias. It runs
 after a successful CI run on `main`:
 
-1. `go run ./cmd/migrate check` against production (read-only). Pending
-   migrations, checksum drift, unknown features, an active project tenant
-   with an empty entitlement, or a strict-feature tenant missing a declared
-   feature fail the job before any build is staged.
+1. `go run ./cmd/migrate check --phase expand` against production
+   (read-only). Pending expand migrations, checksum drift, unknown features,
+   an active project tenant with an empty entitlement, or a strict-feature
+   tenant missing a declared feature fail the job before any build is staged.
+   Contract migration 111 is intentionally deferred until after code deploy.
 2. `vercel build --prod`, then `vercel deploy --prebuilt --prod
    --skip-domain`. The alias still points at the previous deployment.
 3. `cmd/smoke` against the staged URL: exact version match, Centrum public
@@ -420,7 +481,9 @@ after a successful CI run on `main`:
    `cmd/smoke` runs again on the production alias. The workflow captures the
    currently aliased deployment first; a failure after promotion promotes that
    previous deployment back with the same API and verifies the old version
-   serves.
+   serves. The captured target must be at or above the active schema's
+   compatibility floor; never restore a pre-MFA or pre-111 binary after the
+   contract phase.
 
 The Vercel CLI is pinned to `66.6.0` for pull/build/deploy. Promotion and
 rollback use the REST API on purpose: CLI 66.6.0's scoped-token preflight
@@ -439,12 +502,15 @@ Required GitHub configuration:
 
 * Environment `production` secret: `VERCEL_TOKEN` (project-scoped is enough
   because promotion uses the REST API).
-* Environment `production` secret: `PROD_DATABASE_ADMIN_URL` (shared with
-  `db-migrate` and `schema-check`).
+* Environment `production` secret: `PROD_SCHEMA_READER_URL` (read-only
+  `schema_reader`, used by `schema-check` and the deploy hard gate).
+* Environment `production` secret: `PROD_DATABASE_ADMIN_URL` (write-capable,
+  used only by `db-migrate`).
 * Environment `production` secret: `VERCEL_AUTOMATION_BYPASS_SECRET` — required
   here because deployment protection blocks the staged URL.
 * Repository/environment variables: `VERCEL_ORG_ID`,
-  `VERCEL_PROJECT_ID`, `PROD_DB_REF`.
+  `VERCEL_PROJECT_ID`, `PROD_DB_REF`, and `MIN_COMPATIBLE_SHA` (the oldest
+  binary allowed to roll back after a contract migration).
 
 A manual Vercel dashboard redeploy bypasses this workflow. Treat it as
 break-glass only: run `go run ./cmd/migrate check` against production first,
@@ -472,9 +538,10 @@ deletes it through `DELETE /v13/deployments/{id}`, and requires a subsequent
 GET to return 404. A failure leaves the deployment unaliased and the workflow
 tries the cleanup again.
 
-`go run ./cmd/migrate` applies:
-1. platform migrations in `internal/db/migrations/` (public schema), then
-2. each project's `projects/<slug>/migrations/*.sql` (its own schema).
+`go run ./cmd/migrate apply --phase all` applies every platform migration,
+then each project's `projects/<slug>/migrations/*.sql`. Production uses
+`--phase expand` for the rolling release and `--phase contract` only after all
+old instances are drained.
 
 On Vercel `RUN_MIGRATIONS=false` (and is forced false): cold starts must not
 replay the ledger, and a preview must never run DDL. Production migrations run
@@ -483,15 +550,32 @@ Environment; it always checks out `main` and runs the same command against the
 admin DSN. The Environment is restricted to protected branches (main).
 GitHub Free does not support required reviewers; on a plan that does, add
 them. The workflow itself also refuses to run from any ref other than main.
-`PROD_DATABASE_ADMIN_URL` is still a repository secret because the same
-read-only secret is used by `schema-check`; move it to the production
-Environment secret when the plan supports environment-scoped secrets and
-update both workflows.
+`PROD_DATABASE_ADMIN_URL` must live only in the `production` Environment (or
+a separate deploy-only repository/secret manager). GitHub Free does not make
+environment labels a secret boundary; on Free, the safest practical option is
+a separate private repository containing only the deployment workflows and
+secrets. `schema-check` no longer uses the admin DSN — it uses the read-only
+`PROD_SCHEMA_READER_URL`.
+Production email DNS must publish Resend SPF, DKIM and DMARC before
+`SIGNUP_ENABLED` or superadmin OTP login is enabled.
 
-**Release order matters.** Merge a migration-only PR to `main`, run
-`db-migrate` with `apply`, then merge the code that depends on the new
-schema. Additive, backward-compatible migrations may ship with their code,
-but the binary must never require a column the database does not have yet.
+**Release order matters.** Migrations are split into `expand`, `contract`,
+and `all` phases. Fresh databases and final verification use `all`.
+
+For the 099–111 security release:
+
+1. Ship the backward-compatible DFD frontend.
+2. Run `db-migrate.yml` with `command=apply`, `phase=expand` (099–110).
+3. Provision `auth_runtime` and the other exact serving roles; deploy the new
+   backend. The deploy gate checks the expand phase.
+4. Verify authenticated admin, agency, staff/MFA, quota, report, and approval
+   paths.
+5. Drain every old backend instance, then run `db-migrate.yml` with
+   `command=apply`, `phase=contract` (111). Run an all-phase check.
+
+The default manual `db-migrate` command is now read-only `status`; `apply`
+must be selected explicitly. A contract-phase apply verifies the complete
+ledger afterward.
 
 **Exception — fail-closed RLS policies (085/086).** These migrations make
 ADK sessions and usage inserts require `app.tenant_id` / `app.client_id`.
@@ -585,7 +669,7 @@ go run ./cmd/migrate plan     # only what apply would still run
 ```
 
 Add `--json` for CI. The `db-migrate` workflow exposes the same modes through
-its `command` input (`apply` is the default). `check` also fails when:
+its `command` input (`status` is the safe default; `apply` must be selected explicitly). `check` also fails when:
 
 * `clients.db_schema` disagrees with a project's `project.json`;
 * the partial unique index `clients_project_schema_key` is missing;
@@ -595,7 +679,8 @@ its `command` input (`apply` is the default). `check` also fails when:
 * the ledger contains a project folder that disappeared from the build;
 * a table in any project schema is missing `ENABLE+FORCE RLS`.
 
-The `schema-check` workflow runs the same read-only check daily. Tests use
+The `schema-check` workflow runs the read-only expand-phase check daily; an
+applied contract migration is still checksum/drift verified. Tests use
 `internal/dbtest` to clone a tenant schema; no feature test may query
 `project_centrum` directly (`scripts/lint-tests.sh`).
 
@@ -621,7 +706,9 @@ in production.
 
 `backup.yml` runs every 2 hours at two offsets, dumps through
 `ops/backup.sh`, and restores the dump into a scratch `postgres:17` in the
-same workflow. Artifacts are retained for 30 days.
+same workflow. The uploaded artifact is retained for 7 days and is not a
+long-term backup; encrypt and move production dumps to offsite storage
+(age/KMS) before relying on them for recovery.
 
 * **RPO:** up to 2 hours when the scheduler runs; GitHub's scheduler is
   best-effort and can be delayed or skipped. The free Supabase plan has no
@@ -681,8 +768,8 @@ Honesty rules enforced in code:
 
 `slo-burn.yml` checks the endpoint hourly and opens/updates the
 `[slo-alert]` issue on a breach. It requires the production admin key as the
-`ADMIN_API_KEY` repository secret; without it the job exits 0 with a notice
-and only manual reads work.
+`ADMIN_API_KEY` secret in the `production` GitHub Environment; without it the
+job exits 0 with a notice and only manual reads work.
 
 Every response carries `X-Instance-Id` (process-boot identity) and
 `Server-Timing: app;dur=<ms>` (application time to first response byte).
@@ -702,7 +789,7 @@ samples are reported separately and excluded from cold/warm origin stats.
 
 - **Latency targets:** p95 `<100ms` on cache hit, p99 `<500ms` on LLM call (provider-dominated).
 - **DB pool:** `MinConns 2, MaxConns 20` per replica. If you see `conn busy` in logs, scale horizontally.
-- **Redis hot keys:** `ck:{hash}` (15m TTL) + `rl:{id}:{min}` (60s TTL) + `quota:{id}:{month}` (30s TTL). On Redis 8 with `allkeys-lru`, 75% `maxmemory` is the recommended ceiling.
+- **Redis hot keys:** `ck:{hash}` (60s TTL) + `rl:{id}:{min}` (60s TTL). Quota Redis values are short-lived rebuildable snapshots; PostgreSQL reservations and usage rows are authoritative. On Redis 8 with `allkeys-lru`, 75% `maxmemory` is the recommended ceiling.
 
 ---
 
@@ -717,7 +804,7 @@ samples are reported separately and excluded from cold/warm origin stats.
 - [x] slog redaction: `Authorization` + any `*password*` / `*secret*` keys → `[REDACTED]`
 - [x] Sentry BeforeSend: same redaction
 - [x] Rate limit + quota
-- [x] Staff-login per-account rate limit + lockout (`authapi`, Redis; fail-open on cache outage)
+- [x] Staff-login per-account rate limit + lockout (`authapi`, Redis; degrades to a per-process bucket on cache outage)
 - [x] Outbound Web Push endpoint allowlist (`internal/pushsafe`; enforced on subscribe and send)
 - [x] Admin audit trail (`087_admin_audit_log.sql`; pre-insert, key fingerprint, no request bodies)
 - [x] Report capability tokens redacted from logs, Sentry breadcrumbs, and panic reports
@@ -743,8 +830,8 @@ samples are reported separately and excluded from cold/warm origin stats.
 - Admin actions are recorded in `public.admin_audit_log` (owner-only). Inspect
   with:
   `select occurred_at, actor, action, target, status from admin_audit_log order by id desc limit 50;`
-  The table is append-only by convention and has no automatic retention job;
-  archive/purge is an explicit operator action.
+  The table is append-only except status/duration completion and owner-only
+  retention. `ops/retention.sql` installs the 365-day purge schedule.
 
 ---
 

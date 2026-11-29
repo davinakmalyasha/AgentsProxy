@@ -26,8 +26,13 @@ func TestAdminAuditWritesRow(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		_, _ = h.pool.Exec(ctx, `DELETE FROM frontend_origins WHERE origin = $1`, origin)
+		// 099 makes the audit log append-only. Test cleanup is an
+		// owner maintenance operation: disable the guard for exactly
+		// this delete, then re-enable it.
+		_, _ = h.pool.Exec(ctx, `ALTER TABLE public.admin_audit_log DISABLE TRIGGER admin_audit_log_guard`)
 		_, _ = h.pool.Exec(ctx,
 			`DELETE FROM admin_audit_log WHERE target LIKE '%' || $1 || '%'`, origin)
+		_, _ = h.pool.Exec(ctx, `ALTER TABLE public.admin_audit_log ENABLE TRIGGER admin_audit_log_guard`)
 	})
 
 	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/admin/origins", strings.NewReader(body))

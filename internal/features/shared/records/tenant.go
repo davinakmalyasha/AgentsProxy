@@ -29,10 +29,12 @@ var ErrTenantLookup = errors.New("tenant lookup failed")
 // TenantInfo is the routing identity of an active tenant. The schema is the
 // value the route gates and tenant transactions must agree on.
 type TenantInfo struct {
-	Active   bool     `json:"active"`
-	Schema   string   `json:"schema"`
-	Vertical string   `json:"vertical"`
-	Features []string `json:"features"`
+	Active             bool     `json:"active"`
+	ClientID           string   `json:"client_id"`
+	MonthlyQuotaTokens int      `json:"monthly_quota_tokens"`
+	Schema             string   `json:"schema"`
+	Vertical           string   `json:"vertical"`
+	Features           []string `json:"features"`
 }
 
 // LookupTenantInfo reports an active client's schema and vertical. A missing
@@ -45,8 +47,9 @@ func LookupTenantInfo(ctx context.Context, q Querier, tenantID string) (TenantIn
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	err := q.QueryRow(cctx,
-		`SELECT db_schema, vertical, features FROM clients WHERE tenant_id=$1 AND status='active'`,
-		tenantID).Scan(&info.Schema, &info.Vertical, &info.Features)
+		`SELECT id::text, monthly_quota_tokens, db_schema, vertical, features
+		   FROM private.tenant_lookup($1) WHERE status='active'`,
+		tenantID).Scan(&info.ClientID, &info.MonthlyQuotaTokens, &info.Schema, &info.Vertical, &info.Features)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return info, nil
 	}
@@ -70,7 +73,7 @@ func CheckTenant(ctx context.Context, q Querier, tenantID string) (bool, error) 
 // (see EvictTenantKnown); the TTL is the backstop, not the mechanism.
 const (
 	knownTenantKeyPrefix = "tknown:"
-	tenantInfoKeyPrefix  = "tinfo:v2:"
+	tenantInfoKeyPrefix  = "tinfo:v3:"
 )
 
 // tenantInfoLoads collapses concurrent cold-cache misses for one

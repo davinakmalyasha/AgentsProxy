@@ -11,7 +11,10 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/net/publicsuffix"
 	"golang.org/x/sync/singleflight"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 )
 
 // errBadSuffix rejects suffix rules that could over-match.
@@ -101,6 +104,36 @@ func NormalizeOrigin(s string) string {
 // "evil-vercel.app" (hyphens are valid label characters against the
 // public suffix), so two dots keep the scope inside one provider's
 // managed namespace.
+// sharedHostingSuffixes are provider-controlled namespaces where a suffix
+// rule can be registered by another customer. A rule such as
+// "-team.vercel.app" matches "evil-team.vercel.app": an attacker can create
+// the project "evil-team" without owning "team".
+var sharedHostingSuffixes = map[string]struct{}{
+	"vercel.app":        {},
+	"netlify.app":       {},
+	"pages.dev":         {},
+	"workers.dev":       {},
+	"github.io":         {},
+	"gitlab.io":         {},
+	"herokuapp.com":     {},
+	"onrender.com":      {},
+	"fly.dev":           {},
+	"railway.app":       {},
+	"surge.sh":          {},
+	"web.app":           {},
+	"firebaseapp.com":   {},
+	"azurewebsites.net": {},
+	"cloudfront.net":    {},
+}
+
+func publicSuffixOf(domain string) string {
+	suf, _ := publicsuffix.PublicSuffix(domain)
+	if _, shared := sharedHostingSuffixes[suf]; shared {
+		return suf
+	}
+	return suf
+}
+
 func ParseSuffix(s string) (string, error) {
 	n := NormalizeOrigin(s)
 	if len(n) < 3 || strings.ContainsAny(n, "/: ") {
@@ -108,9 +141,27 @@ func ParseSuffix(s string) (string, error) {
 	}
 	switch {
 	case strings.HasPrefix(n, "."):
-		// Domain-boundary scope; unchanged from the original format.
+		domain := strings.TrimPrefix(n, ".")
+		// Reject ".com", ".co.uk", ".vercel.app" and similar public
+		// suffixes. A custom domain rule must have a registrable label
+		// below the public suffix.
+		if !strings.Contains(domain, ".") {
+			return "", errBadSuffix
+		}
+		suf := publicSuffixOf(domain)
+		if strings.EqualFold(domain, suf) {
+			return "", errBadSuffix
+		}
+		if _, shared := sharedHostingSuffixes[suf]; shared {
+			return "", errBadSuffix
+		}
 	case strings.HasPrefix(n, "-"):
 		if len(n) < 4 || n[1] == '.' || n[1] == '-' || strings.Count(n, ".") < 2 {
+			return "", errBadSuffix
+		}
+		domain := strings.TrimPrefix(n, "-")
+		suf := publicSuffixOf(domain)
+		if _, shared := sharedHostingSuffixes[suf]; shared {
 			return "", errBadSuffix
 		}
 	default:
@@ -131,8 +182,17 @@ func (s *OriginSet) Allowed(origin string) bool {
 	if _, ok := s.exact[n]; ok {
 		return true
 	}
+	u, err := url.Parse(n)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(scheme == "http" && isLoopbackHost(u.Hostname())) {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
 	for _, suf := range s.suffixes {
-		if strings.HasSuffix(n, suf) {
+		if strings.HasSuffix(host, suf) {
 			return true
 		}
 	}
@@ -240,7 +300,7 @@ func (r *DBResolver) Start(ctx context.Context, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				_ = r.Refresh(ctx)
+				safe.Run("origins.refresh", func() { _ = r.Refresh(ctx) })
 			}
 		}
 	}()

@@ -62,10 +62,18 @@ type ClientEntitlement struct {
 // Paused tenants are included so cmd/migrate can report bad data before the
 // tenant is resumed; callers that serve traffic filter on Status.
 func LoadClientEntitlements(ctx context.Context, pool *pgxpool.Pool) ([]ClientEntitlement, error) {
-	rows, err := pool.Query(ctx,
-		`SELECT tenant_id, db_schema, vertical, features, status
-		   FROM public.clients
-		  ORDER BY tenant_id`)
+	// Pre-102 admin/read-only tooling still needs to inspect the registry.
+	// Once the definer exists, the runtime uses only that narrow path.
+	var hasRegistry bool
+	if err := pool.QueryRow(ctx,
+		`SELECT to_regprocedure('private.tenant_registry()') IS NOT NULL`).Scan(&hasRegistry); err != nil {
+		return nil, err
+	}
+	query := `SELECT tenant_id, db_schema, vertical, features, status FROM public.clients`
+	if hasRegistry {
+		query = `SELECT tenant_id, db_schema, vertical, features, status FROM private.tenant_registry()`
+	}
+	rows, err := pool.Query(ctx, query)
 	if err != nil {
 		return nil, err
 	}

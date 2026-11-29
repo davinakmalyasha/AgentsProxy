@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 	"github.com/davinakmalyasha/agents-proxy/internal/usage"
 )
 
@@ -147,12 +148,12 @@ func (h *Handler) create(vertical string) http.HandlerFunc {
 		clientID := caller.ClientID
 		payloadLen := len(req.Payload)
 		pool := h.Pool
-		go func() {
+		go safe.Run("records-usage", func() {
 			defer mcancel()
 			if err := usage.Record(mctx, pool, nil, clientID, "mimo", "business", payloadLen/4, 0); err != nil {
 				slog.Warn("usage record failed", "client_id", clientID, "err", err)
 			}
-		}()
+		})
 		writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 	}
 }

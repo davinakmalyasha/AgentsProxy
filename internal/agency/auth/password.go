@@ -26,6 +26,11 @@ func ValidPassword(password string) bool {
 	if len(password) < 8 {
 		return false
 	}
+	// bcrypt ignores bytes beyond 72; reject rather than let two
+	// different long passwords authenticate the same account.
+	if len(password) > 72 {
+		return false
+	}
 	var hasLetter, hasDigit bool
 	for _, r := range password {
 		switch {

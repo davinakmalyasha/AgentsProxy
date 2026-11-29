@@ -65,18 +65,116 @@ func TestContractLegacyObjectsAreGone(t *testing.T) {
 			projectSelect, dbSchema, tenantSelect, statusSelect, verticalSelect, featuresSelect, tokenSelect)
 	}
 
-	var runtimeCreate, runtimeResolve bool
+	var runtimeCreate, runtimeResolve, authCreate, authResolve bool
 	if err := pool.QueryRow(ctx, `
 		SELECT has_function_privilege('app_runtime',
 		         'private.staff_session_create(text,uuid,text,timestamp with time zone)','EXECUTE'),
 		       has_function_privilege('app_runtime',
-		         'private.staff_session_resolve(text)','EXECUTE')
-	`).Scan(&runtimeCreate, &runtimeResolve); err != nil {
+		         'private.staff_session_resolve(text)','EXECUTE'),
+		       has_function_privilege('auth_runtime',
+		         'private.staff_session_create(text,uuid,text,timestamp with time zone)','EXECUTE'),
+		       has_function_privilege('auth_runtime',
+		         'private.staff_session_resolve_v2(text)','EXECUTE')
+	`).Scan(&runtimeCreate, &runtimeResolve, &authCreate, &authResolve); err != nil {
 		t.Fatal(err)
 	}
-	if !runtimeCreate || !runtimeResolve {
-		t.Fatalf("app_runtime session privileges create=%v resolve=%v", runtimeCreate, runtimeResolve)
+	if runtimeCreate || runtimeResolve || !authCreate || !authResolve {
+		t.Fatalf("session privileges app=(%v,%v) auth=(%v,%v)", runtimeCreate, runtimeResolve, authCreate, authResolve)
 	}
+}
+
+// TestSecurityHardeningContract pins migration 099: public-schema roles
+// cannot reach tenant/audit tables, the runtime role cannot mutate its
+// own registry or ledger beyond the intended writes, the admin audit
+// trail carries its immutability trigger, and the login audit exists.
+func TestSecurityHardeningContract(t *testing.T) {
+	dsn := migrateDSN()
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set — skipping security contract test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	pool, err := NewPool(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := MigrateAll(ctx, pool); err != nil {
+		t.Fatalf("MigrateAll: %v", err)
+	}
+
+	var anonClients, authClients, rtDeleteClients, rtUpdateUsage, rtDeleteUsage bool
+	var auditTrigger, loginAudit, tokenChecks bool
+	if err := pool.QueryRow(ctx, `
+		SELECT
+		  CASE WHEN to_regrole('anon') IS NULL THEN false
+		       ELSE has_table_privilege('anon','public.clients','SELECT') END,
+		  CASE WHEN to_regrole('authenticated') IS NULL THEN false
+		       ELSE has_table_privilege('authenticated','public.clients','SELECT') END,
+		  has_table_privilege('app_runtime','public.clients','DELETE'),
+		  has_table_privilege('app_runtime','public.usage','UPDATE'),
+		  has_table_privilege('app_runtime','public.usage','DELETE'),
+		  EXISTS (SELECT 1 FROM pg_trigger
+		           WHERE tgname = 'admin_audit_log_guard'
+		             AND tgrelid = 'public.admin_audit_log'::regclass
+		             AND NOT tgisinternal),
+		  to_regclass('public.auth_audit_log') IS NOT NULL,
+		  (SELECT count(*) FROM pg_constraint
+		    WHERE conrelid = 'public.usage'::regclass
+		      AND conname IN ('usage_tokens_in_nonnegative',
+		                      'usage_tokens_out_nonnegative',
+		                      'usage_cost_nonnegative')) = 3
+	`).Scan(&anonClients, &authClients, &rtDeleteClients, &rtUpdateUsage,
+		&rtDeleteUsage, &auditTrigger, &loginAudit, &tokenChecks); err != nil {
+		t.Fatal(err)
+	}
+	if anonClients || authClients {
+		t.Fatalf("public API roles can read clients: anon=%v authenticated=%v", anonClients, authClients)
+	}
+	if rtDeleteClients || rtUpdateUsage || rtDeleteUsage {
+		t.Fatalf("runtime role can mutate protected tables: clientsDelete=%v usageUpdate=%v usageDelete=%v",
+			rtDeleteClients, rtUpdateUsage, rtDeleteUsage)
+	}
+	if !auditTrigger {
+		t.Fatal("admin_audit_log immutability trigger is missing")
+	}
+	if !loginAudit {
+		t.Fatal("auth_audit_log is missing")
+	}
+	if !tokenChecks {
+		t.Fatal("usage CHECK constraints are missing")
+	}
+
+	var loginAuditRuntime, loginAuditInsert, loginAuditSequence bool
+	if err := pool.QueryRow(ctx, `
+		SELECT has_table_privilege('app_runtime','public.auth_audit_log','SELECT'),
+		       has_table_privilege('app_runtime','public.auth_audit_log','INSERT'),
+		       has_sequence_privilege('app_runtime','public.auth_audit_log_id_seq','USAGE')
+	`).Scan(&loginAuditRuntime, &loginAuditInsert, &loginAuditSequence); err != nil {
+		t.Fatal(err)
+	}
+	if loginAuditRuntime {
+		t.Fatal("app_runtime can read the login audit trail")
+	}
+	if !loginAuditInsert || !loginAuditSequence {
+		t.Fatalf("app_runtime cannot append login audit rows: insert=%v sequence=%v",
+			loginAuditInsert, loginAuditSequence)
+	}
+	// Prove the grant is usable, not merely present in the catalog.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL ROLE app_runtime`); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO public.auth_audit_log
+		(tenant_id, subject_hash, event, result) VALUES ('contract','hash','login','success')`); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("app_runtime audit insert failed: %v", err)
+	}
+	_ = tx.Rollback(ctx)
 }
 
 // TestAgencyTablesAreNotRuntimeAccessible pins the boundary between the
@@ -124,7 +222,7 @@ func TestAgencyTablesAreNotRuntimeAccessible(t *testing.T) {
 		t.Fatalf("app_runtime reaches the admin audit trail: select=%v insert=%v sequence=%v",
 			auditSelect, auditInsert, auditSequence)
 	}
-	if !clientsSelect || !recordsInsert {
-		t.Fatalf("app_runtime lost its tenant grants: clients=%v recordsInsert=%v", clientsSelect, recordsInsert)
+	if clientsSelect || !recordsInsert {
+		t.Fatalf("app_runtime registry/tenant grants changed: clients=%v recordsInsert=%v (clients must be false)", clientsSelect, recordsInsert)
 	}
 }

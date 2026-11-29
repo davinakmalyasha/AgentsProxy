@@ -12,7 +12,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,6 +23,31 @@ import (
 
 	"github.com/davinakmalyasha/agents-proxy/internal/auth"
 )
+
+// maxSeedRows bounds a single seeding transaction. The old command
+// accepted any row count, so a typo could ask Postgres to build a
+// billion-row transaction and exhaust WAL/disk.
+const maxSeedRows = 10_000
+
+// benchDSNAllowed keeps this destructive seeder on a disposable local
+// database. It deletes public.clients and writes synthetic business
+// rows; pointing it at staging or production is the one unrecoverable
+// mistake it can make.
+func benchDSNAllowed(dsn string) error {
+	u, err := url.Parse(strings.TrimSpace(dsn))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("invalid admin DSN")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("refusing non-loopback DSN host %q: benchseed is for a disposable local database only", host)
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -42,6 +70,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *adminURL == "" {
 		fmt.Fprintln(stderr, "benchseed: -admin-url or DATABASE_ADMIN_URL is required")
+		return 2
+	}
+	if err := benchDSNAllowed(*adminURL); err != nil {
+		fmt.Fprintln(stderr, "benchseed:", err)
+		return 2
+	}
+	if env := strings.ToLower(strings.TrimSpace(os.Getenv("ENV"))); env != "" && env != "development" {
+		fmt.Fprintf(stderr, "benchseed: refusing to run with ENV=%s; this command deletes a client row\n", env)
+		return 2
+	}
+	if *bookings < 0 || *bookings > maxSeedRows || *records < 0 || *records > maxSeedRows {
+		fmt.Fprintf(stderr, "benchseed: -bookings/-records must be between 0 and %d\n", maxSeedRows)
 		return 2
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)

@@ -19,6 +19,21 @@ import (
 // MigrateAll applies the platform migrations, then every project's own
 // migrations. It is the deploy-step entry point (cmd/migrate and boot).
 func MigrateAll(ctx context.Context, pool *Pool) error {
+	return MigrateAllPhase(ctx, pool, MigrationPhaseAll)
+}
+
+// MigrateAllPhase applies the selected platform phase and, for expand/all,
+// every project migration. Contract runs never touch project schemas.
+func MigrateAllPhase(ctx context.Context, pool *Pool, phase MigrationPhase) error {
+	if phase == MigrationPhaseContract {
+		expand, err := InspectMigrationsPhase(ctx, pool, MigrationPhaseExpand)
+		if err != nil {
+			return fmt.Errorf("contract preflight: %w", err)
+		}
+		if !expand.Clean() {
+			return fmt.Errorf("contract phase requires a clean expand ledger (pending=%d issues=%d)", expand.Pending, len(expand.Issues))
+		}
+	}
 	// Serialize the whole deploy, not just each half. Migrate and
 	// MigrateProjects use their own transaction-scoped locks; without this
 	// outer session lock a project run can start while another deploy is
@@ -35,8 +50,11 @@ func MigrateAll(ctx context.Context, pool *Pool) error {
 		_, _ = conn.Exec(context.Background(),
 			fmt.Sprintf(`SELECT pg_advisory_unlock(%d)`, allMigrationLockID))
 	}()
-	if err := Migrate(ctx, pool); err != nil {
+	if err := MigratePhase(ctx, pool, phase); err != nil {
 		return err
+	}
+	if phase == MigrationPhaseContract {
+		return nil
 	}
 	return MigrateProjects(ctx, pool)
 }

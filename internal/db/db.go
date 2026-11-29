@@ -83,7 +83,7 @@ func NewPoolWithOptions(ctx context.Context, dsn string, opts NewPoolOptions) (*
 		cfg.ConnConfig.RuntimeParams = map[string]string{}
 	}
 	if _, ok := cfg.ConnConfig.RuntimeParams["statement_timeout"]; !ok {
-		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "30000"
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "60000"
 	}
 	if _, ok := cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"]; !ok {
 		cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "15000"

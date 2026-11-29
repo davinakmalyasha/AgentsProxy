@@ -40,8 +40,8 @@ func EnqueueReportJob(ctx context.Context, pool *pgxpool.Pool, tenantID, from, t
 	var job ReportJob
 	err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx,
-			`INSERT INTO report_jobs (tenant_id, from_date, to_date, kind)
-			 VALUES ($1, $2::date, $3::date, $4) RETURNING id::text`,
+			`INSERT INTO report_jobs (tenant_id, from_date, to_date, kind, expires_at)
+			 VALUES ($1, $2::date, $3::date, $4, now() + interval '7 days') RETURNING id::text`,
 			tenantID, from, to, kind).Scan(&job.ID)
 	})
 	if err != nil {

@@ -27,7 +27,11 @@ KEEP="${BENCH_KEEP_DB:-0}"
 PORT="${BENCH_PORT:-$((19080 + $$ % 1000))}"
 PPROF_PORT="${BENCH_PPROF_PORT:-$((16060 + $$ % 1000))}"
 MOCK_PORT="${BENCH_MOCK_PORT:-$((18080 + $$ % 1000))}"
-ADMIN_KEY="${BENCH_ADMIN_KEY:-bench-admin-key-0123456789abcdef0123456789abcdef}"
+# Generated per run and handed to both the server and the harness via
+# environment. A committed bench key is a production-looking secret that
+# people copy; it also ends up in `ps` when passed as a flag.
+ADMIN_KEY="${BENCH_ADMIN_KEY:-$(openssl rand -hex 32)}"
+export BENCH_ADMIN_KEY="$ADMIN_KEY"
 SERVER_PID=""
 MOCK_PID=""
 CPU_PID=""
@@ -66,9 +70,6 @@ if [ -n "${BENCH_BASE_URL:-}" ]; then
     go run ./cmd/bench \
         -base-url "$BENCH_BASE_URL" \
         -tenant "${BENCH_TENANT:-centrum}" \
-        -client-token "${BENCH_CLIENT_TOKEN:-}" \
-        -staff-token "${BENCH_STAFF_TOKEN:-}" \
-        -admin-key "${BENCH_ADMIN_KEY:-}" \
         -concurrency "$REMOTE_CONC" -warmup "$WARMUP" -duration "$DURATION" \
         -rps "${BENCH_RPS:-0.5}" \
         $CACHE_BUST_FLAG \
@@ -80,12 +81,9 @@ if [ -n "${BENCH_BASE_URL:-}" ]; then
     exit "$code"
 fi
 
-if [ -f .env.test ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . ./.env.test
-    set +a
-fi
+# shellcheck source=load-env.sh
+. ./scripts/load-env.sh
+load_env .env.test
 : "${TEST_DATABASE_ADMIN_URL:?set TEST_DATABASE_ADMIN_URL (local admin DSN)}"
 : "${TEST_DATABASE_URL:?set TEST_DATABASE_URL (local runtime DSN)}"
 BENCH_REDIS_URL="${BENCH_REDIS_URL:-redis://localhost:6379/14}"
@@ -106,7 +104,7 @@ DATABASE_ADMIN_URL="$BENCH_ADMIN_URL" \
 LLM_API_KEY=bench-unused \
 ADMIN_API_KEY=bench-unused \
 ALLOW_ORIGINS='*' \
-go run ./cmd/migrate apply >/dev/null
+go run ./cmd/migrate apply --phase all >/dev/null
 
 SEED_OUT=$(go run ./cmd/benchseed \
     -admin-url "$BENCH_ADMIN_URL" \
@@ -114,6 +112,8 @@ SEED_OUT=$(go run ./cmd/benchseed \
     -bookings "${BENCH_BOOKINGS:-500}" \
     -records "${BENCH_RECORDS:-500}") || exit 1
 eval "$SEED_OUT"
+# Hand credentials to the harness via the environment, not argv.
+export BENCH_CLIENT_TOKEN BENCH_STAFF_TOKEN BENCH_STAFF_EMAIL BENCH_STAFF_PASSWORD
 
 # Redis DB 14 is reserved for benchmarks; never flush the developer DB 0.
 REDIS_CLI="${REDIS_CLI:-}"
@@ -213,11 +213,7 @@ set +e
 go run ./cmd/bench \
     -base-url "http://127.0.0.1:$PORT" \
     -tenant centrum \
-    -client-token "$BENCH_CLIENT_TOKEN" \
-    -staff-token "$BENCH_STAFF_TOKEN" \
     -staff-email "$BENCH_STAFF_EMAIL" \
-    -staff-password "$BENCH_STAFF_PASSWORD" \
-    -admin-key "$ADMIN_KEY" \
     -concurrency "$CONC" -warmup "$WARMUP" -duration "$DURATION" \
     -rps "${BENCH_RPS:-0}" \
     -scenarios "$SCENARIOS" \

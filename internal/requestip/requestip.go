@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -21,6 +22,7 @@ import (
 var (
 	trustedMu   sync.RWMutex
 	trustedNets []netip.Prefix
+	proxyMode   = "overwrite"
 	configured  bool
 )
 
@@ -39,7 +41,14 @@ func parseTrustedCIDRs(cidrs []string) []netip.Prefix {
 			continue
 		}
 		if !strings.Contains(part, "/") {
-			part += "/32"
+			// A bare IPv6 proxy address used to become an IPv6 /32,
+			// trusting an enormous range. Use the address's full width.
+			ip, err := netip.ParseAddr(part)
+			if err != nil {
+				continue
+			}
+			bits := ip.Unmap().BitLen()
+			part = ip.String() + "/" + strconv.Itoa(bits)
 		}
 		if p, err := netip.ParsePrefix(part); err == nil {
 			nets = append(nets, p)
@@ -52,9 +61,20 @@ func parseTrustedCIDRs(cidrs []string) []netip.Prefix {
 // are skipped (fail closed: an unparsable CIDR trusts nothing new).
 // Unconfigured processes keep loopback-only trust.
 func ConfigureTrustedProxies(cidrs []string) {
+	ConfigureTrustedProxiesWithMode(cidrs, "overwrite")
+}
+
+// ConfigureTrustedProxiesWithMode installs the trusted-proxy set and the
+// explicit forwarding topology. overwrite trusts the leftmost XFF entry
+// because the edge owns it; append walks right-to-left past trusted hops.
+func ConfigureTrustedProxiesWithMode(cidrs []string, mode string) {
+	if mode != "append" {
+		mode = "overwrite"
+	}
 	trustedMu.Lock()
 	defer trustedMu.Unlock()
 	trustedNets = parseTrustedCIDRs(cidrs)
+	proxyMode = mode
 	configured = true
 }
 
@@ -65,6 +85,12 @@ func currentTrusted() []netip.Prefix {
 		return defaultTrusted()
 	}
 	return trustedNets
+}
+
+func currentMode() string {
+	trustedMu.RLock()
+	defer trustedMu.RUnlock()
+	return proxyMode
 }
 
 func onVercel() bool {
@@ -88,6 +114,7 @@ func trustedPeerAddr(remoteAddr string) bool {
 	if err != nil {
 		return false
 	}
+	ip = ip.Unmap()
 	for _, p := range currentTrusted() {
 		if p.Contains(ip) {
 			return true
@@ -101,7 +128,33 @@ func cleanIP(s string) string {
 	if err != nil || !ip.IsValid() {
 		return ""
 	}
+	// Unmap ::ffff:1.2.3.4 and strip IPv6 zones so all spellings of the
+	// same caller share one limiter/audit identity.
+	ip = ip.Unmap()
+	if ip.Is6() {
+		ip = ip.WithZone("")
+	}
 	return ip.String()
+}
+
+// RateKey canonicalizes an address for rate-limit buckets. IPv6 clients
+// routinely control an entire /64, so keying on the full address hands them
+// unlimited fresh buckets. IPv4 keeps /32.
+func RateKey(ip string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return strings.TrimSpace(ip)
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	addr = addr.WithZone("")
+	p, err := addr.Prefix(64)
+	if err != nil {
+		return addr.String()
+	}
+	return p.Masked().String()
 }
 
 // ClientIP returns the caller IP: forwarding headers only from trusted
@@ -110,22 +163,56 @@ func cleanIP(s string) string {
 func ClientIP(r *http.Request) string {
 	// Single VERCEL lookup per request (was two: TrustedPeer + below).
 	isVercel := onVercel()
-	if isVercel || trustedPeerAddr(r.RemoteAddr) {
-		// Vercel documents X-Forwarded-For as overwritten and identical
-		// to X-Real-IP. Prefer it so a client-supplied X-Real-IP cannot
-		// win there.
-		if isVercel {
-			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-				if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
-					return ip
-				}
+	if isVercel {
+		// Vercel controls X-Vercel-Forwarded-For and X-Forwarded-For at
+		// its edge. Prefer the platform-specific header when present.
+		if xff := r.Header.Get("X-Vercel-Forwarded-For"); xff != "" {
+			if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+				return ip
+			}
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+				return ip
 			}
 		}
 		if ip := cleanIP(r.Header.Get("X-Real-IP")); ip != "" {
 			return ip
 		}
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+	} else if trustedPeerAddr(r.RemoteAddr) {
+		if currentMode() == "append" {
+			// The proxy appends the TCP peer to XFF. Walk from the nearest
+			// hop leftwards, skip every trusted proxy, and take the first
+			// untrusted address. A client-supplied leftmost entry therefore
+			// cannot choose its own bucket.
+			parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				ip := cleanIP(parts[i])
+				if ip == "" {
+					continue
+				}
+				addr, _ := netip.ParseAddr(ip)
+				trusted := false
+				for _, p := range currentTrusted() {
+					if p.Contains(addr) {
+						trusted = true
+						break
+					}
+				}
+				if !trusted {
+					return ip
+				}
+			}
+		} else {
+			// overwrite: the edge owns the leftmost XFF entry. Prefer it
+			// over X-Real-IP so a client-controlled X-Real-IP cannot win
+			// when both headers are present.
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				if ip := cleanIP(strings.Split(xff, ",")[0]); ip != "" {
+					return ip
+				}
+			}
+			if ip := cleanIP(r.Header.Get("X-Real-IP")); ip != "" {
 				return ip
 			}
 		}

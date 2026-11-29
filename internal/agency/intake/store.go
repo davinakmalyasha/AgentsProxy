@@ -82,25 +82,30 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 	defer tx.Rollback(ctx)
 
 	// 1. Idempotency: return the existing order untouched.
+	//
+	// The key is scoped to the authenticated user. A global key lookup
+	// let anyone who guessed or observed a key receive another user's
+	// order and (worse) attach it to their own account via the old
+	// COALESCE(user_id) claim. Same-user retries still match; another
+	// user's key is simply a new order.
 	if idempotencyKey != "" {
+		// Serialize retries for the same user/key. The database unique index
+		// is user-scoped; without this lock two concurrent first requests can
+		// both miss and one would surface a unique violation.
+		if _, err := tx.Exec(ctx,
+			`SELECT pg_advisory_xact_lock(hashtextextended(COALESCE($2::text,'guest') || E'\\0' || $1, 0))`,
+			idempotencyKey, userID); err != nil {
+			return nil, err
+		}
 		var existing CreatedOrder
 		var amount pgtype.Numeric
 		err := tx.QueryRow(ctx, `SELECT id, total_amount, status, lead_id, package_id, created_at
-			FROM orders WHERE idempotency_key = $1`, idempotencyKey,
+			FROM orders
+			WHERE idempotency_key = $1
+			  AND ($2::bigint IS NULL OR user_id = $2)`,
+			idempotencyKey, userID,
 		).Scan(&existing.ID, &amount, &existing.Status, &existing.LeadID, &existing.PackageID, &existing.CreatedAt)
 		if err == nil {
-			if userID != nil {
-				if _, err := tx.Exec(ctx, `UPDATE orders SET user_id = COALESCE(user_id, $1) WHERE id = $2`,
-					*userID, existing.ID); err != nil {
-					return nil, err
-				}
-				if err := linkUserLead(ctx, tx, *userID, existing.LeadID); err != nil {
-					return nil, err
-				}
-				if err := tx.Commit(ctx); err != nil {
-					return nil, err
-				}
-			}
 			existing.TotalAmount = numericFloat(amount)
 			existing.IsDuplicate = true
 			return &existing, nil
@@ -110,7 +115,11 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 		}
 	}
 
-	// 2. Find-or-create lead by WhatsApp.
+	// 2. Find-or-create lead by WhatsApp. An existing lead is shared CRM
+	// state: a new order must never rewrite its name/business or claim it for
+	// the caller. The old unconditional UPDATE plus linkUserLead let anyone
+	// who knew a customer's phone number attach themselves to the lead and
+	// inherit that customer's historical orders.
 	whatsapp := strings.TrimSpace(req.Whatsapp)
 	var leadID int64
 	err = tx.QueryRow(ctx, `SELECT id FROM leads WHERE whatsapp = $1 AND deleted_at IS NULL`, whatsapp).Scan(&leadID)
@@ -123,13 +132,6 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 		}
 	} else if err != nil {
 		return nil, err
-	} else {
-		_, err = tx.Exec(ctx, `UPDATE leads SET name = $1,
-			business_name = COALESCE($2, business_name) WHERE id = $3`,
-			strings.TrimSpace(req.Name), req.BusinessName, leadID)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	// 3. Package pricing: discount wins when present.
@@ -177,25 +179,12 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 		return nil, err
 	}
 
-	if userID != nil {
-		if err := linkUserLead(ctx, tx, *userID, leadID); err != nil {
-			return nil, err
-		}
-	}
+	// orders.user_id is the only ownership link. Do not attach the caller to
+	// a shared lead: that is an unverified claim and grants access to every
+	// order already attached to the same phone number.
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return &created, nil
-}
-
-// linkUserLead attaches the user to the order's lead when no other account
-// owns it. orders.user_id is the primary ownership link; this keeps CRM
-// filtering (users.lead_id) useful without ever stealing another account.
-func linkUserLead(ctx context.Context, tx pgx.Tx, userID, leadID int64) error {
-	_, err := tx.Exec(ctx, `UPDATE users u SET lead_id = $1
-		WHERE u.id = $2 AND u.lead_id IS NULL AND u.deleted_at IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM users x WHERE x.lead_id = $1 AND x.id <> $2)`,
-		leadID, userID)
-	return err
 }

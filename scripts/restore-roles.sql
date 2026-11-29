@@ -8,11 +8,22 @@
 --
 -- The attributes mirror the migrations:
 --   app_runtime     LOGIN  NOBYPASSRLS  tenant traffic
+--   platform_admin  LOGIN  NOBYPASSRLS  admin REST / report + maintenance RPCs
+--   agency_runtime  LOGIN  NOBYPASSRLS  DFD agency plane
+--   auth_runtime    LOGIN  NOBYPASSRLS  staff session/MFA plane
+--   schema_reader   LOGIN  NOBYPASSRLS  read-only migration/drift checks
 --   auth_definer    NOLOGIN BYPASSRLS  session directory
 --   delivery_worker NOLOGIN BYPASSRLS  notification definers
 --   delivery_caller LOGIN  NOBYPASSRLS  Edge Function entry point
 --   report_definer  NOLOGIN BYPASSRLS  report manifest
+--   report_worker   NOLOGIN BYPASSRLS  deferred report job transitions
 --   quota_reader    NOLOGIN BYPASSRLS  month_tokens definer
+--   quota_owner     NOLOGIN BYPASSRLS  durable reservation ledger
+--   money_reader    NOLOGIN BYPASSRLS  range_summary definer
+--   registry_reader NOLOGIN BYPASSRLS  clients lookup definers
+--   approval_owner  NOLOGIN BYPASSRLS  mutating-tool approval capabilities
+--   mfa_owner       NOLOGIN BYPASSRLS  encrypted staff MFA records
+--   maintenance_owner NOLOGIN BYPASSRLS fixed-cutoff retention purge
 --   backup_reader   LOGIN  BYPASSRLS   pg_dump only
 
 \set ON_ERROR_STOP on
@@ -21,6 +32,18 @@ DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_runtime') THEN
     CREATE ROLE app_runtime LOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'platform_admin') THEN
+    CREATE ROLE platform_admin LOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agency_runtime') THEN
+    CREATE ROLE agency_runtime LOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_runtime') THEN
+    CREATE ROLE auth_runtime LOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'schema_reader') THEN
+    CREATE ROLE schema_reader LOGIN;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_definer') THEN
     CREATE ROLE auth_definer NOLOGIN;
@@ -36,6 +59,27 @@ BEGIN
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quota_reader') THEN
     CREATE ROLE quota_reader NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'quota_owner') THEN
+    CREATE ROLE quota_owner NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'money_reader') THEN
+    CREATE ROLE money_reader NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'report_worker') THEN
+    CREATE ROLE report_worker NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'registry_reader') THEN
+    CREATE ROLE registry_reader NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'approval_owner') THEN
+    CREATE ROLE approval_owner NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mfa_owner') THEN
+    CREATE ROLE mfa_owner NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'maintenance_owner') THEN
+    CREATE ROLE maintenance_owner NOLOGIN;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'backup_reader') THEN
     CREATE ROLE backup_reader LOGIN;
@@ -70,9 +114,20 @@ BEGIN
 END $$;
 
 ALTER ROLE app_runtime      LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE platform_admin   LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE agency_runtime   LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE auth_runtime     LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE schema_reader    LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE auth_definer     NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE delivery_worker  NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE delivery_caller  LOGIN  NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE report_definer   NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE report_worker    NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE quota_reader     NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE quota_owner      NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE money_reader     NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE registry_reader  NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE approval_owner   NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE mfa_owner        NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+ALTER ROLE maintenance_owner NOLOGIN BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
 ALTER ROLE backup_reader    LOGIN  BYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;

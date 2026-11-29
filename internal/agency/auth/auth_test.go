@@ -80,7 +80,7 @@ func TestHasScope(t *testing.T) {
 	if HasScope([]string{"read"}, "write") {
 		t.Fatal("unexpected write scope")
 	}
-	if !HasScope([]string{"*"}, "anything") {
-		t.Fatal("expected wildcard to grant")
+	if HasScope([]string{"*"}, "anything") {
+		t.Fatal("wildcard must not grant")
 	}
 }

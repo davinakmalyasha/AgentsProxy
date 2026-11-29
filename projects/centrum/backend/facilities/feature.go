@@ -176,12 +176,25 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if req.CloseTime == "" {
 		req.CloseTime = "22:00"
 	}
-	if req.OpenTime >= req.CloseTime {
+	// Validate the clock grammar before Postgres does. A bogus "25:99"
+	// used to surface as a 500 from the ::time cast; lexicographic
+	// comparison also wrongly accepted e.g. "9:00" > "10:00".
+	openAt, err := time.Parse("15:04", req.OpenTime)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "open_time must be HH:MM")
+		return
+	}
+	closeAt, err := time.Parse("15:04", req.CloseTime)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "close_time must be HH:MM")
+		return
+	}
+	if !openAt.Before(closeAt) {
 		records.WriteJSONError(w, http.StatusBadRequest, "open_time must be before close_time")
 		return
 	}
 	var id string
-	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		return tx.QueryRow(r.Context(),
 			`INSERT INTO sports_facilities (tenant_id, name, type, capacity, price_per_hour, open_time, close_time, status, sort_order)
 			 VALUES ($1,$2,$3,$4,$5,$6::time,$7::time,$8,$9) RETURNING id::text`,
@@ -381,11 +394,19 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		idx++
 	}
 	if req.OpenTime != nil {
+		if _, err := time.Parse("15:04", *req.OpenTime); err != nil {
+			records.WriteJSONError(w, http.StatusBadRequest, "open_time must be HH:MM")
+			return
+		}
 		sets = append(sets, "open_time = $"+strconv.Itoa(idx)+"::time")
 		args = append(args, *req.OpenTime)
 		idx++
 	}
 	if req.CloseTime != nil {
+		if _, err := time.Parse("15:04", *req.CloseTime); err != nil {
+			records.WriteJSONError(w, http.StatusBadRequest, "close_time must be HH:MM")
+			return
+		}
 		sets = append(sets, "close_time = $"+strconv.Itoa(idx)+"::time")
 		args = append(args, *req.CloseTime)
 		idx++
