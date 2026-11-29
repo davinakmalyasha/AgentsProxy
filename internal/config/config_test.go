@@ -439,6 +439,15 @@ func TestLoad_AuthDatabaseRefMustMatch(t *testing.T) {
 	}
 }
 
+func TestDSNHostEmptyIsNotRemote(t *testing.T) {
+	if host, ok := dsnHost(""); ok || host != "" {
+		t.Fatalf("empty DSN resolved to host=%q ok=%v; it must be treated as unset", host, ok)
+	}
+	if host, ok := dsnHost("   "); ok || host != "" {
+		t.Fatalf("blank DSN resolved to host=%q ok=%v; it must be treated as unset", host, ok)
+	}
+}
+
 func TestDSNMatchesRef(t *testing.T) {
 	cases := []struct {
 		dsn  string

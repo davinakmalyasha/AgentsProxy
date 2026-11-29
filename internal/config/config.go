@@ -692,6 +692,9 @@ func dsnMatchesRef(dsn, ref string) (bool, error) {
 }
 
 func dsnHost(dsn string) (string, bool) {
+	if strings.TrimSpace(dsn) == "" {
+		return "", false
+	}
 	cfg, err := pgx.ParseConfig(strings.TrimSpace(dsn))
 	if err != nil || strings.TrimSpace(cfg.Host) == "" {
 		return "", false
