@@ -8,7 +8,7 @@ import (
 
 func TestSignJWTFromPreservesAbsoluteSessionStart(t *testing.T) {
 	secret := strings.Repeat("s", 32)
-	started := time.Now().Add(-8 * 24 * time.Hour)
+	started := time.Now().Add(-91 * 24 * time.Hour)
 
 	token, err := SignJWTFrom(secret, 24*time.Hour, 42, "CLIENT", 3, started)
 	if err != nil {
@@ -22,7 +22,7 @@ func TestSignJWTFromPreservesAbsoluteSessionStart(t *testing.T) {
 		t.Fatalf("session start = %v, want %v", claims.SessionStart(), started)
 	}
 	if !sessionExpired(claims) {
-		t.Fatal("a token older than the 7-day absolute cap was accepted")
+		t.Fatal("a token older than the 90-day absolute cap was accepted")
 	}
 }
 

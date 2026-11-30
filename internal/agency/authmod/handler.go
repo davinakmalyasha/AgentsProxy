@@ -462,6 +462,12 @@ func (h *Handler) loginVerify(w http.ResponseWriter, r *http.Request) {
 // cookie out. Unknown verified emails JIT-provision CLIENT accounts
 // ("Get started"); existing accounts link by verified email. Roles never
 // come from Google.
+//
+// Staff rows (SUPERADMIN, EDITOR) may also sign in with Google, but only
+// when the verified Google email already belongs to that staff row: the
+// subject is linked, then the same second step as password login applies
+// (email OTP for SUPERADMIN, direct session for EDITOR). Google never
+// creates a staff row and never widens what the account can do.
 func (h *Handler) google(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		IDToken string `json:"idToken"`
@@ -493,6 +499,26 @@ func (h *Handler) google(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
+		// No linked subject yet. A verified Google email that already
+		// belongs to a staff row links the subject to that row — no new
+		// account is created, so the signup gate does not apply. This is
+		// how an existing admin enables Google sign-in for themselves.
+		if staff, sver, serr := h.store.FindByEmail(r.Context(), claims.Email); serr == nil {
+			if staff.Role != "CLIENT" {
+				if lerr := h.store.LinkGoogleSub(r.Context(), staff.ID, claims.Subject); lerr != nil {
+					h.logger.ErrorContext(r.Context(), "google staff link failed", "error", lerr)
+					response.Internal(w)
+					return
+				}
+				user, version = staff, sver
+				h.staffGoogle(w, r, user)
+				return
+			}
+		} else if !errors.Is(serr, pgx.ErrNoRows) {
+			h.logger.ErrorContext(r.Context(), "google email lookup failed", "error", serr)
+			response.Internal(w)
+			return
+		}
 		// The password door honours SIGNUP_ENABLED; the Google door used
 		// to JIT-provision regardless, which made self-registration
 		// possible while operators believed it was off.
@@ -504,7 +530,16 @@ func (h *Handler) google(w http.ResponseWriter, r *http.Request) {
 		user, version, err = h.linkOrProvision(r.Context(), claims)
 		if err != nil {
 			if errors.Is(err, errGoogleStaff) {
-				response.Forbidden(w, "Staff accounts must use password + email code")
+				// Race with a concurrently created staff row: resolve it
+				// down the staff path instead of failing with a stale
+				// "use password" message.
+				if staff, _, serr := h.store.FindByEmail(r.Context(), claims.Email); serr == nil && staff.Role != "CLIENT" {
+					if lerr := h.store.LinkGoogleSub(r.Context(), staff.ID, claims.Subject); lerr == nil {
+						h.staffGoogle(w, r, staff)
+						return
+					}
+				}
+				response.Forbidden(w, "Staff Google sign-in failed, try again")
 				return
 			}
 			h.logger.ErrorContext(r.Context(), "google provision failed", "error", err)
@@ -512,15 +547,40 @@ func (h *Handler) google(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Defense in depth: the Google door is for clients, never staff. This
-	// also catches a staff row linked by an older build.
+	// A linked staff row signs in through the same staff path as a fresh
+	// link (this also covers rows linked by an older build).
 	if user.Role != "CLIENT" {
-		response.Forbidden(w, "Staff accounts must use password + email code")
+		h.staffGoogle(w, r, user)
 		return
 	}
 	token, err := platformauth.SignJWT(h.jwtSecret, h.jwtTTL, user.ID, user.Role, version)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "google sign failed", "error", err)
+		response.Internal(w)
+		return
+	}
+	h.setCookie(w, token)
+	response.OK(w, map[string]any{"user": user}, "Login successful")
+}
+
+// staffGoogle completes a Google sign-in for a staff row: SUPERADMIN gets
+// the same email-OTP second step as password login, EDITOR gets a session
+// directly, mirroring the password flow per role. The version is read
+// fresh so a revocation between link and sign-in still fails closed.
+func (h *Handler) staffGoogle(w http.ResponseWriter, r *http.Request, user User) {
+	if user.Role == "SUPERADMIN" {
+		h.startOTP(w, r, user)
+		return
+	}
+	version, err := h.store.TokenVersion(r.Context(), user.ID)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "google staff version failed", "error", err)
+		response.Internal(w)
+		return
+	}
+	token, err := platformauth.SignJWT(h.jwtSecret, h.jwtTTL, user.ID, user.Role, version)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "google staff sign failed", "error", err)
 		response.Internal(w)
 		return
 	}

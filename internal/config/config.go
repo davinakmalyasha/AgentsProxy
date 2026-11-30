@@ -291,8 +291,8 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if jwtHours > 24 {
-		return nil, fmt.Errorf("JWT_TTL_HOURS must be <= 24; got %d", jwtHours)
+	if jwtHours < 1 || jwtHours > 2160 {
+		return nil, fmt.Errorf("JWT_TTL_HOURS must be 1-2160 (90 days max); got %d", jwtHours)
 	}
 	c.AgencyJWTTTL = time.Duration(jwtHours) * time.Hour
 	// Strict booleans: an unrecognised value is a boot error, not a
