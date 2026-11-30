@@ -383,16 +383,13 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		}
 		// The price is always the server's number. The old code branched on
 		// role and let an owner's client-supplied `price` through, and —
-		// worse — swallowed every pricing error and fell back to 0:
-		//
-		//   price = 0 // fallback, akan diisi trigger? keep 0 for now
-		//
-		// Nothing ever filled it in. With no pricing rule covering the
-		// date, a booking committed at Rp0: it looked free on the
-		// schedule, counted as a booking in reports, and stayed unpaid
-		// forever because payment_status treats a 0 price as unpaid.
-		// Refusing the booking is the honest outcome — the owner has to
-		// set up pricing before taking money for a slot.
+		// worse — swallowed every pricing error and fell back to 0, so
+		// with no pricing rule covering the date a booking committed at
+		// Rp0: it looked free on the schedule, counted as a booking in
+		// reports, and stayed unpaid forever because payment_status
+		// treats a 0 price as unpaid. Refusing the booking is the honest
+		// outcome — the owner has to set up pricing before taking money
+		// for a slot.
 		rule, price, err := pricing.RuleAndPriceFor(r.Context(), tx, idn.TenantID(), date, start, end)
 		if err != nil {
 			return err

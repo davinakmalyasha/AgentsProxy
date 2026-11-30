@@ -1,3 +1,14 @@
+# ARCHIVED 2026-12-01 — November hardening sprint tracker.
+
+This was the working tracker for the four-audit review batch, not a
+contract: targets, checklists and per-PR ship notes are frozen in time. The
+durable rules live in `docs/GOVERNANCE.md`, `docs/SECURITY-APIS.md`,
+`SECURITY.md` and `RUNBOOK.md`. One residual item is still open: a required
+reviewer needs GitHub Team plus a second trusted person ("Accepted risks"
+below) — track that as an ops todo, not from this file.
+
+---
+
 # Architecture hardening — November 2026
 
 Status: **P0/P1/P2, security-polish, and exit-gate controls are implemented; A-10 is live and verified in production. Remaining accepted risks and operational gaps are marked.** This document is the single tracker for the four-audit review (routing/layering, database/RLS, auth/isolation, docs/ops/CI). An item is only marked `[x]` when the code is merged and the named verification passes.
@@ -195,7 +206,7 @@ external decision pending · `[ ]` open · `[-]` accepted residual, documented.
 - [x] **A-13 Performance baseline.** `cmd/bench`, `cmd/benchseed`, and
   `scripts/bench.sh` produce per-scenario p50/p90/p95/p99, throughput,
   status/error distributions, pprof, Redis stats, and hot-path `EXPLAIN`
-  plans. `docs/PERF-BASELINE-2026-11.md` records the first baseline and the
+  plans. `docs/archive/PERF-BASELINE-2026-11.md` records the first baseline and the
   top five bottlenecks.
 - [x] **A-14 Strict feature rollout.** `project.json` can set
   `strict_features: true`, which makes its `features` list a minimum
@@ -411,7 +422,7 @@ architecture work above.
     240-second run measured warm p95 108–142 ms with server p95 4–15 ms;
     a 4-instance burst measured cold p95 1.67 s with server p95 3.5 ms. The
     earlier multi-second tail is cold/network, not handler time. See
-    `docs/PERF-BASELINE-2026-11.md`.
+    `docs/archive/PERF-BASELINE-2026-11.md`.
 - Production/staging rollout of A-10 and A-13 is complete for production.
   The production token remains project-scoped; team/full-account scope is not
   required because promotion uses the REST API.
@@ -448,7 +459,7 @@ architecture work above.
 - The performance baseline is local + read-only production probes. The
   labeled run measured warm p95 108–142 ms and cold p95 1.67 s; server time
   is 4–15 ms warm. Production staff/admin writes and agent latency remain
-  unmeasured. See `docs/PERF-BASELINE-2026-11.md`.
+  unmeasured. See `docs/archive/PERF-BASELINE-2026-11.md`.
 
 ## Implementation map
 
@@ -484,7 +495,7 @@ architecture work above.
 | A-10 | `.github/workflows/deploy.yml`, `vercel.json`, `cmd/smoke/*`, `.github/workflows/smoke.yml`, `RUNBOOK.md`, `ops/RUNBOOK-vercel.md` |
 | A-11 | `internal/features/entitlement.go`, `cmd/server/main.go`, `internal/api/tenant_health.go`, `cmd/migrate/main.go` |
 | A-12 | `cmd/testdb/*`, `scripts/test-local.sh`, `.env.test.example`, `.github/workflows/ci.yml` |
-| A-13 | `cmd/bench/*`, `cmd/benchseed/*`, `scripts/bench.sh`, `docs/PERF-BASELINE-2026-11.md` |
+| A-13 | `cmd/bench/*`, `cmd/benchseed/*`, `scripts/bench.sh`, `docs/archive/PERF-BASELINE-2026-11.md` |
 | A-14 | `internal/agentconfig/{config,load}.go`, `internal/features/entitlement.go`, `projects/centrum/project.json` |
 | A-15 | `.github/workflows/{backup,smoke,perf-guard}.yml` |
 | A-16 | `.github/workflows/*.yml`, `.github/dependabot.yml` |

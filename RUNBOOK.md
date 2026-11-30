@@ -713,7 +713,7 @@ Production and staging run PostgreSQL 17. CI and `docker-compose.yml` use
 `postgres:17-alpine` so a migration cannot pass on an older server and fail
 in production.
 
-**Phase 4 note:** migrations `007`–`010` (sports vertical) create custom tables with RLS. Migration `008` runs `CREATE EXTENSION btree_gist` (needs superuser) — migrations run on the admin pool, so this is fine. The booking exclusion constraint (`tsrange`, NOT `tstzrange` — see ARCHITECTURE §3) prevents double-bookings at the DB level; a concurrent double-book surfaces as HTTP `409 slot already booked`.
+**Phase 4 note:** migrations `007`–`010` (sports vertical, now in `project_centrum` via Centrum `0001`) create custom tables with RLS. Migration `008` runs `CREATE EXTENSION btree_gist` (needs superuser) — migrations run on the admin pool, so this is fine. The booking exclusion constraint (`tsrange`, NOT `tstzrange` — see ARCHITECTURE §3) prevents double-bookings at the DB level; a concurrent double-book surfaces as HTTP `409 slot already booked`.
 
 ---
 
