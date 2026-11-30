@@ -37,6 +37,7 @@ type Project struct {
 	TestimonialAuthor *string         `json:"testimonialAuthor"`
 	MaintenanceStatus string          `json:"maintenanceStatus"`
 	DomainExpiryDate  *time.Time      `json:"domainExpiryDate"`
+	CompletionDate    *time.Time      `json:"completionDate"`
 	SEOTitle          *string         `json:"seoTitle"`
 	SEODescription    *string         `json:"seoDescription"`
 	ViewsCount        int             `json:"viewsCount"`

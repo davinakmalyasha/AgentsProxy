@@ -41,6 +41,7 @@ func Register() {
 func routes(r chi.Router, deps features.BuilderDeps) {
 	h := &handler{pool: deps.Pool}
 	r.Post("/", h.create)
+	r.Get("/balance", h.balance)
 	r.Get("/", h.list)
 	r.Get("/{id}", records.WithValidID(h.getOne))
 	r.Patch("/{id}", records.WithValidID(h.patch))
@@ -202,6 +203,69 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	records.WriteJSON(w, http.StatusCreated, map[string]string{"id": id})
+}
+
+func (h *handler) balance(w http.ResponseWriter, r *http.Request) {
+	// Staff-safe single-booking balance. RequireIdentity (not RequireOwner)
+	// so pegawai can record a payment without reading the revenue ledger.
+	// It returns only aggregates for one booking — no payment rows, no
+	// history, no other bookings. Strict no-tolerance: outstanding is
+	// exact effective minus paid, and create rejects anything above it.
+	idn := records.RequireIdentity(w, r)
+	if idn == nil {
+		return
+	}
+	bookingID := strings.TrimSpace(r.URL.Query().Get("booking_id"))
+	if bookingID == "" {
+		records.WriteJSONError(w, http.StatusBadRequest, "booking_id required")
+		return
+	}
+	if _, err := uuid.Parse(bookingID); err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "booking_id must be a uuid")
+		return
+	}
+	var price, overridePrice *float64
+	var paid float64
+	var paymentStatus string
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
+		`SELECT b.price, b.override_price, b.payment_status,
+		        COALESCE((SELECT SUM(p.amount) FROM sports_payments p WHERE p.booking_id=b.id AND p.tenant_id=b.tenant_id AND p.deleted_at IS NULL),0)
+		   FROM sports_bookings b WHERE b.id=$1::uuid AND b.tenant_id=$2`,
+		[]any{bookingID, idn.TenantID()},
+		func(rows pgx.Rows) error {
+			if !rows.Next() {
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				return pgx.ErrNoRows
+			}
+			return rows.Scan(&price, &overridePrice, &paymentStatus, &paid)
+		})
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			records.WriteJSONError(w, http.StatusNotFound, "booking not found")
+			return
+		}
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	effective := 0.0
+	if overridePrice != nil {
+		effective = *overridePrice
+	} else if price != nil {
+		effective = *price
+	}
+	outstanding := effective - paid
+	if outstanding < 0 {
+		outstanding = 0
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{
+		"booking_id":     bookingID,
+		"price":          effective,
+		"paid":           paid,
+		"outstanding":    outstanding,
+		"payment_status": paymentStatus,
+	})
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {

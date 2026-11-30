@@ -325,6 +325,55 @@ func TestPayments_Idempotency(t *testing.T) {
 	readAll(t, resp4)
 }
 
+// TestPayments_Balance: staff-safe aggregate for one booking. No rows leak,
+// missing/invalid id fails closed, and the math is exact (no tolerance).
+func TestPayments_Balance(t *testing.T) {
+	h := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, bookingID := seedBooking(t, ctx, h.adminPool, h.schemaA, "pay-a")
+
+	resp := doReq(t, h.router, "GET", "/payments/balance?booking_id="+bookingID, "tok-pay-a", "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("balance status=%d body=%s", resp.StatusCode, readAll(t, resp))
+	}
+	m := readJSON(t, resp)
+	if m["price"] != 100000.0 || m["paid"] != 0.0 || m["outstanding"] != 100000.0 {
+		t.Errorf("initial balance = %v, want price/paid/outstanding 100000/0/100000", m)
+	}
+
+	pay := doReq(t, h.router, "POST", "/payments", "tok-pay-a",
+		`{"booking_id":"`+bookingID+`","amount":40000,"method":"cash"}`)
+	if pay.StatusCode != 201 {
+		t.Fatalf("pay status=%d body=%s", pay.StatusCode, readAll(t, pay))
+	}
+	readAll(t, pay)
+
+	resp2 := doReq(t, h.router, "GET", "/payments/balance?booking_id="+bookingID, "tok-pay-a", "")
+	if resp2.StatusCode != 200 {
+		t.Fatalf("balance2 status=%d", resp2.StatusCode)
+	}
+	m2 := readJSON(t, resp2)
+	if m2["paid"] != 40000.0 || m2["outstanding"] != 60000.0 {
+		t.Errorf("after 40k balance = %v, want paid 40000 outstanding 60000", m2)
+	}
+
+	if r := doReq(t, h.router, "GET", "/payments/balance", "tok-pay-a", ""); r.StatusCode != 400 {
+		t.Errorf("missing id status=%d want 400", r.StatusCode)
+		readAll(t, r)
+	}
+	if r := doReq(t, h.router, "GET", "/payments/balance?booking_id=zzz", "tok-pay-a", ""); r.StatusCode != 400 {
+		t.Errorf("bad id status=%d want 400", r.StatusCode)
+		readAll(t, r)
+	}
+	// Other tenant's booking is not visible.
+	_, otherBooking := seedBooking(t, ctx, h.adminPool, h.schemaB, "pay-b")
+	if r := doReq(t, h.router, "GET", "/payments/balance?booking_id="+otherBooking, "tok-pay-a", ""); r.StatusCode != 404 {
+		t.Errorf("cross-tenant status=%d want 404", r.StatusCode)
+		readAll(t, r)
+	}
+}
+
 // TestPayments_MalformedIDs400: garbage UUIDs fail closed with 400.
 func TestPayments_MalformedIDs400(t *testing.T) {
 	h := setup(t)

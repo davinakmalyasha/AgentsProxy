@@ -22,6 +22,7 @@ type AdminOrder struct {
 	CreatedAt      time.Time       `json:"createdAt"`
 	CurrentStep    int             `json:"currentStep"`
 	HandoffURL     *string         `json:"handoffUrl"`
+	DriveFolderURL *string         `json:"driveFolderUrl"`
 	Lead           OrderLead       `json:"Lead"`
 	Package        OrderPackage    `json:"Package"`
 	Project        *OrderProject   `json:"Project,omitempty"`
@@ -56,7 +57,7 @@ func (s *Store) ListOrders(ctx context.Context, limit, offset int) ([]AdminOrder
 		return nil, 0, err
 	}
 	rows, err := s.pool.Query(ctx, `SELECT o.id, o.idempotency_key, o.total_amount, o.status,
-			o.brief_data, o.created_at, o.current_step, o.handoff_url,
+			o.brief_data, o.created_at, o.current_step, o.handoff_url, o.drive_folder_url,
 			l.id, l.name, l.whatsapp, l.business_name,
 			p.id, p.name,
 			pr.id, pr.title, pr.slug,
@@ -79,12 +80,13 @@ func (s *Store) ListOrders(ctx context.Context, limit, offset int) ([]AdminOrder
 			amount  pgtype.Numeric
 			brief   []byte
 			handoff pgtype.Text
+			drive   pgtype.Text
 			biz     pgtype.Text
 			prID    pgtype.Int8
 			prTitle pgtype.Text
 			prSlug  pgtype.Text
 		)
-		if err := rows.Scan(&o.ID, &idem, &amount, &o.Status, &brief, &o.CreatedAt, &o.CurrentStep, &handoff,
+		if err := rows.Scan(&o.ID, &idem, &amount, &o.Status, &brief, &o.CreatedAt, &o.CurrentStep, &handoff, &drive,
 			&o.Lead.ID, &o.Lead.Name, &o.Lead.Whatsapp, &biz,
 			&o.Package.ID, &o.Package.Name,
 			&prID, &prTitle, &prSlug, &o.NotesCount); err != nil {
@@ -94,6 +96,7 @@ func (s *Store) ListOrders(ctx context.Context, limit, offset int) ([]AdminOrder
 		o.TotalAmount = numericFloat(amount)
 		o.BriefData = jsonRaw(brief)
 		o.HandoffURL = textPtr(handoff)
+		o.DriveFolderURL = textPtr(drive)
 		o.Lead.BusinessName = textPtr(biz)
 		if prID.Valid {
 			o.Project = &OrderProject{ID: prID.Int64}
@@ -148,13 +151,14 @@ func getOrder(ctx context.Context, q orderQuerier, id string) (*AdminOrderDetail
 		amount  pgtype.Numeric
 		brief   []byte
 		handoff pgtype.Text
+		drive   pgtype.Text
 		biz     pgtype.Text
 		prID    pgtype.Int8
 		prTitle pgtype.Text
 		prSlug  pgtype.Text
 	)
 	err := q.QueryRow(ctx, `SELECT o.id, o.idempotency_key, o.total_amount, o.status,
-			o.brief_data, o.created_at, o.current_step, o.handoff_url,
+			o.brief_data, o.created_at, o.current_step, o.handoff_url, o.drive_folder_url,
 			l.id, l.name, l.whatsapp, l.business_name,
 			p.id, p.name,
 			pr.id, pr.title, pr.slug
@@ -163,7 +167,7 @@ func getOrder(ctx context.Context, q orderQuerier, id string) (*AdminOrderDetail
 		JOIN packages p ON p.id = o.package_id
 		LEFT JOIN projects pr ON pr.order_id = o.id AND pr.deleted_at IS NULL
 		WHERE o.id = $1 AND o.deleted_at IS NULL`, id,
-	).Scan(&d.ID, &idem, &amount, &d.Status, &brief, &d.CreatedAt, &d.CurrentStep, &handoff,
+	).Scan(&d.ID, &idem, &amount, &d.Status, &brief, &d.CreatedAt, &d.CurrentStep, &handoff, &drive,
 		&d.LeadFull.ID, &d.LeadFull.Name, &d.LeadFull.Whatsapp, &biz,
 		&d.Package.ID, &d.Package.Name, &prID, &prTitle, &prSlug)
 	if err != nil {
@@ -173,6 +177,7 @@ func getOrder(ctx context.Context, q orderQuerier, id string) (*AdminOrderDetail
 	d.TotalAmount = numericFloat(amount)
 	d.BriefData = jsonRaw(brief)
 	d.HandoffURL = textPtr(handoff)
+	d.DriveFolderURL = textPtr(drive)
 	d.LeadFull.BusinessName = textPtr(biz)
 	d.Lead = OrderLead{ID: d.LeadFull.ID, Name: d.LeadFull.Name, Whatsapp: d.LeadFull.Whatsapp, BusinessName: d.LeadFull.BusinessName}
 	d.Package = OrderPackage{ID: d.Package.ID, Name: d.Package.Name}

@@ -79,7 +79,9 @@ type ClientMilestone struct {
 	UpdatedAt   time.Time  `json:"updatedAt"`
 }
 
-// ListMyOrders returns orders visible to the user.
+// ListMyOrders returns orders visible to the user, with client-visible
+// milestones embedded so the portal does not fan out one request per order.
+// Milestones stay non-draft only; view state is per-user.
 func (s *Store) ListMyOrders(ctx context.Context, userID int64, role string) ([]ClientOrder, error) {
 	where := `o.deleted_at IS NULL`
 	args := []any{}
@@ -98,6 +100,7 @@ func (s *Store) ListMyOrders(ctx context.Context, userID int64, role string) ([]
 	}
 	defer rows.Close()
 	out := []ClientOrder{}
+	orderIDs := []string{}
 	for rows.Next() {
 		var (
 			o       ClientOrder
@@ -120,8 +123,57 @@ func (s *Store) ListMyOrders(ctx context.Context, userID int64, role string) ([]
 		o.Package = &ClientPackage{ID: pkgID, Name: pkgName}
 		o.Progress = map[string]any{"currentStep": o.CurrentStep, "status": o.Status}
 		out = append(out, o)
+		orderIDs = append(orderIDs, o.ID)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	// Single batched milestone fetch for all visible orders. The dashboard
+	// used to call /milestones per order (up to 100 requests); embedding
+	// here collapses it to one query and keeps on-demand loading only for
+	// callers that page beyond this list.
+	mRows, err := s.pool.Query(ctx, `SELECT m.order_id, m.id, m.title, m.description, m.cover_url, m.category, m.status,
+			v.viewed_at, m.decided_at, m.created_at, m.updated_at
+		FROM order_milestones m LEFT JOIN milestone_views v ON v.milestone_id = m.id AND v.user_id = $1
+		WHERE m.order_id = ANY($2) AND m.status <> 'DRAFT' ORDER BY m.order_id, m.created_at ASC`, userID, orderIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer mRows.Close()
+	byOrder := map[string][]ClientMilestone{}
+	for mRows.Next() {
+		var (
+			oid     string
+			m       ClientMilestone
+			desc    pgtype.Text
+			cover   pgtype.Text
+			viewed  pgtype.Timestamptz
+			decided pgtype.Timestamptz
+		)
+		if err := mRows.Scan(&oid, &m.ID, &m.Title, &desc, &cover, &m.Category, &m.Status,
+			&viewed, &decided, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		m.Description = textPtr(desc)
+		m.CoverURL = textPtr(cover)
+		m.ViewedAt = timePtr(viewed)
+		m.DecidedAt = timePtr(decided)
+		byOrder[oid] = append(byOrder[oid], m)
+	}
+	if err := mRows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if ms, ok := byOrder[out[i].ID]; ok {
+			out[i].Milestones = ms
+		} else {
+			out[i].Milestones = []ClientMilestone{}
+		}
+	}
+	return out, nil
 }
 
 // ListMilestones returns client-visible (non-draft) milestones with view state.
