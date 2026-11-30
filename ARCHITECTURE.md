@@ -145,11 +145,13 @@ Rules: identity middleware before rate-limit (limiter buckets on identity);
 | Bearer agency key | machine agent | SHA-256 hash, exact `agent`/`agent:read`/`agent:write`/`comms:send` scopes, expiry, optional source CIDRs |
 
 Agency auth is one identity model: email/username + password (SUPERADMIN adds
-a 6-digit Resend email code), Google one-click for CLIENT only, and
-email-verified CLIENT self-signup (`signup_requests` → user on code verify).
-Agency JWTs default to 24 hours (`JWT_TTL_HOURS=24`, maximum 24) with an
-immutable 7-day absolute ceiling; staff sessions also live 7 days.
-`tokenVersion` revokes sessions on logout/password change. Google never links
+a 6-digit Resend email code), Google one-click for CLIENT plus Google sign-in
+for existing staff rows (verified-email match; SUPERADMIN still completes the
+email-code step), and email-verified CLIENT self-signup (`signup_requests` →
+user on code verify).
+Agency JWTs default to 24 hours (`JWT_TTL_HOURS=24`, maximum 2160) with an
+immutable 90-day absolute ceiling; staff sessions also live 90 days.
+`tokenVersion` revokes sessions on logout/password change. Google never creates
 a staff account. Web orders require a session and bind `orders.user_id`;
 lead-only relationships no longer grant portal access.
 

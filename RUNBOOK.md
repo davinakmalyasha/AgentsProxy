@@ -22,19 +22,34 @@ UptimeRobot should ping `GET /healthz` every 5 min and alert on 5xx.
 ## 1a. Agency auth, email, sessions
 
 * **Sessions:** agency tokens default to 24 hours (`JWT_TTL_HOURS=24`) and have
-  an immutable 7-day ceiling from first issue. Staff session tokens (`authapi`)
+  an immutable 90-day ceiling from first issue. Staff session tokens (`authapi`)
   also live 7 days. Refresh never extends the absolute ceiling. Logout, revoke,
   and password change invalidate existing sessions.
-* **Superadmin:** password + 6-digit email code. `ENV=production` with no
-  Resend config fails closed (`OTP_UNAVAILABLE`) — password alone never logs in.
+* **Superadmin:** password + 6-digit email code, or Google ("Continue with
+  Google") with the same staff email + the same email-code step.
+  `ENV=production` with no Resend config fails closed (`OTP_UNAVAILABLE`) —
+  password or Google alone never logs in.
+* **First admin / new admins:** `POST /api/v1/users` requires an existing
+  SUPERADMIN, so the very first admin is created directly in the database
+  (Supabase SQL editor or `psql`), then everyone else is added from the
+  admin Clients page (`POST /api/v1/users`, role `SUPERADMIN` or `EDITOR`):
+  ```sql
+  INSERT INTO users (username, email, password_hash, role)
+  VALUES ('admin', 'you@example.com', crypt('Choose-A-Strong-Password-123', gen_salt('bf')), 'SUPERADMIN');
+  ```
+  Log in once with that password, change it immediately
+  (`/en/client/profile` → change password kills all other sessions), and
+  optionally link Google on next login via the admin login page.
 * **Client signup:** email + password + 6-digit code. Check
   `SIGNUP_ENABLED` and `GET /api/v1/auth/config`. The Resend sandbox sender
   (`onboarding@resend.dev`) can only mail the Resend account owner; verify
   `dfdagency.com` under Resend → Domains and set
   `EMAIL_FROM=DFD Agency <hello@dfdagency.com>` before enabling client signup.
-* **Google:** CLIENT only. Staff emails are rejected by design (OTP stays
-  mandatory). The button needs `GOOGLE_CLIENT_ID` (API) and
-  `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (web).
+* **Google:** CLIENT self-service plus staff sign-in for already-existing
+  staff rows (verified email match links the Google subject; SUPERADMIN
+  still completes the email-code step, EDITOR gets a session directly).
+  Google never creates staff rows. The button needs `GOOGLE_CLIENT_ID`
+  (API) and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (web).
 * **Orders:** `POST /api/v1/orders` requires a session; the order is bound to
   `orders.user_id` and appears in the portal immediately. Guests use WhatsApp.
 * **Local code without Resend:** run with `ENV=development RESEND_API_KEY=`
