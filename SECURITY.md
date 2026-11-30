@@ -109,8 +109,9 @@ is expected. Stop and report if you reach real user data.
 
 ### Sessions and throttles
 
-- Agency JWTs: 24h tokens with an immutable 7-day absolute `session_started_at`
-  ceiling; issuer/expiry verified. Sliding refresh preserves that start and
+- Agency sessions: JWTs up to 90 days (`JWT_TTL_HOURS`, production 2160) with
+  an immutable 90-day absolute `session_started_at` ceiling;
+  issuer/expiry verified. Sliding refresh preserves that start and
   no longer resets the cap. Staff sessions (`authapi`) are 7 days.
 - Redis outages degrade general rate limiting and login throttling to a
   bounded per-process LRU bucket. Agency hour-window intake/login throttles and
