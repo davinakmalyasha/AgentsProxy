@@ -92,12 +92,12 @@ type Overview struct {
 
 // DayPoint is one gap-filled day of the 30-day graphs.
 type DayPoint struct {
-	Day         string   `json:"day"`
-	Orders      int64    `json:"orders"`
-	Leads       int64    `json:"leads"`
-	RevenuePaid float64  `json:"revenuePaid"`
-	Audit       int64    `json:"audit"`
-	Records     *int64   `json:"records,omitempty"`
+	Day         string  `json:"day"`
+	Orders      int64   `json:"orders"`
+	Leads       int64   `json:"leads"`
+	RevenuePaid float64 `json:"revenuePaid"`
+	Audit       int64   `json:"audit"`
+	Records     *int64  `json:"records,omitempty"`
 }
 
 // Detail is GET /telemetry/projects/{slug}?days=30.
