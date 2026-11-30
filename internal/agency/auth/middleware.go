@@ -26,7 +26,7 @@ const CookieName = "token"
 // (so revoked sessions die instantly), and injects the user actor.
 // CookieAuth validates the `token` cookie, enforces the database token version
 // (so revoked sessions die instantly), and injects the user actor. When the
-// session expires within 7 days the cookie is re-issued, mirroring the
+// session expires within 90 days the cookie is re-issued, mirroring the
 // original sliding-session behavior.
 func CookieAuth(secret string, pool *pgxpool.Pool, ttl time.Duration, secure bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -65,7 +65,7 @@ func CookieAuth(secret string, pool *pgxpool.Pool, ttl time.Duration, secure boo
 
 			// Refresh only near the end of the short token, and preserve the
 			// original session start. Re-signing with a fresh IssuedAt used to
-			// reset the absolute 7-day cap on every request.
+			// reset the absolute 90-day cap on every request.
 			if claims.ExpiresAt != nil && time.Until(claims.ExpiresAt.Time) < ttl/2 {
 				startedAt := claims.SessionStart()
 				remaining := maxSessionLifetime - time.Since(startedAt)
@@ -128,8 +128,11 @@ func OptionalCookieAuth(secret string, pool *pgxpool.Pool) func(http.Handler) ht
 }
 
 // maxSessionLifetime is the absolute lifetime of a sliding agency session.
-// It is deliberately independent of the JWT TTL.
-const maxSessionLifetime = 7 * 24 * time.Hour
+// It is deliberately independent of the JWT TTL: the JWT/cookie TTL bounds
+// one token, this bounds the whole session across refreshes. 90 days to
+// match long-lived admin sessions; revocation via token_version still kills
+// sessions instantly on logout, password change, or role change.
+const maxSessionLifetime = 90 * 24 * time.Hour
 
 func sessionExpired(claims *Claims) bool {
 	startedAt := claims.SessionStart()
