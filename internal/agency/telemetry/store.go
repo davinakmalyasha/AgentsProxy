@@ -9,10 +9,10 @@
 //   - 30-day graphs read source history directly (orders/leads/audit_logs all
 //     carry created_at), so they work from day one with no backfill job.
 //     telemetry_daily accumulates going forward for latency + cheap reads.
-//   - Agency traffic is not yet in the proxy SLO histograms (SLOClass only
-//     classifies /v1/*). /telemetry/slo exposes the proxy SLO report from the
-//     same Redis so the dashboard still shows real latency; per-request agency
-//     latency lands when the middleware learns the agency plane.
+//   - Every classified request also lands in the per-project request log:
+//     a live in-process tail plus durable 5xx samples in telemetry_events.
+//     Page views never reach the backend — visitor analytics belong to Vercel
+//     Analytics / the visit beacon, not here.
 //   - Everything is best-effort per project: one unreadable schema reports
 //     "degraded" on its own card and never fails the whole overview.
 package telemetry
@@ -21,11 +21,14 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/slo"
 )
 
 var schemaRe = regexp.MustCompile(`^project_[a-z0-9_]{1,55}$`)
@@ -90,7 +93,9 @@ type Overview struct {
 	Projects    []ProjectCard `json:"projects"`
 }
 
-// DayPoint is one gap-filled day of the 30-day graphs.
+// DayPoint is one gap-filled day of the 30-day graphs. Requests/Errors are
+// backend API traffic from telemetry_daily (accumulating from this release);
+// the rest is business history, available from day one.
 type DayPoint struct {
 	Day         string  `json:"day"`
 	Orders      int64   `json:"orders"`
@@ -98,6 +103,20 @@ type DayPoint struct {
 	RevenuePaid float64 `json:"revenuePaid"`
 	Audit       int64   `json:"audit"`
 	Records     *int64  `json:"records,omitempty"`
+	Requests    int64   `json:"requests"`
+	Errors      int64   `json:"errors"`
+}
+
+// RequestSample is one row of the per-project request log.
+type RequestSample struct {
+	At         time.Time `json:"at"`
+	Project    string    `json:"project"`
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	Status     int       `json:"status"`
+	DurationMs int64     `json:"durationMs"`
+	RequestID  string    `json:"requestId,omitempty"`
+	Source     string    `json:"source"`
 }
 
 // Detail is GET /telemetry/projects/{slug}?days=30.
@@ -328,6 +347,8 @@ func emptySeries(days int) []DayPoint {
 }
 
 // agencySeries gap-fills with generate_series so charts never break on quiet days.
+// Requests/errors come from telemetry_daily (API traffic, accumulating from
+// the per-project release forward); older days read 0, honestly.
 func (s *Store) agencySeries(ctx context.Context, days int) ([]DayPoint, error) {
 	rows, err := s.pool.Query(ctx, `WITH days AS (
 			SELECT generate_series(
@@ -340,7 +361,11 @@ func (s *Store) agencySeries(ctx context.Context, days int) ([]DayPoint, error) 
 			(SELECT COALESCE(SUM(o.total_amount), 0) FROM orders o
 				WHERE o.deleted_at IS NULL AND o.created_at::date = d.day
 				AND EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.payment_status = 'PAID')),
-			(SELECT count(*) FROM audit_logs a WHERE a.created_at::date = d.day)
+			(SELECT count(*) FROM audit_logs a WHERE a.created_at::date = d.day),
+			COALESCE((SELECT t.requests FROM public.telemetry_daily t
+				WHERE t.project_slug = 'dfd-agency' AND t.day = d.day), 0),
+			COALESCE((SELECT t.errors FROM public.telemetry_daily t
+				WHERE t.project_slug = 'dfd-agency' AND t.day = d.day), 0)
 		FROM days d ORDER BY d.day`, fmt.Sprintf("%d", days-1))
 	if err != nil {
 		return nil, err
@@ -350,7 +375,7 @@ func (s *Store) agencySeries(ctx context.Context, days int) ([]DayPoint, error) 
 	for rows.Next() {
 		var p DayPoint
 		var day time.Time
-		if err := rows.Scan(&day, &p.Orders, &p.Leads, &p.RevenuePaid, &p.Audit); err != nil {
+		if err := rows.Scan(&day, &p.Orders, &p.Leads, &p.RevenuePaid, &p.Audit, &p.Requests, &p.Errors); err != nil {
 			return nil, err
 		}
 		p.Day = day.Format("2006-01-02")
@@ -361,13 +386,18 @@ func (s *Store) agencySeries(ctx context.Context, days int) ([]DayPoint, error) 
 
 func (s *Store) proxySeries(ctx context.Context, schema string, days int) ([]DayPoint, error) {
 	tn := quoteIdent(schema) + "." + quoteIdent("tenant_records")
+	slug := schema[len("project_"):]
 	rows, err := s.pool.Query(ctx, `WITH days AS (
 			SELECT generate_series(
 				date_trunc('day', now() - (($1 || ' days')::interval))::date,
 				date_trunc('day', now())::date, '1 day')::date AS day
 		)
-		SELECT d.day, (SELECT count(*) FROM `+tn+` t WHERE t.created_at::date = d.day)
-		FROM days d ORDER BY d.day`, fmt.Sprintf("%d", days-1))
+		SELECT d.day, (SELECT count(*) FROM `+tn+` t WHERE t.created_at::date = d.day),
+			COALESCE((SELECT td.requests FROM public.telemetry_daily td
+				WHERE td.project_slug = $2 AND td.day = d.day), 0),
+			COALESCE((SELECT td.errors FROM public.telemetry_daily td
+				WHERE td.project_slug = $2 AND td.day = d.day), 0)
+		FROM days d ORDER BY d.day`, fmt.Sprintf("%d", days-1), slug)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +407,7 @@ func (s *Store) proxySeries(ctx context.Context, schema string, days int) ([]Day
 		var p DayPoint
 		var day time.Time
 		var n int64
-		if err := rows.Scan(&day, &n); err != nil {
+		if err := rows.Scan(&day, &n, &p.Requests, &p.Errors); err != nil {
 			return nil, err
 		}
 		p.Day = day.Format("2006-01-02")
@@ -409,4 +439,53 @@ func (s *Store) upsertDaily(ctx context.Context, slug string, series []DayPoint)
 			revenue_paid = EXCLUDED.revenue_paid, audit_count = EXCLUDED.audit_count,
 			updated_at = now()`,
 		slug, today.Orders, today.Leads, today.RevenuePaid, today.Audit+rec)
+}
+
+// RecentRequests merges the live in-process tail (any status, this instance
+// only) with durable 5xx samples from telemetry_events (all instances,
+// 90 days), newest first, capped at limit (5-200).
+func (s *Store) RecentRequests(ctx context.Context, slug string, limit int) ([]RequestSample, error) {
+	if limit < 5 {
+		limit = 5
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	out := []RequestSample{}
+	for _, live := range slo.RecentSamples(slug, limit) {
+		out = append(out, RequestSample{
+			At: live.At, Project: live.Project, Method: live.Method,
+			Path: live.Path, Status: live.Status, DurationMs: live.DurationMs,
+			RequestID: live.RequestID, Source: "live",
+		})
+	}
+	if s.pool != nil {
+		rows, err := s.pool.Query(ctx, `SELECT created_at, method, path, status,
+			duration_ms, request_id FROM public.telemetry_events
+			WHERE project_slug = $1 ORDER BY created_at DESC LIMIT $2`, slug, limit)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var p RequestSample
+				var rid *string
+				var at time.Time
+				if err := rows.Scan(&at, &p.Method, &p.Path, &p.Status, &p.DurationMs, &rid); err != nil {
+					break
+				}
+				p.At = at
+				p.Project = slug
+				p.Source = "stored"
+				if rid != nil {
+					p.RequestID = *rid
+				}
+				out = append(out, p)
+			}
+			_ = rows.Err()
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

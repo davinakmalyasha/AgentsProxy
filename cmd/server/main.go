@@ -246,6 +246,7 @@ func main() {
 	// class per 5-minute interval. Flush before the Redis client closes on
 	// shutdown; the periodic path runs from the logging middleware.
 	slo.Configure(rdb, "slo")
+	slo.ConfigureDB(pool) // durable per-project rollups + 5xx samples (best-effort)
 	defer slo.Flush()
 	slog.Info("redis connected")
 	agentstools.ReportRDB = rdb // download tokens for chat-generated .xlsx reports

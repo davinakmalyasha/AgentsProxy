@@ -36,6 +36,7 @@ func NewHandler(pool *pgxpool.Pool, rdb *redis.Client, logger *slog.Logger) *Han
 func (h *Handler) RegisterRoutes(r chi.Router, guard func(http.Handler) http.Handler) {
 	r.With(guard).Method("GET", "/telemetry/overview", http.HandlerFunc(h.overview))
 	r.With(guard).Method("GET", "/telemetry/projects/{slug}", http.HandlerFunc(h.detail))
+	r.With(guard).Method("GET", "/telemetry/projects/{slug}/requests", http.HandlerFunc(h.requests))
 	r.With(guard).Method("GET", "/telemetry/slo", http.HandlerFunc(h.sloReport))
 }
 
@@ -84,9 +85,10 @@ func (h *Handler) detail(w http.ResponseWriter, r *http.Request) {
 }
 
 // sloReport exposes the proxy SLO histograms from the same Redis the proxy
-// middleware flushes to. Agency /api/v1 traffic is not yet classified there
-// (SLOClass covers /v1/*), so this is system latency, not per-project
-// agency latency — the payload notes say so.
+// middleware flushes to. Agency /api/v1 traffic IS classified there now
+// (project "dfd-agency"), so ?project=dfd-agency shows back-office latency.
+// Page views never reach the backend — visitor analytics belong to Vercel
+// Analytics / the visit beacon, not this endpoint.
 func (h *Handler) sloReport(w http.ResponseWriter, r *http.Request) {
 	if !h.requireSuper(w, r) {
 		return
@@ -102,13 +104,45 @@ func (h *Handler) sloReport(w http.ResponseWriter, r *http.Request) {
 			window = v
 		}
 	}
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	rep, err := slo.BuildReport(ctx, window)
+	rep, err := slo.BuildReport(ctx, window, project)
 	if err != nil {
 		h.logger.Warn("telemetry slo", "error", err)
 		response.Fail(w, http.StatusServiceUnavailable, "telemetry store unavailable", "SLO_UNAVAILABLE")
 		return
 	}
 	response.OK(w, rep, "Latency report retrieved")
+}
+
+// requests is the per-project request log: the live in-process tail merged
+// with durable 5xx samples from telemetry_events. The live tail is
+// per-instance by construction (serverless instances do not share memory),
+// so the payload says which rows are live vs stored.
+func (h *Handler) requests(w http.ResponseWriter, r *http.Request) {
+	if !h.requireSuper(w, r) {
+		return
+	}
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	if slug == "" {
+		response.BadRequest(w, "Invalid project")
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil {
+			limit = v
+		}
+	}
+	samples, err := h.store.RecentRequests(r.Context(), slug, limit)
+	if err != nil {
+		h.logger.Error("telemetry requests", "error", err)
+		response.Internal(w)
+		return
+	}
+	response.OK(w, map[string]any{
+		"samples": samples,
+		"note":    "live rows come from this instance's tail; stored rows are durable 5xx samples (90 days).",
+	}, "Request log retrieved")
 }
