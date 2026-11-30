@@ -18,7 +18,7 @@
 //  8. Client document downloads (invoice/contract/welcome) return PDFs.
 //  9. Audit trail recorded every mutation; telemetry overview/detail/requests
 //     all serve (request log shows this run's own traffic).
-// 10. Soft-deletes hide the order; deleted users cannot log in; everything
+//  10. Soft-deletes hide the order; deleted users cannot log in; everything
 //     created is removed except admin-decided request rows (no delete
 //     endpoint by design — unique titles keep reruns hermetic).
 package e2e
@@ -317,8 +317,8 @@ func TestTwoSidedJourney(t *testing.T) {
 
 	orderRec := j.do(http.MethodPost, "/orders", map[string]any{
 		"packageId": pkgID, "name": "E2E Journey", "whatsapp": wa,
-		"businessName": "DELETE ME Co",
-		"briefData": map[string]any{"description": "e2e journey order"},
+		"businessName":  "DELETE ME Co",
+		"briefData":     map[string]any{"description": "e2e journey order"},
 		"agreedToTerms": true,
 	}, client, map[string]string{"Idempotency-Key": "e2e-" + uniq})
 	orderBody := j.mustStatus(orderRec, http.StatusCreated, "create order")

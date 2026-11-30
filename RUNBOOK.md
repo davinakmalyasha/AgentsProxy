@@ -830,6 +830,13 @@ samples are reported separately and excluded from cold/warm origin stats.
 
 ---
 
+**RLS rule (added 2026-11-30 after two production incidents):** never enable
+RLS on any `public.*` agency table from the Supabase dashboard — not even
+"just to look". With no policy for the runtime roles, every write 500s while
+reads silently return empty. The 114/117/118 repair migrations exist because
+this happened three times. If row-level isolation is ever wanted, it must
+ship as a migration with permissive policies plus regression coverage.
+
 ## 10. Performance & Capacity
 
 - **Latency targets:** p95 `<100ms` on cache hit, p99 `<500ms` on LLM call (provider-dominated).
