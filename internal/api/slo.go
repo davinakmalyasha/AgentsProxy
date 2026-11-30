@@ -6,13 +6,19 @@ package api
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/slo"
 )
+
+// validProjectParam mirrors slo's key charset so a hostile query value fails
+// here with 400 instead of reaching the report builder.
+var validProjectParam = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`).MatchString
 
 type SLOReporter struct {
 	RDB *redis.Client
@@ -29,9 +35,14 @@ func (h SLOReporter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			window = n
 		}
 	}
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	if project != "" && !validProjectParam(project) {
+		writeJSONError(w, http.StatusBadRequest, "invalid project")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	rep, err := slo.BuildReport(ctx, window)
+	rep, err := slo.BuildReport(ctx, window, project)
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "slo unavailable")
 		return

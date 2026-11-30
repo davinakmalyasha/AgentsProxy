@@ -803,13 +803,19 @@ SUPERADMIN-only, same guard as `/dashboard` and `/audit`:
   One unreadable schema reports `degraded` on its own card, never 500s the
   whole overview.
 - `GET /api/v1/telemetry/projects/{slug}?days=30` (7–90) — gap-filled daily
-  series (orders, leads, revenue paid, audit) from source history, so 30-day
-  graphs work from day one. Each hit upserts today into
-  `public.telemetry_daily` (migration 115); latency percentiles accumulate
-  there going forward.
-- `GET /api/v1/telemetry/slo?window=60` — proxy SLO report from the shared
-  Redis (same data as `/v1/admin/slo`). Agency `/api/v1` traffic is not yet
-  classified there, so this is system latency, not per-project agency latency.
+  series (orders, leads, revenue paid, audit, backend requests/errors) from
+  source history, so 30-day graphs work from day one. Each hit upserts today
+  into `public.telemetry_daily` (migration 115); request counts/buckets
+  accumulate there going forward.
+- `GET /api/v1/telemetry/projects/{slug}/requests?limit=50` — the per-project
+  request log: live in-process tail (any status, this instance) merged with
+  durable 5xx samples from `public.telemetry_events` (migration 116, 90-day
+  retention). Paths are redacted before storage.
+- `GET /api/v1/telemetry/slo?window=60[&project=slug]` — SLO histograms from
+  the shared Redis. The middleware classifies by project
+  (`SLOProjectClass`: `/v1/p/<slug>` plus the agency plane as `dfd-agency`),
+  so per-project latency is real backend traffic. Page views never reach the
+  backend — visitor analytics belong to Vercel Analytics / the visit beacon.
 
 The old `/admin/logs` page now redirects to `/admin/telemetry` (audit is a
 tab there). An empty audit table is normal on a fresh DB — audit rows are

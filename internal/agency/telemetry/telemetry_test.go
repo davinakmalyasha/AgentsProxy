@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -70,5 +71,45 @@ func TestDetailUnknownProject(t *testing.T) {
 	s, ctx := testDB(t)
 	if _, err := s.Detail(ctx, "no-such-thing!", 30); err == nil {
 		t.Error("unknown slug should fail")
+	}
+}
+
+func TestRecentRequestsMergesStored(t *testing.T) {
+	s, ctx := testDB(t)
+	// Unique slug: the shared e2e database persists rows across runs.
+	slug := fmt.Sprintf("probe-%d", time.Now().UnixNano())
+	if _, err := s.pool.Exec(ctx, `INSERT INTO public.telemetry_events
+		(project_slug, method, path, status, duration_ms, request_id)
+		VALUES ($1, 'POST', '/api/v1/orders', 500, 12, 'req-1'),
+		       ($1, 'GET', '/api/v1/dashboard', 200, 3, NULL)`, slug); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.RecentRequests(ctx, slug, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("samples len=%d want 2 stored rows", len(got))
+	}
+	found500, found200 := false, false
+	for _, r := range got {
+		if r.Source != "stored" {
+			t.Errorf("sample source=%q want stored (ring is empty in test)", r.Source)
+		}
+		if r.Project != slug {
+			t.Errorf("sample project=%q want %q", r.Project, slug)
+		}
+		if r.Status == 500 && r.RequestID == "req-1" {
+			found500 = true
+		}
+		if r.Status == 200 {
+			found200 = true
+		}
+	}
+	if !found500 || !found200 {
+		t.Errorf("stored samples missing: 500=%v 200=%v", found500, found200)
+	}
+	if got, err := s.RecentRequests(ctx, slug, 1); err != nil || len(got) != 2 {
+		t.Errorf("limit=1 clamps to min 5, both rows return: len=%d err=%v", len(got), err)
 	}
 }

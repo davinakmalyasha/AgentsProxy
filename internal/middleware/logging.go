@@ -167,10 +167,23 @@ func Logging() func(http.Handler) http.Handler {
 			next.ServeHTTP(rec, r)
 			dur := time.Since(start)
 			// Traffic-derived SLOs (internal/slo): one histogram increment
-			// per request, flushed to Redis once per 5 minutes per class.
-			// Never blocks: the Redis write happens on a detached goroutine.
-			if class := SLOClass(r); class != "" {
-				slo.Observe(class, dur, rec.status)
+			// per request — global plus per-project when the route carries one
+			// (e.g. /v1/p/<slug>, /api/v1/*) — flushed to Redis once per
+			// 5 minutes per series, plus per-day project rollups into
+			// telemetry_daily when a pool is configured. Never blocks: the
+			// writes happen on detached goroutines.
+			if project, class := SLOProjectClass(r); class != "" {
+				slo.Observe(project, class, dur, rec.status)
+				rid, _ := r.Context().Value(CtxRequestID).(string)
+				slo.RecordSample(slo.Sample{
+					At:         start,
+					Project:    project,
+					Method:     r.Method,
+					Path:       RedactPath(r.URL.Path),
+					Status:     rec.status,
+					DurationMs: dur.Milliseconds(),
+					RequestID:  rid,
+				})
 			}
 			// Successful reads are Debug: at Info, every landing-page
 			// poll and every /healthz probe is a log line, and on

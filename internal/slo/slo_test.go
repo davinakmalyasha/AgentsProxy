@@ -133,7 +133,7 @@ func TestMaybeFlushNoRedisIsSafe(t *testing.T) {
 	}
 	// Without Redis the snapshot must not be dropped: the next Configure
 	// resets anyway, but a due no-op must keep state intact.
-	Observe("public", 10*time.Millisecond, 200)
+	Observe("", "public", 10*time.Millisecond, 200)
 	mu.Lock()
 	n := len(state)
 	mu.Unlock()
@@ -141,4 +141,46 @@ func TestMaybeFlushNoRedisIsSafe(t *testing.T) {
 		t.Errorf("state classes=%d want 1 after no-op flush", n)
 	}
 	Configure(nil, "slo")
+}
+
+func TestPrefixFor(t *testing.T) {
+	if got := prefixFor(""); got != "slo" {
+		t.Errorf("global prefix=%q want slo", got)
+	}
+	if got := prefixFor("centrum"); got != "slo:centrum" {
+		t.Errorf("project prefix=%q want slo:centrum", got)
+	}
+}
+
+func TestAddBuckets(t *testing.T) {
+	var dst, src [len(boundsMs) + 1]uint64
+	dst[1] = 5
+	src[1] = 3
+	src[7] = 2
+	addBuckets(&dst, &src)
+	if dst[1] != 8 || dst[7] != 2 {
+		t.Errorf("merge=%v want [..,8,..,2,..]", dst)
+	}
+}
+
+func TestRecordSampleRing(t *testing.T) {
+	ringMu.Lock()
+	rings = map[string][]Sample{}
+	ringMu.Unlock()
+	for i := 0; i < ringCap+10; i++ {
+		RecordSample(Sample{Project: "centrum", Method: "GET", Path: "/v1/p/centrum/x", Status: 200})
+	}
+	got := RecentSamples("centrum", ringCap+50)
+	if len(got) != ringCap {
+		t.Fatalf("ring len=%d want capped %d", len(got), ringCap)
+	}
+	if got := RecentSamples("centrum", 5); len(got) != 5 {
+		t.Errorf("limited ring len=%d want 5", len(got))
+	}
+	if got := RecentSamples("nope", 10); len(got) != 0 {
+		t.Errorf("unknown project ring len=%d want 0", len(got))
+	}
+	ringMu.Lock()
+	rings = map[string][]Sample{}
+	ringMu.Unlock()
 }

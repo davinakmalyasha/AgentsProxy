@@ -40,19 +40,22 @@ func TestFlushAndReport(t *testing.T) {
 
 	// 30 public requests: 20 at 10ms, 10 at 400ms. 2 server errors.
 	for i := 0; i < 20; i++ {
-		Observe("public", 10*time.Millisecond, 200)
+		Observe("", "public", 10*time.Millisecond, 200)
 	}
 	for i := 0; i < 10; i++ {
-		Observe("public", 400*time.Millisecond, 200)
+		Observe("", "public", 400*time.Millisecond, 200)
 	}
-	Observe("public", 5*time.Millisecond, 500)
-	Observe("public", 5*time.Millisecond, 503)
+	Observe("", "public", 5*time.Millisecond, 500)
+	Observe("", "public", 5*time.Millisecond, 503)
 	// Sparse class: must report insufficient, not a guessed percentile.
-	Observe("admin", 20*time.Millisecond, 200)
+	Observe("", "admin", 20*time.Millisecond, 200)
+	// Named project: recorded under its own series as well as global.
+	Observe("centrum", "public", 10*time.Millisecond, 200)
+	Observe("centrum", "public", 10*time.Millisecond, 500)
 
 	Flush()
 
-	rep, err := BuildReport(ctx, 15)
+	rep, err := BuildReport(ctx, 15, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,11 +69,11 @@ func TestFlushAndReport(t *testing.T) {
 	}
 
 	pub := byClass["public"]
-	if pub.Requests != 32 {
-		t.Errorf("public requests=%d want 32", pub.Requests)
+	if pub.Requests != 34 {
+		t.Errorf("public requests=%d want 34 (32 + 2 project-echoed)", pub.Requests)
 	}
-	if pub.Errors != 2 {
-		t.Errorf("public errors=%d want 2", pub.Errors)
+	if pub.Errors != 3 {
+		t.Errorf("public errors=%d want 3", pub.Errors)
 	}
 	if pub.P95Ms != 400 {
 		t.Errorf("public p95=%v want 400 (bucket bound)", pub.P95Ms)
@@ -90,6 +93,30 @@ func TestFlushAndReport(t *testing.T) {
 	if got := byClass["agent"]; got.Status != "insufficient" || got.Requests != 0 {
 		t.Errorf("agent=%+v want empty / insufficient", got)
 	}
+
+	// Named project reads its own series only.
+	prep, err := BuildReport(ctx, 15, "centrum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prep.Project != "centrum" {
+		t.Errorf("project report project=%q want centrum", prep.Project)
+	}
+	pbyClass := map[string]ClassReport{}
+	for _, c := range prep.Classes {
+		pbyClass[c.Class] = c
+	}
+	if pbyClass["public"].Requests != 2 || pbyClass["public"].Errors != 1 {
+		t.Errorf("centrum public=%+v want 2 requests / 1 error", pbyClass["public"])
+	}
+	if pbyClass["admin"].Requests != 0 {
+		t.Errorf("centrum admin=%+v want empty", pbyClass["admin"])
+	}
+
+	// Hostile project values fail fast.
+	if _, err := BuildReport(ctx, 15, "../escape"); err == nil {
+		t.Error("BuildReport with bad project should fail")
+	}
 }
 
 // TestObserveNeverBlocksWithoutRedis: collection must work in tests and in a
@@ -99,7 +126,7 @@ func TestObserveNeverBlocksWithoutRedis(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 1000; i++ {
-			Observe("staff", time.Duration(i)*time.Millisecond, 200)
+			Observe("", "staff", time.Duration(i)*time.Millisecond, 200)
 		}
 		close(done)
 	}()
