@@ -791,6 +791,30 @@ Every response carries `X-Instance-Id` (process-boot identity) and
 `cmd/bench` records network time, server time, and first-seen-instance cold
 vs warm p95 separately; this is how the production tail is classified.
 
+### Agency telemetry (admin dashboard → Telemetry)
+
+One shared surface, no per-project code (`internal/agency/telemetry`).
+Projects auto-appear: every `project_%` schema with a `tenant_records` table
+is one card, so adding `projects/<slug>/` + provisioning is all it takes.
+SUPERADMIN-only, same guard as `/dashboard` and `/audit`:
+
+- `GET /api/v1/telemetry/overview` — platform health (db/redis) + one card
+  per project (DFD agency metrics, proxy records counts, hosting, audit 24h).
+  One unreadable schema reports `degraded` on its own card, never 500s the
+  whole overview.
+- `GET /api/v1/telemetry/projects/{slug}?days=30` (7–90) — gap-filled daily
+  series (orders, leads, revenue paid, audit) from source history, so 30-day
+  graphs work from day one. Each hit upserts today into
+  `public.telemetry_daily` (migration 115); latency percentiles accumulate
+  there going forward.
+- `GET /api/v1/telemetry/slo?window=60` — proxy SLO report from the shared
+  Redis (same data as `/v1/admin/slo`). Agency `/api/v1` traffic is not yet
+  classified there, so this is system latency, not per-project agency latency.
+
+The old `/admin/logs` page now redirects to `/admin/telemetry` (audit is a
+tab there). An empty audit table is normal on a fresh DB — audit rows are
+written on mutating admin ops only.
+
 Public facilities/pricing GETs are edge-cacheable for 10 seconds and
 availability for 2 seconds via `Vercel-CDN-Cache-Control`; browser caching
 stays `no-store`. Only the unauthenticated public identity sets those
