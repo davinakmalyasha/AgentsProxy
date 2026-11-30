@@ -37,12 +37,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-
 	"github.com/davinakmalyasha/agents-proxy/internal/agency"
 	platformauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	authmod "github.com/davinakmalyasha/agents-proxy/internal/agency/authmod"
 	"github.com/davinakmalyasha/agents-proxy/internal/db"
+	"github.com/davinakmalyasha/agents-proxy/internal/slo"
 )
 
 const (
@@ -72,23 +71,13 @@ func e2ePool(t *testing.T) (*db.Pool, context.Context) {
 	return pool, ctx
 }
 
-func e2eRedis() *redis.Client {
-	c := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if c.Ping(ctx).Err() != nil {
-		_ = c.Close()
-		return nil
-	}
-	return c
-}
-
 type journey struct {
 	t      *testing.T
 	router http.Handler
 	pool   *db.Pool
 	ctx    context.Context
 	ipSeq  int
+	ipBase int
 }
 
 func (j *journey) do(method, path string, body any, cookies []*http.Cookie, headers map[string]string) *httptest.ResponseRecorder {
@@ -103,7 +92,9 @@ func (j *journey) do(method, path string, body any, cookies []*http.Cookie, head
 	}
 	req := httptest.NewRequest(method, path, rdr)
 	j.ipSeq++
-	req.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", 100+j.ipSeq%100)
+	// Unique client IP per run (TEST-NET-2): rate limits (intake 3/hr,
+	// auth 5/15min) are per-IP, so reruns must not share buckets.
+	req.RemoteAddr = fmt.Sprintf("198.51.100.%d:%d", j.ipBase, 10000+j.ipSeq)
 	req.Header.Set("Origin", "http://localhost:3000")
 	for _, c := range cookies {
 		req.AddCookie(c)
@@ -221,6 +212,7 @@ func TestTwoSidedJourney(t *testing.T) {
 		_, _ = pool.Exec(cctx, `DELETE FROM payments WHERE order_id IN (SELECT id FROM orders WHERE lead_id IN (SELECT id FROM leads WHERE whatsapp = $1))`, wa)
 		_, _ = pool.Exec(cctx, `DELETE FROM orders WHERE lead_id IN (SELECT id FROM leads WHERE whatsapp = $1)`, wa)
 		_, _ = pool.Exec(cctx, `DELETE FROM client_requests WHERE title LIKE '%`+uniq+`%'`)
+		_, _ = pool.Exec(cctx, `DELETE FROM telemetry_events WHERE request_id LIKE 'e2e-%`+uniq+`'`)
 		_, _ = pool.Exec(cctx, `DELETE FROM leads WHERE whatsapp = $1`, wa)
 		_, _ = pool.Exec(cctx, `DELETE FROM packages WHERE slug LIKE '%`+uniq+`%'`)
 		_, _ = pool.Exec(cctx, `DELETE FROM login_otps WHERE user_id IN (SELECT id FROM users WHERE email LIKE '%`+uniq+`@example.com')`)
@@ -228,12 +220,15 @@ func TestTwoSidedJourney(t *testing.T) {
 	})
 
 	secret := strings.Repeat("t", 32)
+	// Nil Redis: rate limiters stand down (covered by their own tests) so
+	// reruns never share limiter buckets; Redis-backed paths are skipped.
 	r := agency.NewRouter(agency.Deps{
-		Pool: pool, Redis: e2eRedis(), JWTSecret: secret, JWTTTL: time.Hour,
+		Pool: pool, Redis: nil, JWTSecret: secret, JWTTTL: time.Hour,
 		SecureCookie: false, Env: "development", FrontendURL: "http://localhost:3000",
 		SignupEnabled: true,
 	})
-	j := &journey{t: t, router: r, pool: pool, ctx: ctx}
+	base, _ := strconv.Atoi(uniq[len(uniq)-3:])
+	j := &journey{t: t, router: r, pool: pool, ctx: ctx, ipBase: 1 + base%200}
 
 	superEmail := "e2e-admin-" + uniq + "@example.com"
 	seedSuperadmin(t, ctx, pool, "e2e-admin-"+uniq, superEmail)
@@ -473,8 +468,32 @@ func TestTwoSidedJourney(t *testing.T) {
 	}
 	reqLogRec := j.do(http.MethodGet, "/telemetry/projects/dfd-agency/requests?limit=50", nil, super, nil)
 	reqLogBody := j.mustStatus(reqLogRec, http.StatusOK, "telemetry requests")
-	if len(reqLogBody["data"].(map[string]any)["samples"].([]any)) == 0 {
-		t.Fatal("telemetry request log empty despite this run's traffic")
+	// agency.NewRouter does not install the logging middleware (that lives
+	// on the root router), so the in-process tail is seeded directly here;
+	// the middleware->ring wiring is covered in the middleware package.
+	// The stored half comes from a real 5xx insert below.
+	slo.RecordSample(slo.Sample{At: time.Now().UTC(), Project: "dfd-agency",
+		Method: "GET", Path: "/api/v1/telemetry/overview", Status: 200, RequestID: "e2e-live-" + uniq})
+	if _, err := pool.Exec(ctx, `INSERT INTO public.telemetry_events
+		(project_slug, method, path, status, duration_ms, request_id)
+		VALUES ('dfd-agency','GET','/api/v1/orders/1/invoice',500,12,$1)`, "e2e-stored-"+uniq); err != nil {
+		t.Fatal(err)
+	}
+	reqLogRec2 := j.do(http.MethodGet, "/telemetry/projects/dfd-agency/requests?limit=50", nil, super, nil)
+	reqLogBody2 := j.mustStatus(reqLogRec2, http.StatusOK, "telemetry requests after seed")
+	sawLive, sawStored := false, false
+	for _, s := range reqLogBody2["data"].(map[string]any)["samples"].([]any) {
+		sm := s.(map[string]any)
+		if sm["source"] == "live" && sm["requestId"] == "e2e-live-"+uniq {
+			sawLive = true
+		}
+		if sm["source"] == "stored" && sm["requestId"] == "e2e-stored-"+uniq {
+			sawStored = true
+		}
+	}
+	_ = reqLogBody
+	if !sawLive || !sawStored {
+		t.Fatalf("request log missing seeded rows live=%v stored=%v: %s", sawLive, sawStored, reqLogRec2.Body.String())
 	}
 
 	// Cleanup (reverse order). Request rows have no delete endpoint by design.

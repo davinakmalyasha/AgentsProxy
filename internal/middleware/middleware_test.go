@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
+	"github.com/davinakmalyasha/agents-proxy/internal/slo"
 )
 
 func mustGet(t *testing.T, url string) *http.Response {
@@ -247,5 +249,47 @@ func TestSetClientID(t *testing.T) {
 	ctx := SetClientID(context.Background(), "abc-123")
 	if v, _ := ctx.Value(CtxClientID).(string); v != "abc-123" {
 		t.Errorf("ctx value=%q", v)
+	}
+}
+
+// TestLogging_RecordsTelemetrySamples pins the middleware -> telemetry
+// wiring: classified requests land in the per-project live tail with
+// redacted paths, for both the agency plane and proxy project routes.
+func TestLogging_RecordsTelemetrySamples(t *testing.T) {
+	marker := strconv.FormatInt(time.Now().UnixNano(), 10)
+	h := Logging()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+	}))
+	srv := httptest.NewServer(RequestID()(h))
+	defer srv.Close()
+
+	probe := func(path string) {
+		t.Helper()
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	probe("/api/v1/users/e2e-" + marker)
+	probe("/v1/p/centrum/records/e2e-" + marker)
+
+	var sawAgency, sawProxy bool
+	for _, s := range slo.RecentSamples("dfd-agency", 200) {
+		if strings.HasSuffix(s.Path, "/e2e-"+marker) && s.Method == "GET" && s.Status == 200 {
+			sawAgency = true
+		}
+	}
+	for _, s := range slo.RecentSamples("centrum", 200) {
+		if strings.HasSuffix(s.Path, "/e2e-"+marker) {
+			sawProxy = true
+		}
+	}
+	if !sawAgency {
+		t.Error("agency request missing from dfd-agency tail")
+	}
+	if !sawProxy {
+		t.Error("project request missing from centrum tail")
 	}
 }
