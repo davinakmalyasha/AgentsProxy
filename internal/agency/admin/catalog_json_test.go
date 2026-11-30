@@ -31,7 +31,7 @@ func TestCreateProjectRejectsInvalidJSON(t *testing.T) {
 	_, err := store.CreateProject(ctx, ManageProject{
 		Title: "REPRO", Slug: "repro-bad-json", ClientName: "x",
 		Description: "x", Duration: "x",
-		TechStack:   json.RawMessage(`{oops`),
+		TechStack: json.RawMessage(`{oops`),
 	})
 	var bad *jsonarg.InvalidError
 	if !errors.As(err, &bad) || bad.Field != "techStack" {
