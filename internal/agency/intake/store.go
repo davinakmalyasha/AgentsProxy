@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 )
 
 // Store owns intake writes.
@@ -148,10 +150,11 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 		total = *d
 	}
 
-	// 4. Order + UNPAID payment.
-	brief := []byte(`{}`)
-	if len(req.BriefData) > 0 {
-		brief = req.BriefData
+	// 4. Order + UNPAID payment. Brief is pre-validated by validateBrief;
+	// both go through text so the pooler never sees bytea for jsonb.
+	brief, err := jsonarg.Text("briefData", req.BriefData, `{}`)
+	if err != nil {
+		return nil, err
 	}
 	var created CreatedOrder
 	var amount pgtype.Numeric
@@ -175,7 +178,7 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 	meta, _ := json.Marshal(map[string]any{"packageId": req.PackageID, "totalAmount": total})
 	if _, err := tx.Exec(ctx, `INSERT INTO order_activities (order_id, type, message, meta)
 		VALUES ($1,'ORDER_CREATED',$2,$3)`, created.ID,
-		"New order placed", meta); err != nil {
+		"New order placed", string(meta)); err != nil {
 		return nil, err
 	}
 

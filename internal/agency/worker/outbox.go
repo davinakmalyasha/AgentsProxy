@@ -182,5 +182,5 @@ func Emit(ctx context.Context, pool *pgxpool.Pool, eventType, aggregateType, agg
 		raw = []byte(`{"truncated":true}`)
 	}
 	_, _ = pool.Exec(ctx, `INSERT INTO agent_events (event_type, aggregate_type, aggregate_id, payload)
-		VALUES ($1,$2,$3,$4)`, eventType, aggregateType, aggregateID, raw)
+		VALUES ($1,$2,$3,$4)`, eventType, aggregateType, aggregateID, string(raw))
 }

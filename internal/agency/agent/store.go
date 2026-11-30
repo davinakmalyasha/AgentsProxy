@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 )
 
 // Store owns all agent-facing data access.
@@ -354,9 +356,9 @@ func (s *Store) UpdateNote(ctx context.Context, id int64, req UpdateNoteRequest)
 
 // CreateActivity inserts an immutable timeline event.
 func (s *Store) CreateActivity(ctx context.Context, orderID string, req CreateActivityRequest) (*Activity, error) {
-	meta := []byte(`{}`)
-	if len(req.Meta) > 0 {
-		meta = req.Meta
+	meta, err := jsonarg.Text("meta", req.Meta, `{}`)
+	if err != nil {
+		return nil, err
 	}
 	row := s.pool.QueryRow(ctx, `INSERT INTO order_activities (order_id, type, message, meta)
 		VALUES ($1,$2,$3,$4) RETURNING id, order_id, actor_id, type, message, meta, created_at`,
@@ -627,9 +629,9 @@ func (s *Store) CreateArticle(ctx context.Context, req CreateArticleRequest) (*A
 	if req.IsPublished != nil {
 		published = *req.IsPublished
 	}
-	tags := []byte(`null`)
-	if len(req.Tags) > 0 {
-		tags = req.Tags
+	tags, err := jsonarg.Text("tags", req.Tags, `null`)
+	if err != nil {
+		return nil, err
 	}
 	var publishedAt *time.Time
 	if published {
@@ -664,7 +666,11 @@ func (s *Store) UpdateArticle(ctx context.Context, id int64, req UpdateArticleRe
 		add("thumbnail_url", *req.ThumbnailURL)
 	}
 	if req.Tags != nil {
-		add("tags", req.Tags)
+		text, err := jsonarg.Text("tags", req.Tags, `null`)
+		if err != nil {
+			return nil, err
+		}
+		add("tags", text)
 	}
 	if req.SEOTitle != nil {
 		add("seo_title", *req.SEOTitle)
