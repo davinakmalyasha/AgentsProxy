@@ -28,6 +28,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/misc"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/notify"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/ratelimit"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/telemetry"
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 )
 
@@ -140,6 +141,10 @@ func NewRouter(d Deps) chi.Router {
 	adminH := admin.NewHandler(admin.NewStore(d.Pool), docsStore, d.Pool, logger, d.FrontendURL)
 	adminH.RegisterRoutes(r, superGuard)
 	adminH.RegisterCatalogRoutes(r, superGuard, contentGuard)
+
+	// Shared telemetry: one code path, every project auto-discovered.
+	// SUPERADMIN-only like the dashboard and audit surfaces.
+	telemetry.NewHandler(d.Pool, d.Redis, logger).RegisterRoutes(r, superGuard)
 
 	// Client portal.
 	clientH := client.NewHandler(client.NewStore(d.Pool), docsStore, d.Pool, logger, notifier, d.FrontendURL)
