@@ -1,10 +1,10 @@
-# Sports — members feature
+# Centrum — members feature
 
-> **Status:** live (Phase 4 pilot vertical)
+> **Status:** live (project: centrum)
 
 ## Owner
 
-- Tenant: sports (vertical)
+- Tenant: centrum (project slug; schema `project_centrum`)
 - Person: platform team
 - Created: 2026-09-01
 
@@ -17,7 +17,7 @@ instead of `tenant_records` JSONB.
 ## Schema
 
 ```sql
-CREATE TABLE sports_members (
+CREATE TABLE project_centrum.sports_members (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id  text NOT NULL REFERENCES clients(tenant_id) ON DELETE CASCADE,
   name       text NOT NULL,
@@ -44,12 +44,12 @@ POST   /v1/p/centrum/members/{id}/topup     {amount} — amount > 0, atomic bala
 
 ## Tenants using it
 
-- sports (pilot, Phase 4)
+- centrum (registered via `features.RegisterProject("centrum", "sports", …)`; vertical label stays `sports`)
 
 ## Mandatory checklist
 
 - [x] Migration + own table + RLS policy + app_runtime grant
-- [x] VerticalSlugs = ["sports"]
+- [x] Registered in the project registry (slug `centrum`, vertical label `sports`)
 - [x] Name lowercase, no collision ("members")
 - [x] Kind empty (custom table, not tenant_records)
 - [x] Balance guarded (topup > 0 only)

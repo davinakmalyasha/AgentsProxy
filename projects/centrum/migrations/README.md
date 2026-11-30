@@ -32,6 +32,25 @@ Project migrations:
   and remove `auth_definer`'s project-data grants.
 - `0011_contract_range_summary.sql` — drop `private.range_summary` and retire
   `money_reader`.
+- `0012_staff_session_v2_clients.sql` — restore the v2 resolver's clients
+  read after the `0010` contract revoked it.
+- `0013_rls_initplan.sql` — evaluate the tenant GUC once per query, not per
+  row (same initplan fix as platform 094, for the project schema).
+- `0014_index_prefix_cleanup.sql` — drop redundant prefix indexes (same
+  prefix proof as platform 095).
+- `0014_staff_payment_idempotency.sql` — one staff-payment ledger row per
+  approved agent action (approval UUID as idempotency key).
+- `0015_drop_unused_indexes.sql` — drop indexes no code path can use (same
+  rule as platform 096).
+- `0016_money_range_single_pass.sql` — collapse the money aggregate's 10
+  subquery scans into single passes with FILTER.
+- `0017_analyze_after_backfill.sql` — refresh planner stats, no schema
+  change (companion to platform 098).
+- `0018_money_summary_registry_definer_v2.sql` — keep the single-pass
+  aggregate while resolving `db_schema` through the registry definer
+  required by platform 102.
+- `0019_schema_reader_usage.sql` — let the read-only CI schema checker
+  resolve project objects (catalog only, no data grants).
 
 The contract migrations live in the project chain on purpose. The runner
 applies platform migrations before project migrations, and Centrum `0004` /

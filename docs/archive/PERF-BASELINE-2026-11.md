@@ -1,3 +1,14 @@
+# ARCHIVED 2026-12-01 — frozen November baseline.
+
+Read-only snapshot of one production commit plus one local workload run —
+not a live SLO and not a claim about current commits. Server-observed
+targets live in `internal/slo` and `RUNBOOK.md` (traffic-derived SLOs).
+Superseded per-query details: `docs/archive/perf-2026-11/` batch notes
+(e.g. batch 5 replaced the facilities index with
+`sports_facilities_live_sort_idx`).
+
+---
+
 # Performance baseline — November 2026
 
 Status: **first baseline captured; optimization has not started.** The
@@ -319,7 +330,7 @@ The split adds up: ~7–8 ms database + ~5 ms Redis + ~2 ms application
 work inside ~14–15 ms server time. The pre-optimization labeled run showed
 server p95 4–15 ms without the split; the absolute origin latency is
 unchanged (no regression), and the composition is now measured rather than
-inferred. Raw artifacts: `docs/perf/2026-11-26/prod-origin-60.json`.
+inferred. Raw artifacts: `docs/archive/perf-2026-11/2026-11-26/prod-origin-60.json`.
 
 A parallel non-busted run confirmed edge behavior: facilities/pricing serve
 `X-Vercel-Cache: HIT` inside the 10-second TTL (7 hits / 5 origin on
@@ -327,7 +338,7 @@ facilities), while 2-second availability at 0.2 RPS always revalidates.
 Client-observed edge p95 in that small run was noisy (network/cold tails
 with server p95 still ~15 ms), so the edge win is stated as origin offload,
 not a same-client latency claim. Raw artifacts:
-`docs/perf/2026-11-26/prod-edge-60.json`.
+`docs/archive/perf-2026-11/2026-11-26/prod-edge-60.json`.
 
 ## Continuous guard
 
@@ -358,7 +369,7 @@ Ordered by evidence, not intuition:
 
 The local run writes pprof, `EXPLAIN`, Redis `INFO`, server logs, and JSON to
 `.tmp/bench/<timestamp>/` (gitignored). The curated summaries for this
-baseline are in `docs/perf/2026-11-24/`.
+baseline are in `docs/archive/perf-2026-11/2026-11-24/`.
 
 ## Verification commands
 
@@ -553,9 +564,9 @@ edge-bound; baseline was 135–145 ms). A parallel non-busted run showed
 availability (2 s TTL); p50 fell to 63–69 ms from the baseline 90–118 ms,
 while one facilities p95 outlier shows why the edge numbers are reported
 as p50/offload, not a new absolute SLO. Raw artifacts:
-`docs/perf/2026-11-27/prod-origin-45.json`,
-`docs/perf/2026-11-27/prod-origin-facilities-60.json`, and
-`docs/perf/2026-11-27/prod-edge-30.json`.
+`docs/archive/perf-2026-11/2026-11-27/prod-origin-45.json`,
+`docs/archive/perf-2026-11/2026-11-27/prod-origin-facilities-60.json`, and
+`docs/archive/perf-2026-11/2026-11-27/prod-edge-30.json`.
 
 Residual, stated deliberately:
 - Edge TTLs are unchanged (availability 2 s, facilities/pricing 10 s);
@@ -604,7 +615,7 @@ One facilities cold start (coldN 1, 119.08 ms) explains the 62.86 ms
 server p95 outlier on that row; warm p50 is 63-69 ms across all
 three. DB p95 reads 0.00 ms on facilities/pricing because edge hits
 never reach Postgres. Raw artifact:
-`docs/perf/2026-11-27/prod-edge-ttl60.json`.
+`docs/archive/perf-2026-11/2026-11-27/prod-edge-ttl60.json`.
 
 Residual, stated deliberately:
 - Availability can serve up to 10 s stale per instance plus 10 s at
@@ -632,7 +643,7 @@ Proof:
 
 Production probes (2026-11-27, `8edb179`, 0 errors):
 - Origin cache-busted, 45 samples/endpoint: facilities server p95 10.29ms / DB 2.39 / Redis 3.85; availability 10.79 / 2.18 / 3.96; pricing 10.73 / 2.35 / 3.71. Public origin is flat-to-noisy vs batch 3 (6.9-7.8ms) — expected: public reads were already on `WithTenantRead`, the new caches are bypassed by `__bench_cb` by design, and the Tx->Read wins land on staff reads the public probe never exercises. p99 outliers (500-670ms) are edge/network, not origin (server p95 ~10ms).
-- Edge non-busted, 30 samples/endpoint: facilities 29/30 hits p50 62.17ms, pricing 29/30 p50 65.66ms, availability 24/30 p50 64.47ms (in-process 11/19). DB p95 0.00 on facilities/pricing. Raw artifacts: `docs/perf/2026-11-27/prod-batch4-origin.*` and `prod-batch4-edge.*`.
+- Edge non-busted, 30 samples/endpoint: facilities 29/30 hits p50 62.17ms, pricing 29/30 p50 65.66ms, availability 24/30 p50 64.47ms (in-process 11/19). DB p95 0.00 on facilities/pricing. Raw artifacts: `docs/archive/perf-2026-11/2026-11-27/prod-batch4-origin.*` and `prod-batch4-edge.*`.
 
 Deliberately not done:
 - Typed `map[string]any` -> struct envelopes: saves ~one small alloc per response against a ~7ms origin; byte order would churn for zero SLO movement. Skipped with data.
@@ -649,15 +660,15 @@ Residual, stated deliberately:
 
 Both run against `e826c50` (same code as `8edb179`; docs-only SHA bump). 0 handler errors in the cold burst; the concurrency run's errors are all rate-limiter 429s (see below).
 
-**Cold burst — 16 instances.** `bench -scenarios health -concurrency 16 -duration 15s -warmup 0s`: 2617 requests, 16 instances, 16 cold, cold p95 **1643.40ms** vs the `ae5ce868` baseline 1670.6ms (4-instance burst). Server p95 2.49ms, DB 0.00, Redis 1.22, 0 errors at 174 rps. Verdict: **flat within noise, still under the 3s target.** The parallel boot removes ~2 sequential pooler RTTs by construction, but cold is dominated by Vercel instance boot/network (~1.6s), not our query sequence — so no measured cold-p95 movement. Raw: `docs/perf/2026-11-27/prod-coldburst-16.*`.
+**Cold burst — 16 instances.** `bench -scenarios health -concurrency 16 -duration 15s -warmup 0s`: 2617 requests, 16 instances, 16 cold, cold p95 **1643.40ms** vs the `ae5ce868` baseline 1670.6ms (4-instance burst). Server p95 2.49ms, DB 0.00, Redis 1.22, 0 errors at 174 rps. Verdict: **flat within noise, still under the 3s target.** The parallel boot removes ~2 sequential pooler RTTs by construction, but cold is dominated by Vercel instance boot/network (~1.6s), not our query sequence — so no measured cold-p95 movement. Raw: `docs/archive/perf-2026-11/2026-11-27/prod-coldburst-16.*`.
 
-**Concurrency — single-IP saturation is rate-limit bound by design.** `bench -scenarios public-facilities -concurrency 8 -duration 30s -cache-bust` (closed loop): 2241 requests, 60×200, **2181×429**, 9 instances. The anonymous 180/min/IP limiter rejects the flood in ~80ms p50; the 60 admitted origin requests show server p95 6.07ms (app still fast), Redis 1.93ms. Pool reads 2/2 idle immediately after — never saturated because the limiter sheds first. Verdict: **the pool cannot be saturated from one IP; the limiter protects it.** A pool-saturation finding would need distributed load, which we are not running against prod. Raw: `docs/perf/2026-11-27/prod-conc-8.*`.
+**Concurrency — single-IP saturation is rate-limit bound by design.** `bench -scenarios public-facilities -concurrency 8 -duration 30s -cache-bust` (closed loop): 2241 requests, 60×200, **2181×429**, 9 instances. The anonymous 180/min/IP limiter rejects the flood in ~80ms p50; the 60 admitted origin requests show server p95 6.07ms (app still fast), Redis 1.93ms. Pool reads 2/2 idle immediately after — never saturated because the limiter sheds first. Verdict: **the pool cannot be saturated from one IP; the limiter protects it.** A pool-saturation finding would need distributed load, which we are not running against prod. Raw: `docs/archive/perf-2026-11/2026-11-27/prod-conc-8.*`.
 
 **Staff reads remain unprobed in prod** — no staff token available and no fake traffic will be generated for it. The wins stand on round-trip removal (4→1 per read, proven by framing) plus local suites, stated as such.
 
 ### Boot-phase verdict — 2026-11-27 (stop on lazy init)
 
-Pulled production cold-boot logs via `vercel logs` (4 samples, `docs/perf/2026-11-27/boot-phase-cold.txt`). Go-side boot is **150–375 ms** against the 1643 ms cold p95 — the platform owns ~80–90% of every cold start.
+Pulled production cold-boot logs via `vercel logs` (4 samples, `docs/archive/perf-2026-11/2026-11-27/boot-phase-cold.txt`). Go-side boot is **150–375 ms** against the 1643 ms cold p95 — the platform owns ~80–90% of every cold start.
 
 Measured breakdown (consistent across samples):
 
@@ -691,7 +702,7 @@ Shipped via the normal gate: code PR #154 merged as `6cdb3d7`; deploy promoted, 
 
 Safety, stated: a stale availability board degrades to a clean 409 (the exclusion constraint rejects overlaps), never a double booking. Actual booking charges resolve server-side (`ruleCache` 30s + DB), so edge staleness on pricing/facilities is display-only.
 
-Production edge probe (2026-11-28, `6cdb3d7`, non-busted, 1 conc, 0.5 RPS, 0 errors): facilities **28/28** hits, pricing **30/30**, availability **26/28**; p50 88–108ms. Two notes, honestly: p50 reads ~25ms higher than the 63–69ms of the previous run, but facilities/pricing had **zero origin contact** (server p95 0.00) — the delta is pure edge/network variance between runs, not server code (same code path, header values only). Availability's two origin passes show one slow DB sample (db p95 42.5ms over n=2, pooler hiccup class); the 7s p99s are single edge outliers. Offload improved (near-100% hits); client latency flat within edge noise. Raw: `docs/perf/2026-11-28/prod-ttl2-edge.*`.
+Production edge probe (2026-11-28, `6cdb3d7`, non-busted, 1 conc, 0.5 RPS, 0 errors): facilities **28/28** hits, pricing **30/30**, availability **26/28**; p50 88–108ms. Two notes, honestly: p50 reads ~25ms higher than the 63–69ms of the previous run, but facilities/pricing had **zero origin contact** (server p95 0.00) — the delta is pure edge/network variance between runs, not server code (same code path, header values only). Availability's two origin passes show one slow DB sample (db p95 42.5ms over n=2, pooler hiccup class); the 7s p99s are single edge outliers. Offload improved (near-100% hits); client latency flat within edge noise. Raw: `docs/archive/perf-2026-11/2026-11-28/prod-ttl2-edge.*`.
 
 ### Streaming chat — 2026-11-28 (perceived latency, additive)
 
@@ -724,7 +735,7 @@ Shipped via the gate: migration-only PR #158 (`6075ff1`, db-migrate apply succes
 - ANALYZE-only migrations (public 098 + centrum 0017); fresh EXPLAIN re-confirms no new index (facilities/pricing/bookings/blocks all Index Scan; clients/usage seq scans correct at tiny volume with proper indexes for scale).
 - Deliberately unchanged with reasons: staff keyset pagination (already LIMIT+1 truncated), rule-cache cross-TX singleflight (isolation), auth Redis pipelining (provider-bound noise), RLS definer (no measured win), L1/Lua/payments micro-opts (prior verdicts stand), third TTL notch (product sign-off), region affinity (residual edge variance).
 
-Details: `docs/perf/2026-11-28/batch5-code-db.md`.
+Details: `docs/archive/perf-2026-11/2026-11-28/batch5-code-db.md`.
 
 ### Last sweep — batches 6-9 (2026-11-28, five-subagent audit)
 
@@ -739,4 +750,4 @@ Declined/deferred with data: healthz bypass (header compat), gzip lazy (tested s
 
 Manual residuals: Upstash region console read, `ADMIN_API_KEY`, dfdagency streaming, distributed saturation test.
 
-Details: `docs/perf/2026-11-28/sweep-batches-6-9.md`.
+Details: `docs/archive/perf-2026-11/2026-11-28/sweep-batches-6-9.md`.

@@ -1,16 +1,16 @@
-# Sports — bookings feature
+# Centrum — bookings feature
 
-> **Status:** live (Phase 4 pilot vertical)
+> **Status:** live (project: centrum)
 
 ## Owner
 
-- Tenant: sports (vertical)
+- Tenant: centrum (project slug; schema `project_centrum`)
 - Person: platform team
 - Created: 2026-09-01
 
 ## Why
 
-Bookings are the heart of the sports vertical and the hardest
+Bookings are the heart of the venue and the hardest
 concurrency problem on the platform: two people can try to book the
 same court at the same time. This is solved at the DATABASE level with
 an exclusion constraint — no application code can accidentally
@@ -19,10 +19,10 @@ double-book, no matter how concurrent the requests are.
 ## Schema
 
 ```sql
-CREATE TABLE sports_bookings (
+CREATE TABLE project_centrum.sports_bookings (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id      text NOT NULL REFERENCES clients(tenant_id) ON DELETE CASCADE,
-  facility_id    uuid NOT NULL REFERENCES sports_facilities(id) ON DELETE RESTRICT,
+  facility_id    uuid NOT NULL REFERENCES project_centrum.sports_facilities(id) ON DELETE RESTRICT,
   date           date NOT NULL,
   start_time     time NOT NULL,
   end_time       time NOT NULL,
@@ -68,12 +68,12 @@ notify queue in main.go) to send the customer a WhatsApp message.
 
 ## Tenants using it
 
-- sports (pilot, Phase 4)
+- centrum (registered via `features.RegisterProject("centrum", "sports", …)`; vertical label stays `sports`)
 
 ## Mandatory checklist
 
 - [x] Migration + own table + RLS policy + app_runtime grant
-- [x] VerticalSlugs = ["sports"]
+- [x] Registered in the project registry (slug `centrum`, vertical label `sports`)
 - [x] Name lowercase, no collision ("bookings")
 - [x] Kind empty (custom table, not tenant_records)
 - [x] Exclusion constraint prevents double-booking at the DB level
