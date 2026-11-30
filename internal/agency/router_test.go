@@ -50,6 +50,9 @@ func TestRouter_ChiRoutesRegistered(t *testing.T) {
 		"POST /packages",
 		"GET /dashboard",
 		"GET /audit",
+		"GET /telemetry/overview",
+		"GET /telemetry/projects/{slug}",
+		"GET /telemetry/slo",
 		"POST /webhooks",
 		"GET /client/orders",
 		"POST /client/requests",
@@ -116,6 +119,9 @@ func TestRouter_GuardsBeforeStores(t *testing.T) {
 	}
 	if code := serve("GET", "/users", "", nil); code != http.StatusUnauthorized {
 		t.Errorf("GET /users no cookie = %d, want 401", code)
+	}
+	if code := serve("GET", "/telemetry/overview", "", nil); code != http.StatusUnauthorized {
+		t.Errorf("GET /telemetry/overview no cookie = %d, want 401", code)
 	}
 	if code := serve("GET", "/agent/leads", "", nil); code != http.StatusUnauthorized {
 		t.Errorf("GET /agent/leads no key = %d, want 401", code)
