@@ -15,8 +15,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 )
 
