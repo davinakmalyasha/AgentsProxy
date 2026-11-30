@@ -15,6 +15,7 @@ import (
 
 	platformauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/docs"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
@@ -757,6 +758,11 @@ func parseOptionalString(raw json.RawMessage) (*string, bool, error) {
 func writeErr(w http.ResponseWriter, logger *slog.Logger, err error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		response.NotFound(w, "Resource not found")
+		return
+	}
+	var badJSON *jsonarg.InvalidError
+	if errors.As(err, &badJSON) {
+		response.ValidationError(w, "Invalid "+badJSON.Field, map[string]string{"format": "must be valid JSON"})
 		return
 	}
 	if se, ok := err.(*statusError); ok {

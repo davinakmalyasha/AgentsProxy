@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 )
 
@@ -491,6 +492,11 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 func writeStoreError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	var badJSON *jsonarg.InvalidError
+	if errors.As(err, &badJSON) {
+		response.ValidationError(w, "Invalid "+badJSON.Field, map[string]string{"format": "must be valid JSON"})
+		return
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {

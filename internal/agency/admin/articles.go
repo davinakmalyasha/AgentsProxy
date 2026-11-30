@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 )
 
 // ManageArticle is the admin article view.
@@ -77,9 +79,9 @@ func scanManageArticle(row pgx.Row) (*ManageArticle, error) {
 
 // CreateArticle inserts an article.
 func (s *Store) CreateArticle(ctx context.Context, a ManageArticle, authorID *int64) (*ManageArticle, error) {
-	tags := []byte(`null`)
-	if len(a.Tags) > 0 {
-		tags = a.Tags
+	tags, err := jsonarg.Text("tags", a.Tags, `null`)
+	if err != nil {
+		return nil, err
 	}
 	var publishedAt *time.Time
 	if a.IsPublished {
@@ -114,6 +116,13 @@ func (s *Store) UpdateArticle(ctx context.Context, id int64, fields map[string]a
 			if on, _ := v.(bool); on {
 				publish = true
 			}
+		}
+		if col == "tags" {
+			text, err := jsonarg.Any("tags", v, `null`)
+			if err != nil {
+				return nil, err
+			}
+			v = text
 		}
 		args = append(args, v)
 		sets = append(sets, col+` = $`+itoa(len(args)))

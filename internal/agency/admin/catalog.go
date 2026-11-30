@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 )
 
 // ManagePackage extends the catalog package with admin fields.
@@ -63,9 +65,9 @@ func (s *Store) ListAllPackages(ctx context.Context, hasDiscount bool, limit, of
 
 // CreatePackage inserts a package.
 func (s *Store) CreatePackage(ctx context.Context, p ManagePackage) (*ManagePackage, error) {
-	features := []byte(`[]`)
-	if len(p.Features) > 0 {
-		features = p.Features
+	features, err := jsonarg.Text("features", p.Features, `[]`)
+	if err != nil {
+		return nil, err
 	}
 	var (
 		out      ManagePackage
@@ -73,7 +75,7 @@ func (s *Store) CreatePackage(ctx context.Context, p ManagePackage) (*ManagePack
 		discount pgtype.Numeric
 		featOut  []byte
 	)
-	err := s.pool.QueryRow(ctx, `INSERT INTO packages (name, slug, price, discount_price, features, is_active, sort_order)
+	err = s.pool.QueryRow(ctx, `INSERT INTO packages (name, slug, price, discount_price, features, is_active, sort_order)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING id, name, slug, price, discount_price, features, is_active, sort_order, created_at, updated_at`,
 		p.Name, p.Slug, p.Price, p.DiscountPrice, features, p.IsActive, p.SortOrder,
@@ -101,6 +103,13 @@ func (s *Store) UpdatePackage(ctx context.Context, id int64, fields map[string]a
 		col, ok := allowed[k]
 		if !ok {
 			continue
+		}
+		if col == "features" {
+			text, err := jsonarg.Any("features", v, `[]`)
+			if err != nil {
+				return nil, err
+			}
+			v = text
 		}
 		args = append(args, v)
 		sets = append(sets, col+` = $`+itoa(len(args)))
@@ -247,9 +256,9 @@ func scanManageProject(row interface {
 
 // CreateProject inserts a portfolio project.
 func (s *Store) CreateProject(ctx context.Context, p ManageProject) (*ManageProject, error) {
-	tech := []byte(`[]`)
-	if len(p.TechStack) > 0 {
-		tech = p.TechStack
+	tech, err := jsonarg.Text("techStack", p.TechStack, `[]`)
+	if err != nil {
+		return nil, err
 	}
 	if p.Category == "" {
 		p.Category = "SERVICES"
@@ -284,6 +293,13 @@ func (s *Store) UpdateProject(ctx context.Context, id int64, fields map[string]a
 		col, ok := allowed[k]
 		if !ok {
 			continue
+		}
+		if col == "tech_stack" {
+			text, err := jsonarg.Any("techStack", v, `[]`)
+			if err != nil {
+				return nil, err
+			}
+			v = text
 		}
 		args = append(args, v)
 		sets = append(sets, col+` = $`+itoa(len(args)))
