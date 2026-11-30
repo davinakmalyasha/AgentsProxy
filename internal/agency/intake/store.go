@@ -3,6 +3,7 @@ package intake
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -77,6 +78,16 @@ func (s *Store) CreateLead(ctx context.Context, req CreateLeadRequest) (*Lead, e
 // find-or-create, package pricing, order + UNPAID payment rows, and an
 // ORDER_CREATED activity. It mirrors the original Express semantics exactly.
 func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempotencyKey string, userID *int64) (*CreatedOrder, error) {
+	// Normalize the optional owner once: pgx cannot encode *int64 params
+	// (neither nil nor set) for the explicitly-cast slots below. Plain
+	// nil/int64 works for $n::bigint; the advisory lock's $2::text slot
+	// needs a real string because int64 has no text encode plan.
+	var uid any
+	uidText := "guest"
+	if userID != nil {
+		uid = *userID
+		uidText = strconv.FormatInt(*userID, 10)
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -96,7 +107,7 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 		// both miss and one would surface a unique violation.
 		if _, err := tx.Exec(ctx,
 			`SELECT pg_advisory_xact_lock(hashtextextended(COALESCE($2::text,'guest') || E'\\0' || $1, 0))`,
-			idempotencyKey, userID); err != nil {
+			idempotencyKey, uidText); err != nil {
 			return nil, err
 		}
 		var existing CreatedOrder
@@ -105,7 +116,7 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 			FROM orders
 			WHERE idempotency_key = $1
 			  AND ($2::bigint IS NULL OR user_id = $2)`,
-			idempotencyKey, userID,
+			idempotencyKey, uid,
 		).Scan(&existing.ID, &amount, &existing.Status, &existing.LeadID, &existing.PackageID, &existing.CreatedAt)
 		if err == nil {
 			existing.TotalAmount = numericFloat(amount)
@@ -163,7 +174,7 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 		(lead_id, package_id, total_amount, brief_data, agreed_to_terms_at, status, idempotency_key, user_id)
 		VALUES ($1,$2,$3,$4,now(),'PENDING_PAYMENT',$5,$6)
 		RETURNING id, total_amount, status, lead_id, package_id, created_at`,
-		leadID, req.PackageID, total, brief, idem, userID,
+		leadID, req.PackageID, total, brief, idem, uid,
 	).Scan(&created.ID, &amount, &created.Status, &created.LeadID, &created.PackageID, &created.CreatedAt)
 	if err != nil {
 		return nil, err
