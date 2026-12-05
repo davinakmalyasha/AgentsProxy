@@ -198,9 +198,9 @@ func Load() (*Config, error) {
 		DatabaseAdminURL:    os.Getenv("DATABASE_ADMIN_URL"),
 		ExpectedDBRef:       strings.TrimSpace(os.Getenv("EXPECTED_DB_REF")),
 		RedisURL:            getenv("REDIS_URL", "localhost:6379"),
-		LLMBaseURL:          getenv("LLM_BASE_URL", "https://api.deepseek.com"),
+		LLMBaseURL:          getenv("LLM_BASE_URL", "https://opencode.ai/inference/go/openai/v1"),
 		LLMAPIKey:           os.Getenv("LLM_API_KEY"),
-		LLMModel:            getenv("LLM_MODEL", "deepseek-chat"),
+		LLMModel:            getenv("LLM_MODEL", "hy4-flash"),
 		AdminAPIKey:         os.Getenv("ADMIN_API_KEY"),
 		MFAEncryptionKey:    strings.TrimSpace(os.Getenv("MFA_ENCRYPTION_KEY")),
 		ReportWorkerToken:   os.Getenv("REPORT_WORKER_TOKEN"),
@@ -260,7 +260,7 @@ func Load() (*Config, error) {
 		*f.dst = n
 	}
 	var err error
-	if c.CostInPerMtok, err = getenvFloatUnbounded("LLM_COST_IN_PER_MTOK", 0.14); err != nil {
+	if c.CostInPerMtok, err = getenvFloatUnbounded("LLM_COST_IN_PER_MTOK", 0.07); err != nil {
 		return nil, err
 	}
 	if c.CostOutPerMtok, err = getenvFloatUnbounded("LLM_COST_OUT_PER_MTOK", 0.28); err != nil {

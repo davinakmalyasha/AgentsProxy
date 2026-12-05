@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
-      CENTRUM_URL: https://centrum-badminton.vercel.app
+      CENTRUM_URL: https://centrumbadminton.web.id
       DFD_URL: https://dfdagency.vercel.app
     steps:
       - name: probe frontend + API contracts (3 attempts, 20s apart)

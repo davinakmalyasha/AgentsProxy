@@ -401,7 +401,7 @@ func fallbackTokens(v, max int) int {
 // change their thinking protocol.
 func IsReasoningModel(model string) bool {
 	m := strings.ToLower(model)
-	return strings.Contains(m, "mimo") || strings.Contains(m, "deepseek")
+	return strings.Contains(m, "mimo") || strings.Contains(m, "deepseek") || strings.Contains(m, "hy4")
 }
 
 // post sends one payload and returns the body plus a non-2xx status (0 when

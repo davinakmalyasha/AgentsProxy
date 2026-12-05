@@ -116,7 +116,7 @@ func (a *FeatureAdapter) create(w http.ResponseWriter, r *http.Request) {
 	pool := a.Pool
 	go safe.Run("records-feature-usage", func() {
 		defer mcancel()
-		if err := usage.Record(mctx, pool, nil, clientID, "mimo", "business", payloadLen/4, 0); err != nil {
+		if err := usage.Record(mctx, pool, nil, clientID, "hy4-flash", "business", payloadLen/4, 0); err != nil {
 			slog.Warn("usage record failed", "client_id", clientID, "err", err)
 		}
 	})
