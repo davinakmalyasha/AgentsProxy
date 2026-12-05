@@ -99,7 +99,7 @@ func sanitizeModel(requested, def string) string {
 		return def
 	}
 	switch strings.ToLower(requested) {
-	case "deepseek-chat", "deepseek", "mimo", "command-code":
+	case "deepseek-chat", "deepseek", "hy4-flash", "command-code":
 		// Canonical lowercase — the provider receives exactly the
 		// allowlisted name, never caller-controlled casing.
 		return strings.ToLower(requested)

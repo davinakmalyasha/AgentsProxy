@@ -22,7 +22,7 @@ var ErrUsageUnknown = errors.New("provider usage is unknown")
 // The estimate reported to every tenant; a provider swap changes the
 // price, and that must not require a recompile to keep billing honest.
 var (
-	CostInPerMtok  = 0.14
+	CostInPerMtok  = 0.07
 	CostOutPerMtok = 0.28
 )
 
