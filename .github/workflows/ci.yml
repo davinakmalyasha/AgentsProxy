@@ -39,7 +39,7 @@ jobs:
           mkdir -p dist
           go build -trimpath -ldflags='-s -w' -o dist/server ./cmd/server
       - name: Generate SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.20.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4.20.24.4.0.24.4
         with:
           # sbom-action passes a directory to syft; pointing it at the
           # binary itself yields "dist/server is not a directory".
