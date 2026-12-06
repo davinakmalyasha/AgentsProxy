@@ -123,6 +123,17 @@ and nothing will ever look right again.
    a wrong amount fails loudly instead of corrupting the ledger.
 3. **Report** what was recorded and the remaining balance the tool returns.
 
+### Correcting a payment (owner)
+
+`list_booking_payments` finds the row; `update_payment` fixes it (amount
+above what the booking owes is refused), `delete_payment` removes a
+mistaken entry. Paid status follows automatically.
+
+## Recording a canteen sale
+
+`record_kantin_sale` resolves items by name, priced server-side — never
+quote a total it did not compute. Out of stock refuses the whole sale.
+
 ---
 
 ## Blocking a court
@@ -132,5 +143,5 @@ and nothing will ever look right again.
 2. **Default hours are the whole day** (07:00–23:00) — say so when the
    owner gives a date but no hours, and confirm partial-day blocks
    explicitly.
-3. **Report** court, date, hours and reason; `list_blocks` shows what is
-   currently blocked, `unblock_court` reopens a slot by id.
+3. **Report** court, date, hours and reason; `list_blocks` shows current
+   blocks, `unblock_court` reopens, `update_block` (owner) corrects one.

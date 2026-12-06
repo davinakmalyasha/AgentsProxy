@@ -254,6 +254,8 @@ func AllowedToolsFor(role string) map[string]bool {
 			"check_stock":            true,
 			"adjust_stock":           true,
 			"create_kantin_product":  true,
+			"update_kantin_product":  true,
+			"record_kantin_sale":     true,
 			"record_booking_payment": true,
 			"set_booking_status":     true,
 			"reschedule_booking":     true,
