@@ -619,9 +619,7 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 		Role:  genai.RoleUser,
 		Parts: []*genai.Part{genai.NewPartFromText(message)},
 	}
-	// Approval identity is per caller/session and travels in the context;
-	// adapted tools are cached per tenant/role and must never capture it.
-	runCtx := withApprovalTurn(ctx, r.cfg.Pool, tenantID, userName, role)
+	runCtx := ctx
 	releaseReservation = false // from here on, provider calls may have happened
 	var last string
 	var runErr error

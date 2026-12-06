@@ -118,7 +118,6 @@ func NewRouter(d Deps) http.Handler {
 		// Stricter per-IP limit for anon client chat to deter waste (20/min/IP)
 		agentH := &AgentChat{
 			Pool:         d.Pool,
-			PlatformPool: platformPool,
 			RDB:          d.Redis,
 			Auth:         d.Auth,
 			ADK:          d.ADK,
@@ -131,8 +130,6 @@ func NewRouter(d Deps) http.Handler {
 			r.Use(middleware.RateLimitScope(d.Redis, d.Cfg.AgentRateLimitPerMinute, "agent"))
 			r.Post("/client-chat", agentH.ClientChat)
 			r.Post("/chat", agentH.Chat)
-			r.Get("/approvals", agentH.Approvals)
-			r.Post("/approvals/{id}", agentH.DecideApproval)
 			// Client-only memory wipe (landing "Bersihkan riwayat"); staff/owner keep theirs
 			r.Delete("/history", agentH.ClearHistory)
 		})

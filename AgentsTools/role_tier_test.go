@@ -42,6 +42,25 @@ func toolsThatReadTenantRows() []string {
 		"record_staff_payment",
 		"list_staff_payments",
 		"export_report_excel",
+		"search_member",
+		"search_customer",
+		"find_bookings",
+		"list_blocks",
+		"list_series",
+		"list_expenses",
+		"create_kantin_product",
+		"void_kantin_sale",
+		"block_court",
+		"unblock_court",
+		"record_booking_payment",
+		"set_booking_status",
+		"create_expense",
+		"create_series",
+		"manage_series",
+		"reschedule_booking",
+		"register_member",
+		"register_customer",
+		"update_customer_notes",
 	}
 }
 
@@ -114,7 +133,7 @@ func TestClientTier_KeepsItsDataTools(t *testing.T) {
 		}
 	}
 	// But it still must not reach money/credential tools.
-	for _, forbidden := range []string{"export_report_excel", "query_net_profit", "topup_member"} {
+	for _, forbidden := range []string{"export_report_excel", "query_net_profit", "topup_member", "create_kantin_product", "record_booking_payment", "void_kantin_sale", "search_customer"} {
 		if _, ok := client.Get(forbidden); ok {
 			t.Errorf("client tier must not expose %q", forbidden)
 		}
@@ -126,6 +145,34 @@ func TestOwnerTier_IsUnrestricted(t *testing.T) {
 	for _, want := range []string{"list_bookings", "query_net_profit", "export_report_excel"} {
 		if _, ok := owner.Get(want); !ok {
 			t.Errorf("owner tier lost %q", want)
+		}
+	}
+}
+
+// Pegawai gets the daily-ops tools (mirroring the staff dashboard
+// surfaces) but never the owner-only money/subscription actions —
+// the same boundary the backend features enforce with RequireOwner.
+func TestPegawaiTier_ToolBoundary(t *testing.T) {
+	pegawai := agentstools.NewToolSetFor(nil, "centrum", "pegawai")
+	for _, want := range []string{
+		"search_member", "search_customer", "find_bookings", "list_blocks",
+		"list_series", "create_kantin_product", "record_booking_payment",
+		"set_booking_status", "reschedule_booking", "register_member",
+		"register_customer", "update_customer_notes",
+	} {
+		if _, ok := pegawai.Get(want); !ok {
+			t.Errorf("pegawai tier lost %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"void_kantin_sale", "block_court", "unblock_court",
+		"create_expense", "list_expenses", "create_series", "manage_series",
+		"query_net_profit", "query_range_summary", "query_kantin_summary",
+		"top_customers", "export_report_excel", "topup_member",
+		"record_staff_payment", "set_reminder",
+	} {
+		if _, ok := pegawai.Get(forbidden); ok {
+			t.Errorf("pegawai tier exposes owner-only %q", forbidden)
 		}
 	}
 }

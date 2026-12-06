@@ -1,41 +1,25 @@
 # Security-sensitive API contracts
 
-## Mutating agent-tool approvals
+## Mutating agent tools (no approval gate)
 
-When an ADK `Mutating` tool is called without `approval_id`, the tool does not
-execute. It returns:
+Mutating ADK tools (`Mutating: true`) **execute immediately** on the
+authenticated staff user's explicit chat instruction — there is no
+separate human-approval round-trip and no `/v1/agent/approvals` endpoints
+(removed). The authorization boundary is, in order:
 
-```json
-{
-  "result": "approval_required",
-  "approval_id": "uuid",
-  "expires_in": 300,
-  "message": "A human must approve this action. Retry the same call with approval_id after approval."
-}
-```
+1. the staff session on `/v1/agent/chat` (recent-auth rules still apply
+   to sensitive routes elsewhere),
+2. the **role toolset** — a role that should not write never sees the
+   write tool, and money/subscription actions are owner-only tools,
+3. per-role daily caps (shared LLM key protection), and
+4. each tool's own guards (amount ceilings, outstanding-balance checks,
+   status state machines, idempotency keys) inside the tenant transaction.
 
-An authenticated tenant owner reviews the exact arguments and decides:
-
-```http
-GET /v1/agent/approvals
-X-Session-Token: <staff session>
-```
-
-```http
-POST /v1/agent/approvals/{id}
-X-Session-Token: <owner session>
-Content-Type: application/json
-
-{"decision":"approved"}
-```
-
-`decision` is `approved` or `denied`. List/decide execute through the
-`platform_admin` pool; the tenant SQL credential cannot approve its own work.
-There is at most one pending/approved capability per tenant, user, session,
-tool, and exact argument hash. The model retries the original tool with the
-same business arguments plus `approval_id`; the runtime strips that capability
-before calling native or external MCP tools. Approved capabilities expire
-after five minutes and are single-use.
+The `agent_approval_*` tables/functions from migrations 103/108 remain in
+the database as unused legacy schema; no code path reads or writes them.
+Do not reintroduce an approval gate without rebuilding the dashboard
+review UI it depended on — the previous gate dead-ended every mutation
+the chat attempted.
 
 ## Tenant staff TOTP MFA
 

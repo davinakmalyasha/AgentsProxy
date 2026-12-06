@@ -220,7 +220,10 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 					"Booking confirmed: %s at %s, %s %s-%s",
 					p.CustomerName, facName, p.Date, p.StartTime, p.EndTime))
 			}
-			return fmt.Sprintf("booked %s on %s %s-%s for %s", facName, p.Date, p.StartTime, p.EndTime, p.CustomerName)
+			return fmt.Sprintf("booked %s on %s %s-%s for %s", facName, p.Date, p.StartTime, p.EndTime, p.CustomerName) +
+				cardSuffix("booking", "Booking terkonfirmasi", "",
+					fmt.Sprintf("%s · %s %s-%s", facName, p.Date, p.StartTime, p.EndTime),
+					"Customer: "+p.CustomerName)
 		},
 	}
 }

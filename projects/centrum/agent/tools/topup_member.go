@@ -11,7 +11,6 @@ import (
 	"fmt"
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
-	"github.com/davinakmalyasha/agents-proxy/internal/toolctx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -22,18 +21,15 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 	return agentstools.Tool{
 		Name: "topup_member", Mutating: true,
 		Description: "Add balance to a member. Use only on explicit top-up instructions.",
-		Parameters:  json.RawMessage(`{"type":"object","properties":{"member_id":{"type":"string","description":"the member id"},"amount":{"type":"number","description":"amount, must be more than 0"},"approval_id":{"type":"string","format":"uuid","description":"human approval capability, injected by the runtime"}},"required":["member_id","amount"]}`),
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"member_id":{"type":"string","description":"the member id, from search_member"},"amount":{"type":"number","description":"amount, must be more than 0"},"idempotency_key":{"type":"string","description":"optional unique key per top-up request; a repeated key returns the existing ledger row"}},"required":["member_id","amount"]}`),
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
 			var p struct {
-				MemberID   string  `json:"member_id"`
-				Amount     float64 `json:"amount"`
-				ApprovalID string  `json:"approval_id"`
+				MemberID       string  `json:"member_id"`
+				Amount         float64 `json:"amount"`
+				IdempotencyKey string  `json:"idempotency_key"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil || p.MemberID == "" {
 				return "error: member_id and amount required"
-			}
-			if p.ApprovalID == "" {
-				p.ApprovalID = toolctx.ApprovalID(ctx)
 			}
 			if p.Amount <= 0 {
 				return "error: amount must be > 0"
@@ -46,17 +42,16 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 			}
 			// Same ledger path as the HTTP topup: every credit inserts a
 			// ledger row in the same transaction as the balance update, so
-			// agent topups are auditable exactly like form topups. The
-			// consumed approval UUID is the stable idempotency key.
+			// agent topups are auditable exactly like form topups.
 			var bal float64
 			var duplicate bool
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
-				if p.ApprovalID != "" {
+				if p.IdempotencyKey != "" {
 					var n int
 					if err := tx.QueryRow(ctx,
 						`SELECT count(*) FROM sports_member_topups
 						  WHERE tenant_id = $1 AND idempotency_key = $2`,
-						tenantID, p.ApprovalID).Scan(&n); err != nil {
+						tenantID, p.IdempotencyKey).Scan(&n); err != nil {
 						return err
 					}
 					if n > 0 {
@@ -70,7 +65,7 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 				if _, err := tx.Exec(ctx,
 					`INSERT INTO sports_member_topups (tenant_id, member_id, amount, idempotency_key)
 					 VALUES ($1,$2::uuid,$3,NULLIF($4,''))`,
-					tenantID, p.MemberID, p.Amount, p.ApprovalID); err != nil {
+					tenantID, p.MemberID, p.Amount, p.IdempotencyKey); err != nil {
 					return err
 				}
 				return tx.QueryRow(ctx,
@@ -87,7 +82,9 @@ func topupMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 			if duplicate {
 				return fmt.Sprintf("topup already recorded; balance: %.2f", bal)
 			}
-			return fmt.Sprintf("new balance: %.2f", bal)
+			return fmt.Sprintf("new balance: %.2f", bal) +
+				cardSuffix("member", "Saldo member ditambah", "",
+					fmt.Sprintf("+%s · saldo %s", agentstools.Idr(p.Amount), agentstools.Idr(bal)))
 		},
 	}
 }

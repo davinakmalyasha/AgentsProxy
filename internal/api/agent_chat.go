@@ -28,9 +28,6 @@ type AgentChat struct {
 	Pool *pgxpool.Pool
 	RDB  *redis.Client
 	Auth *authapi.Auth
-	// PlatformPool executes human approval list/decide definers as
-	// platform_admin. Nil falls back to Pool for local tests only.
-	PlatformPool *pgxpool.Pool
 	// ADK is the agent loop. Boot is fatal without it.
 	ADK *adkrunner.Runner
 	// sem bounds concurrent agent turns. Caps and rate limits bound
