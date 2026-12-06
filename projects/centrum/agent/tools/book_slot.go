@@ -33,13 +33,16 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 		Name: "book_slot", Mutating: true,
 		Description: "Book a facility slot. The price is computed from the tenant's " +
 			"pricing rule and cannot be set here. Use when the user names a facility, " +
-			"date, time and customer. Pass idempotency_key (any unique string per " +
+			"date, time and customer. Identify the court by facility_name (e.g. " +
+			"\"Lapangan 1\" — resolved server-side) or facility_id from " +
+			"get_availability. Pass idempotency_key (any unique string per " +
 			"booking request) so a retried call returns the original booking " +
 			"instead of failing.",
-		Parameters: json.RawMessage(`{"type":"object","properties":{"facility_id":{"type":"string","description":"the facility (court) id, from get_availability"},"date":{"type":"string","format":"date"},"start_time":{"type":"string","description":"HH:MM, 24h"},"end_time":{"type":"string","description":"HH:MM, 24h"},"customer_name":{"type":"string"},"customer_phone":{"type":"string"},"deposit":{"type":"number","description":"optional upfront deposit, must be >= 0"},"idempotency_key":{"type":"string","description":"optional unique key per booking request; a repeated key returns the original booking"}},"required":["facility_id","date","start_time","end_time","customer_name"]}`),
+		Parameters: json.RawMessage(`{"type":"object","properties":{"facility_id":{"type":"string","description":"the facility (court) id, from get_availability"},"facility_name":{"type":"string","description":"court name, e.g. Lapangan 1 — resolved server-side when facility_id is unknown"},"date":{"type":"string","format":"date"},"start_time":{"type":"string","description":"HH:MM, 24h"},"end_time":{"type":"string","description":"HH:MM, 24h"},"customer_name":{"type":"string"},"customer_phone":{"type":"string"},"deposit":{"type":"number","description":"optional upfront deposit, must be >= 0"},"idempotency_key":{"type":"string","description":"optional unique key per booking request; a repeated key returns the original booking"}},"required":["date","start_time","end_time","customer_name"]}`),
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
 			var p struct {
 				FacilityID     string  `json:"facility_id"`
+				FacilityName   string  `json:"facility_name"`
 				Date           string  `json:"date"`
 				StartTime      string  `json:"start_time"`
 				EndTime        string  `json:"end_time"`
@@ -78,12 +81,51 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 						return qerr
 					}
 				}
-				err := tx.QueryRow(ctx,
-					`SELECT name, open_time::text, close_time::text FROM sports_facilities
-					  WHERE id = $1::uuid AND tenant_id = $2 AND status='active' AND deleted_at IS NULL`,
-					p.FacilityID, tenantID).Scan(&facName, &openStr, &closeStr)
-				if err != nil {
-					return errors.New("unknown facility")
+				facilityID := strings.TrimSpace(p.FacilityID)
+				if facilityID == "" {
+					// Name-only booking (the common chat case: the owner
+					// says "Lapangan 1", never a UUID). Resolve like
+					// block_court/reschedule do — unique partial match
+					// or a clear ambiguous/not-found instruction.
+					if strings.TrimSpace(p.FacilityName) == "" {
+						return errors.New("facility_id or facility_name required")
+					}
+					rows, err := tx.Query(ctx,
+						`SELECT id::text, name, open_time::text, close_time::text FROM sports_facilities
+						  WHERE tenant_id=$1 AND status='active' AND deleted_at IS NULL AND name ILIKE $2
+						  ORDER BY name LIMIT 6`,
+						tenantID, "%"+strings.TrimSpace(p.FacilityName)+"%")
+					if err != nil {
+						return err
+					}
+					defer rows.Close()
+					var candidates []string
+					for rows.Next() {
+						var fid, name, openT, closeT string
+						if err := rows.Scan(&fid, &name, &openT, &closeT); err != nil {
+							return err
+						}
+						candidates = append(candidates, name)
+						facilityID = fid
+						facName, openStr, closeStr = name, openT, closeT
+					}
+					if err := rows.Err(); err != nil {
+						return err
+					}
+					if len(candidates) == 0 {
+						return errors.New("unknown facility by that name — check get_availability for court names")
+					}
+					if len(candidates) > 1 {
+						return fmt.Errorf("ambiguous facility name, matches: %s — ask which one", strings.Join(candidates, ", "))
+					}
+				} else {
+					err := tx.QueryRow(ctx,
+						`SELECT name, open_time::text, close_time::text FROM sports_facilities
+						  WHERE id = $1::uuid AND tenant_id = $2 AND status='active' AND deleted_at IS NULL`,
+						facilityID, tenantID).Scan(&facName, &openStr, &closeStr)
+					if err != nil {
+						return errors.New("unknown facility")
+					}
 				}
 				// Validate time range quickly. Times may be HH:MM or
 				// HH:MM:SS (Postgres and LLMs both); normalize to HH:MM.
@@ -156,7 +198,7 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 					    AND (facility_id=$3::uuid OR facility_id IS NULL)
 					    AND start_time < $4::time AND end_time > $5::time
 					  LIMIT 1`,
-					tenantID, date, p.FacilityID, end, start).Scan(&blockReason)
+					tenantID, date, facilityID, end, start).Scan(&blockReason)
 				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					return err
 				}
@@ -178,7 +220,7 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 				if err := tx.QueryRow(ctx,
 					`INSERT INTO sports_bookings (tenant_id, facility_id, date, start_time, end_time, customer_name, customer_phone, status, price, deposit, customer_id, source, idempotency_key)
 					 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'walk_in',NULLIF($12,'')) RETURNING id::text`,
-					tenantID, p.FacilityID, date, start, end, p.CustomerName, p.CustomerPhone, status, price, p.Deposit, customerID, idemKey).Scan(&newID); err != nil {
+					tenantID, facilityID, date, start, end, p.CustomerName, p.CustomerPhone, status, price, p.Deposit, customerID, idemKey).Scan(&newID); err != nil {
 					return err
 				}
 				return nil

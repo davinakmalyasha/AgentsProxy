@@ -142,7 +142,7 @@ func TestSchemaPropertiesAreAllReadByTheTool(t *testing.T) {
 	// Declared property -> the json tag the body unmarshals.
 	bodyTags := map[string][]string{
 		"book_slot": {
-			"facility_id", "date", "start_time", "end_time", "customer_name", "customer_phone",
+			"facility_id", "facility_name", "date", "start_time", "end_time", "customer_name", "customer_phone",
 			"deposit", "idempotency_key",
 		},
 		"cancel_booking":         {"booking_id", "note"},
@@ -230,7 +230,10 @@ func TestBookSlotRequiresItsIdentifyingArguments(t *testing.T) {
 	if err := json.Unmarshal(tool.Parameters, &s); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"facility_id", "date", "start_time", "end_time", "customer_name"} {
+	// The court may be identified by id OR by name (resolved
+	// server-side) — neither alone is required, so the schema declares
+	// both properties but requires only the booking's own fields.
+	for _, want := range []string{"facility_id", "facility_name", "date", "start_time", "end_time", "customer_name"} {
 		inSchema := false
 		for p := range s.Properties {
 			if p == want {
@@ -240,6 +243,8 @@ func TestBookSlotRequiresItsIdentifyingArguments(t *testing.T) {
 		if !inSchema {
 			t.Errorf("book_slot schema is missing property %q", want)
 		}
+	}
+	for _, want := range []string{"date", "start_time", "end_time", "customer_name"} {
 		required := false
 		for _, r := range s.Required {
 			if r == want {
@@ -248,6 +253,13 @@ func TestBookSlotRequiresItsIdentifyingArguments(t *testing.T) {
 		}
 		if !required {
 			t.Errorf("book_slot must require %q", want)
+		}
+	}
+	for _, notRequired := range []string{"facility_id", "facility_name"} {
+		for _, r := range s.Required {
+			if r == notRequired {
+				t.Errorf("book_slot must not require %q (either identifier is accepted)", notRequired)
+			}
 		}
 	}
 	// And the arguments must validate, so a malformed call is rejected

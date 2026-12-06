@@ -477,3 +477,34 @@ func TestAgentDay_EdgeCases(t *testing.T) {
 	})
 	mustOK(t, out, "terima")
 }
+
+// TestBookSlotByFacilityName covers the live-chat failure mode found in
+// production: the owner says a court NAME ("Lapangan 1"), never a UUID,
+// and get_availability output does not hand the model a usable id.
+// book_slot must resolve the name itself (unique partial match),
+// exactly like block_court/reschedule_booking already do.
+func TestBookSlotByFacilityName(t *testing.T) {
+	ctx, pool, admin := toolTestPool(t)
+	tenant := "tool-test"
+	seedDayPricing(t, ctx, admin, tenant)
+
+	out := runToolAs(t, pool, "owner", "book_slot", map[string]any{
+		"facility_name": "Test Court", "date": dayPlus(t, 2),
+		"start_time": "12:00", "end_time": "13:00", "customer_name": "ByName",
+	})
+	mustOK(t, out, "booked Test Court")
+
+	// Neither id nor name refuses instead of guessing.
+	out = runToolAs(t, pool, "owner", "book_slot", map[string]any{
+		"date": dayPlus(t, 2), "start_time": "14:00", "end_time": "15:00",
+		"customer_name": "NoCourt",
+	})
+	mustErr(t, out, "facility_id or facility_name required")
+
+	// Unknown name refuses with a pointer to get_availability.
+	out = runToolAs(t, pool, "owner", "book_slot", map[string]any{
+		"facility_name": "Lapangan Gaib", "date": dayPlus(t, 2),
+		"start_time": "14:00", "end_time": "15:00", "customer_name": "NoCourt",
+	})
+	mustErr(t, out, "unknown facility by that name")
+}
