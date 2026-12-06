@@ -26,11 +26,13 @@ func IsMaxRounds(err error) bool {
 	return errors.As(err, &mre)
 }
 
-// maxModelCalls preserves the old loop's maxRounds=5 bound as a model-call
-// budget. The old loop returned after one tool round plus narration, so it
-// never actually spent more than ~2 model calls; 5 gives the ADK loop room
-// to chain (check stock, then book) while still bounding cost.
-const maxModelCalls = 5
+// The call budget itself lives in Config.MaxLLMCalls (default
+// defaultMaxLLMCalls, 40) and is resolved once per turn in RunWithToolsRole;
+// this guard is built with that same number so the friendly abort below —
+// not ADK's raw budget error — is what the user sees when it trips. (The
+// pre-ADK loop's 5-call bound once lived here as a hardcoded const; it
+// silently capped legitimate multi-tool turns at ~4 steps and contradicted
+// the 40-call ADK budget it was paired with.)
 
 // maxRoundsMessage is the reply when the budget trips. Same wording as the
 // old loop's exhaustion path, so clients see no change.

@@ -63,6 +63,18 @@ type Config struct {
 // money guard; this one bounds a single caller's blast radius per turn.
 const defaultMaxLLMCalls = 40
 
+// callBudget resolves the per-turn model-call budget ONCE: the quota
+// reservation estimate, the budget-guard plugin, and ADK's own
+// RunConfig.MaxLLMCalls all spend against this single number, so the three
+// can never disagree (the guard once hard-coded 5 while ADK allowed 40,
+// which capped real multi-tool turns at ~4 steps).
+func (r *Runner) callBudget() int {
+	if r.cfg.MaxLLMCalls > 0 {
+		return r.cfg.MaxLLMCalls
+	}
+	return defaultMaxLLMCalls
+}
+
 // Runner is the ADK-backed replacement for agent.Agent's loop. It exposes
 // the same RunWithRole shape so call sites migrate one at a time; the model
 // is shared (openai-go clients are safe for concurrent use) while the agent
@@ -476,12 +488,13 @@ func New(cfg Config) (*Runner, error) {
 	}, nil
 }
 
-// TurnTimeout bounds one agent turn end to end. Worst case without it
-// is maxModelCalls × the per-model-call HTTP timeout (5 × 60s = 300s),
-// which exceeds both the HTTP WriteTimeout and Vercel's function cap —
-// the server would kill the connection mid-write. 80s fits a full
-// 5-call turn at typical provider latency with headroom, and leaves
-// 10s of slack inside the 90s WriteTimeout derived from it in main.
+// TurnTimeout bounds one agent turn end to end. Without it the worst case
+// is callBudget × the per-model-call HTTP timeout (40 × 60s), which
+// exceeds both the HTTP WriteTimeout and Vercel's function cap — the
+// server would kill the connection mid-write. The deadline, not the call
+// count, is the wall-clock bound: a turn with many fast tool calls fits
+// easily, a hung provider call cannot stretch the turn past 80s. 80s
+// leaves 10s of slack inside the 90s WriteTimeout derived from it in main.
 const TurnTimeout = 80 * time.Second
 
 // RunWithRole processes one user message and returns the reply. Same
@@ -505,7 +518,7 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 		slog.Warn("quarantined tenant blocked from agent", "tenant", tenantID, "reason", reason)
 		return "", tenanthealth.ErrQuarantined
 	}
-	// Bound the whole turn. Without this the worst case is maxModelCalls
+	// Bound the whole turn. Without this the worst case is the call budget
 	// × the per-call provider timeout, which outlives both WriteTimeout
 	// and the platform cap. Handlers map DeadlineExceeded to 504.
 	ctx, cancel := context.WithTimeout(ctx, TurnTimeout)
@@ -540,10 +553,19 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 		return "Daily AI usage limit reached. Try again tomorrow.", nil
 	}
 
+	callBudget := r.callBudget()
+
 	// Persist a conservative PostgreSQL reservation before any provider
-	// dispatch: five model calls, each with the configured output cap plus
-	// room for the system prompt, tool definitions and history. Redis is only
-	// a rebuildable snapshot and cannot authorize or refund this handle.
+	// dispatch: each call with the configured output cap plus room for the
+	// system prompt, tool definitions and history. Redis is only a
+	// rebuildable snapshot and cannot authorize or refund this handle.
+	//
+	// The estimate deliberately does NOT scale with the full call budget:
+	// 40 calls × (MaxTokens+8192) would falsely reject turns once remaining
+	// quota dips below the worst case, long before real usage reaches it.
+	// Admission uses a realistic expected spend (capped at 10 calls); the
+	// meter settles actuals after the turn and the next turn's admission
+	// sees the true balance.
 	var meter *usageMeter
 	var reservation quota.Reservation
 	meterModel := ""
@@ -554,7 +576,11 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 			`SELECT monthly_quota_tokens FROM private.tenant_lookup($1)`, tenantID).Scan(&limit); err != nil {
 			return "", fmt.Errorf("adkrunner: quota lookup: %w", err)
 		}
-		estimate := maxModelCalls * (r.cfg.MaxTokens + 8192)
+		estCalls := callBudget
+		if estCalls > 10 {
+			estCalls = 10
+		}
+		estimate := estCalls * (r.cfg.MaxTokens + 8192)
 		var err error
 		reservation, err = quota.Reserve(ctx, r.cfg.Pool, r.cfg.RDB, clientID, limit, estimate)
 		if err != nil {
@@ -617,7 +643,7 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 		return "", fmt.Errorf("adkrunner: agent: %w", err)
 	}
 
-	gp, err := newBudgetPlugin(maxModelCalls)
+	gp, err := newBudgetPlugin(callBudget)
 	if err != nil {
 		return "", fmt.Errorf("adkrunner: guard: %w", err)
 	}
@@ -659,11 +685,7 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 	releaseReservation = false // from here on, provider calls may have happened
 	var last string
 	var runErr error
-	maxCalls := r.cfg.MaxLLMCalls
-	if maxCalls <= 0 {
-		maxCalls = defaultMaxLLMCalls
-	}
-	for ev, err := range adk.Run(runCtx, userName, role, msg, adkagent.RunConfig{MaxLLMCalls: maxCalls}) {
+	for ev, err := range adk.Run(runCtx, userName, role, msg, adkagent.RunConfig{MaxLLMCalls: callBudget}) {
 		if err != nil {
 			runErr = err
 			break
