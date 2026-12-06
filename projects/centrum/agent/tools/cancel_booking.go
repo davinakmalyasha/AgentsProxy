@@ -75,10 +75,11 @@ func cancelBookingTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				return "error: " + err.Error()
 			}
+			suffix := cardSuffix("booking", "Booking dibatalkan", "", "ID: "+p.BookingID)
 			if note == "" {
-				return "booking cancelled"
+				return "booking cancelled" + suffix
 			}
-			return "booking cancelled (note recorded)"
+			return "booking cancelled (note recorded)" + suffix
 		},
 	}
 }

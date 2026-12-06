@@ -235,19 +235,37 @@ func AllowedToolsFor(role string) map[string]bool {
 			"get_availability": true,
 		}
 	case "pegawai":
+		// Mirrors the dashboard's staff surfaces: daily ops (bookings,
+		// payments in, kantin, blocks list, series list, member/customer
+		// registration) are staff tools. Money-out and subscription
+		// changes (expenses, void sale, block/unblock, series create/
+		// manage, payroll, reminders, exports, profit) stay owner-only,
+		// matching the backend features' RequireOwner handlers.
 		return map[string]bool{
-			"book_slot":           true,
-			"tenant_info":         true,
-			"cancel_booking":      true,
-			"list_bookings":       true,
-			"query_income":        true,
-			"query_attendance":    true,
-			"check_stock":         true,
-			"adjust_stock":        true,
-			"closing_report":      true, // daily only
-			"list_staff_payments": true,
-			"get_pricing":         true,
-			"get_availability":    true,
+			"book_slot":              true,
+			"tenant_info":            true,
+			"cancel_booking":         true,
+			"list_bookings":          true,
+			"find_bookings":          true,
+			"search_member":          true,
+			"search_customer":        true,
+			"query_income":           true,
+			"query_attendance":       true,
+			"check_stock":            true,
+			"adjust_stock":           true,
+			"create_kantin_product":  true,
+			"record_booking_payment": true,
+			"set_booking_status":     true,
+			"reschedule_booking":     true,
+			"register_member":        true,
+			"register_customer":      true,
+			"update_customer_notes":  true,
+			"closing_report":         true, // daily only
+			"list_staff_payments":    true,
+			"list_blocks":            true,
+			"list_series":            true,
+			"get_pricing":            true,
+			"get_availability":       true,
 		}
 	case "owner":
 		return nil // handled above

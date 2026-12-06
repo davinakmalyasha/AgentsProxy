@@ -142,8 +142,9 @@ func (a *Auth) UserByToken(ctx context.Context, tok string) (*User, error) {
 // sessionRecent proves the session was created by a recent password/MFA
 // authentication. last_seen_at is intentionally irrelevant: ordinary requests
 // refresh it and must not turn a stolen old session into a step-up credential.
-// SessionRecent exposes the recent-auth check to approval endpoints without
-// exposing the session hash or allowing callers to bypass it.
+// SessionRecent exposes the recent-auth check to step-up-sensitive
+// endpoints without exposing the session hash or allowing callers to
+// bypass it.
 func (a *Auth) SessionRecent(ctx context.Context, token string) (bool, error) {
 	return a.sessionRecent(ctx, token)
 }

@@ -61,6 +61,19 @@ var mutatingTools = []string{
 	"adjust_stock",
 	"topup_member",
 	"record_staff_payment",
+	"create_kantin_product",
+	"void_kantin_sale",
+	"block_court",
+	"unblock_court",
+	"record_booking_payment",
+	"set_booking_status",
+	"create_expense",
+	"create_series",
+	"manage_series",
+	"reschedule_booking",
+	"register_member",
+	"register_customer",
+	"update_customer_notes",
 }
 
 func TestMutatingToolsAreExplicitlyClassified(t *testing.T) {

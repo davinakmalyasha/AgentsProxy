@@ -66,7 +66,9 @@ func setReminderTool(pool *pgxpool.Pool) agentstools.Tool {
 			if err != nil {
 				return "error: " + err.Error()
 			}
-			return fmt.Sprintf("reminder set for %s to %s (id %s): %s", p.RemindAt, recipient, id, text)
+			return fmt.Sprintf("reminder set for %s to %s (id %s): %s", p.RemindAt, recipient, id, text) +
+				cardSuffix("reminder", "Pengingat dibuat", recipient,
+					fmt.Sprintf("%s · %s", strings.TrimSpace(p.RemindAt), text))
 		},
 	}
 }

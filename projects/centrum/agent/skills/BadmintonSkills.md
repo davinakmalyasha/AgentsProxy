@@ -19,10 +19,11 @@ closing report with an unrecorded cash payment in it is worse than a slow one.
    report mentions bookings still unpaid, list them and ask the owner whether
    they were paid in cash outside the system. Do not assume.
 
-3. **Record any payment the owner confirms.** Use `record_staff_payment` only
-   for payments made *to staff*. A customer paying for a booking is a
-   booking payment, not a staff payment — if you are unsure which one is
-   meant, ask.
+3. **Record any payment the owner confirms.** A customer paying for a
+   booking is `record_booking_payment` (find the booking with
+   `find_bookings`; the tool refuses amounts above the outstanding
+   balance). `record_staff_payment` is only for payroll paid *to staff* —
+   if you are unsure which one is meant, ask.
 
 4. **Void anything rung up by mistake.** A void keeps the line items and stops
    the sale counting as revenue. Say how many you voided.
@@ -111,3 +112,25 @@ and nothing will ever look right again.
 - Confirm the item by name before adjusting. Partial names match several
   products.
 - After adjusting, read the new level back to the owner so they can check it.
+
+---
+
+## Recording a customer payment
+
+1. **Find the booking** with `find_bookings` (customer name/phone/date).
+2. **Confirm amount and method** (cash/QRIS) with the user if either is
+   missing — the tool refuses anything above the outstanding balance, so
+   a wrong amount fails loudly instead of corrupting the ledger.
+3. **Report** what was recorded and the remaining balance the tool returns.
+
+---
+
+## Blocking a court
+
+1. **Resolve the court** by name (`block_court` accepts `facility_name`);
+   omit it only when *every* court closes (holiday, closure).
+2. **Default hours are the whole day** (07:00–23:00) — say so when the
+   owner gives a date but no hours, and confirm partial-day blocks
+   explicitly.
+3. **Report** court, date, hours and reason; `list_blocks` shows what is
+   currently blocked, `unblock_court` reopens a slot by id.
