@@ -20,7 +20,7 @@ import (
 func init() { agentstools.Register("centrum", "update_customer_notes", updateCustomerNotesTool) }
 
 // update_customer_notes replaces a customer's notes (the column is
-// NOT NULL DEFAULT '', so an empty notes value clears it — same
+// NOT NULL DEFAULT ”, so an empty notes value clears it — same
 // semantics as the Pelanggan PATCH). Identify by id (search_customer)
 // or by exact phone.
 func updateCustomerNotesTool(pool *pgxpool.Pool) agentstools.Tool {
