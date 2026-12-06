@@ -142,7 +142,7 @@ func TestSchemaPropertiesAreAllReadByTheTool(t *testing.T) {
 	// Declared property -> the json tag the body unmarshals.
 	bodyTags := map[string][]string{
 		"book_slot": {
-			"facility_id", "date", "start_time", "end_time", "customer_name", "customer_phone",
+			"facility_id", "facility_name", "date", "start_time", "end_time", "customer_name", "customer_phone",
 			"deposit", "idempotency_key",
 		},
 		"cancel_booking":         {"booking_id", "note"},
