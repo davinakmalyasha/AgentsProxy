@@ -172,8 +172,8 @@ func TestMaxRoundsAbort(t *testing.T) {
 	if reply != maxRoundsMessage {
 		t.Errorf("reply = %q, want the processing-limit message", reply)
 	}
-	if runs != maxModelCalls {
-		t.Errorf("probe ran %d times, want exactly the %d-call budget", runs, maxModelCalls)
+	if runs != defaultMaxLLMCalls {
+		t.Errorf("probe ran %d times, want exactly the %d-call budget", runs, defaultMaxLLMCalls)
 	}
 }
 
