@@ -14,6 +14,9 @@ type fakeLLM struct{ name string }
 
 func (f fakeLLM) Name() string { return f.name }
 
+// Capabilities: required by model.LLM since ADK v2.9.
+func (f fakeLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (f fakeLLM) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(func(*model.LLMResponse, error) bool) {}
 }
