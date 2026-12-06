@@ -207,12 +207,17 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				// Customer link (same as the HTTP path): a matching phone
 				// attaches the directory entry for visit/no-show history.
+				// Stored phones are trigger-normalized to +62…, so an
+				// exact match on the user's 08… form never links — match
+				// on the digit core as well (phoneCore).
 				var customerID *string
 				if strings.TrimSpace(p.CustomerPhone) != "" {
 					var cid string
 					if err := tx.QueryRow(ctx,
-						`SELECT id::text FROM sports_customers WHERE tenant_id=$1 AND phone=$2 AND deleted_at IS NULL`,
-						tenantID, strings.TrimSpace(p.CustomerPhone)).Scan(&cid); err == nil {
+						`SELECT id::text FROM sports_customers
+						  WHERE tenant_id=$1 AND deleted_at IS NULL
+						    AND (phone=$2 OR regexp_replace(phone,'[^0-9]','','g') = '62' || $3)`,
+						tenantID, strings.TrimSpace(p.CustomerPhone), phoneCore(p.CustomerPhone)).Scan(&cid); err == nil {
 						customerID = &cid
 					}
 				}

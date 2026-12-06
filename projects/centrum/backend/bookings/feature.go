@@ -419,12 +419,17 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 			return fmt.Errorf("%w: %s", errSlotBlocked, reason)
 		}
 		// Link a customer by phone (Centrum's upsert pattern) when the
-		// phone matches an existing directory entry.
+		// phone matches an existing directory entry. Stored phones are
+		// trigger-normalized to +62…, so the raw 08… form must also match
+		// on digit core or the link (and with it visit/no-show history)
+		// silently never happens for form-entered numbers.
 		var customerID *string
 		if req.CustomerPhone != "" {
 			var cid string
 			if err := tx.QueryRow(r.Context(),
-				`SELECT id::text FROM sports_customers WHERE tenant_id=$1 AND phone=$2 AND deleted_at IS NULL`,
+				`SELECT id::text FROM sports_customers
+				  WHERE tenant_id=$1 AND deleted_at IS NULL
+				    AND (phone=$2 OR regexp_replace(phone,'[^0-9]','','g') = '62' || ltrim(ltrim(regexp_replace($2,'[^0-9]','','g'),'62'),'0'))`,
 				idn.TenantID(), req.CustomerPhone).Scan(&cid); err == nil {
 				customerID = &cid
 			}
