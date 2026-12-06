@@ -46,9 +46,9 @@ func searchMemberTool(pool *pgxpool.Pool) agentstools.Tool {
 					qargs = append(qargs, "%"+p.Name+"%")
 					sql += fmt.Sprintf(" AND name ILIKE $%d", len(qargs))
 				}
-				if p.Phone != "" {
-					qargs = append(qargs, "%"+strings.TrimSpace(p.Phone)+"%")
-					sql += fmt.Sprintf(" AND phone ILIKE $%d", len(qargs))
+				if core := phoneCore(p.Phone); core != "" {
+					qargs = append(qargs, core)
+					sql += fmt.Sprintf(" AND "+phoneDigitsSQL, "phone", fmt.Sprintf("$%d", len(qargs)))
 				}
 				sql += " ORDER BY name LIMIT 10"
 				r, err := tx.Query(ctx, sql, qargs...)

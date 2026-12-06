@@ -71,7 +71,7 @@ func rescheduleBookingTool(pool *pgxpool.Pool) agentstools.Tool {
 				var curPrice float64
 				if err := tx.QueryRow(ctx,
 					`SELECT facility_id::text, date::text, start_time::text, end_time::text, status, price
-					   FROM sports_bookings WHERE id=$1::uuid AND tenant_id=$2 AND deleted_at IS NULL FOR UPDATE`,
+					   FROM sports_bookings WHERE id=$1::uuid AND tenant_id=$2 FOR UPDATE`,
 					p.BookingID, tenantID).Scan(&curFacilityID, &curDate, &curStart, &curEnd, &status, &curPrice); err != nil {
 					return err
 				}

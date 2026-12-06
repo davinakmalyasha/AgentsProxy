@@ -55,7 +55,7 @@ func findBookingsTool(pool *pgxpool.Pool) agentstools.Tool {
 				               f.name, b.customer_name, b.customer_phone, b.status, b.payment_status, b.price
 						  FROM sports_bookings b
 						  LEFT JOIN sports_facilities f ON f.id = b.facility_id AND f.tenant_id = b.tenant_id
-						 WHERE b.tenant_id=$1 AND b.deleted_at IS NULL`
+						 WHERE b.tenant_id=$1`
 				qargs := []any{tenantID}
 				add := func(cond string, v any, cast string) {
 					qargs = append(qargs, v)
@@ -64,8 +64,9 @@ func findBookingsTool(pool *pgxpool.Pool) agentstools.Tool {
 				if p.CustomerName != "" {
 					add("b.customer_name ILIKE", "%"+p.CustomerName+"%", "")
 				}
-				if p.Phone != "" {
-					add("b.customer_phone ILIKE", "%"+strings.TrimSpace(p.Phone)+"%", "")
+				if core := phoneCore(p.Phone); core != "" {
+					qargs = append(qargs, core)
+					sql += fmt.Sprintf(" AND "+phoneDigitsSQL, "b.customer_phone", fmt.Sprintf("$%d", len(qargs)))
 				}
 				if p.From != "" {
 					add("b.date >=", p.From, "::date")
