@@ -49,7 +49,7 @@ type Config struct {
 	// before first yield). Empty disables failover.
 	LLMFallbackModel string
 	// LLMMaxCallsPerTurn bounds model calls per agent invocation
-	// (ADK RunConfig.MaxLLMCalls). 0 = runner default (40).
+	// (ADK RunConfig.MaxLLMCalls). 0 = runner default (20).
 	LLMMaxCallsPerTurn int
 	AdminAPIKey        string
 	// MFAEncryptionKey is a base64-encoded 32-byte AES key used to encrypt
