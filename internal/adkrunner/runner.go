@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sync/singleflight"
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/exp/fallbackmodel"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/openaimodel"
 	"google.golang.org/adk/v2/plugin"
@@ -38,15 +39,29 @@ import (
 // Config wires one Runner: the pool tools run against, the tenant projects,
 // the gateway coordinates, and the shared session store.
 type Config struct {
-	Pool      *pgxpool.Pool
-	RDB       *redis.Client
-	Projects  map[string]*agentconfig.Project
-	BaseURL   string
-	APIKey    string
-	Model     string
-	MaxTokens int
-	Sessions  session.Service
+	Pool     *pgxpool.Pool
+	RDB      *redis.Client
+	Projects map[string]*agentconfig.Project
+	BaseURL  string
+	APIKey   string
+	Model    string
+	// FallbackModel, when set and different from Model, fails a turn
+	// over to it on retriable provider errors (429/5xx before first
+	// yield) via ADK's FallbackModel. Empty disables failover.
+	FallbackModel string
+	// MaxLLMCalls bounds model calls per invocation (ADK RunConfig).
+	// <=0 uses defaultMaxLLMCalls.
+	MaxLLMCalls int
+	MaxTokens   int
+	Sessions    session.Service
 }
+
+// defaultMaxLLMCalls is the per-invocation model-call budget when the
+// deploy does not configure one. Legit multi-tool turns observed in
+// production use well under 15 calls; 40 stops a runaway tool loop
+// without threatening real work. The daily per-role caps remain the
+// money guard; this one bounds a single caller's blast radius per turn.
+const defaultMaxLLMCalls = 40
 
 // Runner is the ADK-backed replacement for agent.Agent's loop. It exposes
 // the same RunWithRole shape so call sites migrate one at a time; the model
@@ -367,7 +382,7 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.Model == "" {
 		return nil, errors.New("adkrunner: model is required")
 	}
-	newModel := func(name string) (model.LLM, error) {
+	buildModel := func(name string) (model.LLM, error) {
 		opts := []option.RequestOption{
 			option.WithJSONSet("reasoning_effort", "low"),
 			// OpenCode Go rejects every request without this header. A stable
@@ -384,6 +399,27 @@ func New(cfg Config) (*Runner, error) {
 			API:        openaimodel.APIChatCompletions,
 			HTTPClient: httpx.NewClient(60 * time.Second),
 			Options:    opts,
+		})
+	}
+	// newModel wraps the primary with the configured fallback model so a
+	// provider-side 429/5xx before first yield fails the turn over
+	// instead of erroring the chat. Same gateway/key: this covers
+	// per-model quota/outage, not gateway-wide failure.
+	newModel := func(name string) (model.LLM, error) {
+		primary, err := buildModel(name)
+		if err != nil {
+			return nil, err
+		}
+		fallbackName := strings.TrimSpace(cfg.FallbackModel)
+		if fallbackName == "" || fallbackName == name {
+			return primary, nil
+		}
+		backup, err := buildModel(fallbackName)
+		if err != nil {
+			return nil, err
+		}
+		return fallbackmodel.New(fallbackmodel.Config{
+			Models: []model.LLM{primary, backup},
 		})
 	}
 	m, err := newModel(cfg.Model)
@@ -623,7 +659,11 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 	releaseReservation = false // from here on, provider calls may have happened
 	var last string
 	var runErr error
-	for ev, err := range adk.Run(runCtx, userName, role, msg, adkagent.RunConfig{}) {
+	maxCalls := r.cfg.MaxLLMCalls
+	if maxCalls <= 0 {
+		maxCalls = defaultMaxLLMCalls
+	}
+	for ev, err := range adk.Run(runCtx, userName, role, msg, adkagent.RunConfig{MaxLLMCalls: maxCalls}) {
 		if err != nil {
 			runErr = err
 			break

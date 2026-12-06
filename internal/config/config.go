@@ -44,7 +44,14 @@ type Config struct {
 	LLMBaseURL    string
 	LLMAPIKey     string
 	LLMModel      string
-	AdminAPIKey   string
+	// LLMFallbackModel, when set and different from LLMModel, is the
+	// failover model for agent turns (ADK FallbackModel on 429/5xx
+	// before first yield). Empty disables failover.
+	LLMFallbackModel string
+	// LLMMaxCallsPerTurn bounds model calls per agent invocation
+	// (ADK RunConfig.MaxLLMCalls). 0 = runner default (40).
+	LLMMaxCallsPerTurn int
+	AdminAPIKey        string
 	// MFAEncryptionKey is a base64-encoded 32-byte AES key used to encrypt
 	// staff TOTP secrets before they reach Postgres.
 	MFAEncryptionKey string
@@ -201,6 +208,7 @@ func Load() (*Config, error) {
 		LLMBaseURL:          getenv("LLM_BASE_URL", "https://opencode.ai/inference/go/openai/v1"),
 		LLMAPIKey:           os.Getenv("LLM_API_KEY"),
 		LLMModel:            getenv("LLM_MODEL", "hy4-flash"),
+		LLMFallbackModel:    strings.TrimSpace(os.Getenv("LLM_FALLBACK_MODEL")),
 		AdminAPIKey:         os.Getenv("ADMIN_API_KEY"),
 		MFAEncryptionKey:    strings.TrimSpace(os.Getenv("MFA_ENCRYPTION_KEY")),
 		ReportWorkerToken:   os.Getenv("REPORT_WORKER_TOKEN"),
@@ -235,6 +243,7 @@ func Load() (*Config, error) {
 		zero bool // true when 0 is a valid value
 	}{
 		{"MAX_TOKENS_PER_REQUEST", &c.MaxTokensPerReq, 2048, false},
+		{"LLM_MAX_CALLS_PER_TURN", &c.LLMMaxCallsPerTurn, 0, true},
 		{"RATE_LIMIT_PER_MINUTE", &c.RateLimitPerMinute, 60, true},
 		{"CAP_CALLS_CLIENT", &c.CapCallsClient, 20, false},
 		{"CAP_CALLS_PEGAWAI", &c.CapCallsStaff, 80, false},

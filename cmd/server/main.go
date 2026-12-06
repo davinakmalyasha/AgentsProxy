@@ -390,14 +390,16 @@ func main() {
 		os.Exit(1)
 	}
 	adkRunner, err := adkrunner.New(adkrunner.Config{
-		Pool:      pool,
-		RDB:       rdb,
-		Projects:  projects,
-		BaseURL:   cfg.LLMBaseURL,
-		APIKey:    cfg.LLMAPIKey,
-		Model:     cfg.LLMModel,
-		MaxTokens: cfg.MaxTokensPerReq,
-		Sessions:  sessSvc,
+		Pool:          pool,
+		RDB:           rdb,
+		Projects:      projects,
+		BaseURL:       cfg.LLMBaseURL,
+		APIKey:        cfg.LLMAPIKey,
+		Model:         cfg.LLMModel,
+		FallbackModel: cfg.LLMFallbackModel,
+		MaxLLMCalls:   cfg.LLMMaxCallsPerTurn,
+		MaxTokens:     cfg.MaxTokensPerReq,
+		Sessions:      sessSvc,
 	})
 	if err != nil {
 		slog.Error("adk runner", "err", err)
