@@ -58,10 +58,12 @@ type Config struct {
 
 // defaultMaxLLMCalls is the per-invocation model-call budget when the
 // deploy does not configure one. Legit multi-tool turns observed in
-// production use well under 15 calls; 40 stops a runaway tool loop
-// without threatening real work. The daily per-role caps remain the
-// money guard; this one bounds a single caller's blast radius per turn.
-const defaultMaxLLMCalls = 40
+// production — a six-step kantin chain plus verification re-reads — use
+// ~9-12 calls; 20 gives them headroom while still stopping a runaway
+// tool loop. The binding limit on a wandering model is really the
+// wall-clock TurnTimeout below (the daily per-role caps remain the
+// money guard); this one bounds a single caller's blast radius per turn.
+const defaultMaxLLMCalls = 20
 
 // callBudget resolves the per-turn model-call budget ONCE: the quota
 // reservation estimate, the budget-guard plugin, and ADK's own
@@ -489,13 +491,17 @@ func New(cfg Config) (*Runner, error) {
 }
 
 // TurnTimeout bounds one agent turn end to end. Without it the worst case
-// is callBudget × the per-model-call HTTP timeout (40 × 60s), which
-// exceeds both the HTTP WriteTimeout and Vercel's function cap — the
-// server would kill the connection mid-write. The deadline, not the call
-// count, is the wall-clock bound: a turn with many fast tool calls fits
-// easily, a hung provider call cannot stretch the turn past 80s. 80s
-// leaves 10s of slack inside the 90s WriteTimeout derived from it in main.
-const TurnTimeout = 80 * time.Second
+// is callBudget × the per-model-call HTTP timeout, which exceeds both
+// the HTTP WriteTimeout and Vercel's function cap — the server would kill
+// the connection mid-write. The deadline, not the call count, is the
+// wall-clock bound: a turn with many fast tool calls fits easily, a hung
+// provider call cannot stretch the turn past it. 110s sits inside the
+// dashboard chat's 120s client abort (Centrum ai/actions.ts) with margin
+// for the reservation settle, and inside the 160s WriteTimeout in main
+// (sized for the 150s report worker). The previous pairing — 80s here
+// against a 60s frontend abort — meant any turn slower than 60s died as
+// a connection failure even though the backend would have answered.
+const TurnTimeout = 110 * time.Second
 
 // RunWithRole processes one user message and returns the reply. Same
 // signature as the old loop: role selects both the persona and the tool
