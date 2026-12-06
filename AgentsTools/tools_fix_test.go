@@ -335,22 +335,31 @@ func TestTopupMember_Runs(t *testing.T) {
 func TestAdjustStock_Runs(t *testing.T) {
 	ctx, pool, admin := toolTestPool(t)
 	tenant := "tool-test"
-	if _, err := admin.Exec(ctx, `DELETE FROM sports_inventory WHERE tenant_id=$1`, tenant); err != nil {
+	// adjust_stock writes the kantin product ledger (the table POS/Stok
+	// use), resolving the product by name when no id is given.
+	if _, err := admin.Exec(ctx, `DELETE FROM sports_kantin_products WHERE tenant_id=$1`, tenant); err != nil {
 		t.Fatal(err)
 	}
-	var id string
-	if err := admin.QueryRow(ctx,
-		`INSERT INTO sports_inventory (tenant_id, name, quantity) VALUES ($1,'Shuttle',10) RETURNING id::text`,
-		tenant).Scan(&id); err != nil {
+	if _, err := admin.Exec(ctx,
+		`INSERT INTO sports_kantin_products (tenant_id, name, price, track_stock, stock) VALUES ($1,'Shuttle',6000,true,10)`,
+		tenant); err != nil {
 		t.Fatal(err)
 	}
-	args, _ := json.Marshal(map[string]any{"item_id": id, "delta": -2})
+	args, _ := json.Marshal(map[string]any{"product_name": "Shuttle", "delta": -2})
 	out := runTool(t, pool, "adjust_stock").Run(ctx, tenant, args)
 	if strings.Contains(out, "error:") {
 		t.Fatalf("adjust_stock error: %s", out)
 	}
-	if !strings.Contains(out, "new quantity: 8") {
+	if !strings.Contains(out, "new quantity 8") {
 		t.Errorf("adjust_stock=%q want quantity 8", out)
+	}
+	var stock int
+	if err := admin.QueryRow(ctx,
+		`SELECT stock FROM sports_kantin_products WHERE tenant_id=$1 AND name='Shuttle'`, tenant).Scan(&stock); err != nil {
+		t.Fatal(err)
+	}
+	if stock != 8 {
+		t.Errorf("kantin stock=%d want 8 (movement-written adjust)", stock)
 	}
 }
 
