@@ -61,6 +61,15 @@ func toolsThatReadTenantRows() []string {
 		"register_member",
 		"register_customer",
 		"update_customer_notes",
+		"record_kantin_sale",
+		"update_kantin_product",
+		"delete_kantin_product",
+		"list_booking_payments",
+		"delete_payment",
+		"update_payment",
+		"update_expense",
+		"delete_expense",
+		"update_block",
 	}
 }
 
@@ -156,7 +165,8 @@ func TestPegawaiTier_ToolBoundary(t *testing.T) {
 	pegawai := agentstools.NewToolSetFor(nil, "centrum", "pegawai")
 	for _, want := range []string{
 		"search_member", "search_customer", "find_bookings", "list_blocks",
-		"list_series", "create_kantin_product", "record_booking_payment",
+		"list_series", "create_kantin_product", "update_kantin_product",
+		"record_kantin_sale", "record_booking_payment",
 		"set_booking_status", "reschedule_booking", "register_member",
 		"register_customer", "update_customer_notes",
 	} {
@@ -165,8 +175,10 @@ func TestPegawaiTier_ToolBoundary(t *testing.T) {
 		}
 	}
 	for _, forbidden := range []string{
-		"void_kantin_sale", "block_court", "unblock_court",
-		"create_expense", "list_expenses", "create_series", "manage_series",
+		"void_kantin_sale", "block_court", "unblock_court", "update_block",
+		"delete_kantin_product", "list_booking_payments", "delete_payment", "update_payment",
+		"create_expense", "list_expenses", "update_expense", "delete_expense",
+		"create_series", "manage_series",
 		"query_net_profit", "query_range_summary", "query_kantin_summary",
 		"top_customers", "export_report_excel", "topup_member",
 		"record_staff_payment", "set_reminder",

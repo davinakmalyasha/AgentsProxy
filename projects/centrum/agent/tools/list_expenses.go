@@ -48,7 +48,7 @@ func listExpensesTool(pool *pgxpool.Pool) agentstools.Tool {
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 				sql := `SELECT spent_at::text, category, amount, note
 						  FROM sports_expenses
-						 WHERE tenant_id=$1 AND spent_at >= $2::date AND spent_at < $3::date`
+						 WHERE tenant_id=$1 AND deleted_at IS NULL AND spent_at >= $2::date AND spent_at < $3::date`
 				qargs := []any{tenantID, from, to}
 				if p.Category != "" {
 					qargs = append(qargs, strings.TrimSpace(p.Category))

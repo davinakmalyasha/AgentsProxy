@@ -74,6 +74,14 @@ var mutatingTools = []string{
 	"register_member",
 	"register_customer",
 	"update_customer_notes",
+	"record_kantin_sale",
+	"update_kantin_product",
+	"delete_kantin_product",
+	"delete_payment",
+	"update_payment",
+	"update_expense",
+	"delete_expense",
+	"update_block",
 }
 
 func TestMutatingToolsAreExplicitlyClassified(t *testing.T) {

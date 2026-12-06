@@ -143,7 +143,7 @@ func TestSchemaPropertiesAreAllReadByTheTool(t *testing.T) {
 	bodyTags := map[string][]string{
 		"book_slot": {
 			"facility_id", "facility_name", "date", "start_time", "end_time", "customer_name", "customer_phone",
-			"deposit", "idempotency_key",
+			"notes", "deposit", "idempotency_key",
 		},
 		"cancel_booking":         {"booking_id", "note"},
 		"list_bookings":          {"date", "status", "facility_id"},
@@ -169,6 +169,15 @@ func TestSchemaPropertiesAreAllReadByTheTool(t *testing.T) {
 		"set_booking_status":     {"booking_id", "status"},
 		"create_expense":         {"category", "amount", "note", "spent_at"},
 		"list_expenses":          {"from", "to", "category"},
+		"record_kantin_sale":     {"items", "method", "customer_name", "note", "booking_id", "idempotency_key"},
+		"update_kantin_product":  {"product_id", "product_name", "name", "category", "price", "cost_price", "track_stock", "low_stock_threshold", "is_active"},
+		"delete_kantin_product":  {"product_id", "product_name"},
+		"list_booking_payments":  {"booking_id", "from", "to", "limit"},
+		"delete_payment":         {"payment_id"},
+		"update_payment":         {"payment_id", "amount", "method", "note"},
+		"update_expense":         {"expense_id", "category", "amount", "note", "spent_at"},
+		"delete_expense":         {"expense_id"},
+		"update_block":           {"block_id", "block_date", "start_time", "end_time", "reason"},
 	}
 	for tool, tags := range bodyTags {
 		toolDef, ok := ts.Get(tool)

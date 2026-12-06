@@ -38,7 +38,7 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 			"get_availability. Pass idempotency_key (any unique string per " +
 			"booking request) so a retried call returns the original booking " +
 			"instead of failing.",
-		Parameters: json.RawMessage(`{"type":"object","properties":{"facility_id":{"type":"string","description":"the facility (court) id, from get_availability"},"facility_name":{"type":"string","description":"court name, e.g. Lapangan 1 — resolved server-side when facility_id is unknown"},"date":{"type":"string","format":"date"},"start_time":{"type":"string","description":"HH:MM, 24h"},"end_time":{"type":"string","description":"HH:MM, 24h"},"customer_name":{"type":"string"},"customer_phone":{"type":"string"},"deposit":{"type":"number","description":"optional upfront deposit, must be >= 0"},"idempotency_key":{"type":"string","description":"optional unique key per booking request; a repeated key returns the original booking"}},"required":["date","start_time","end_time","customer_name"]}`),
+		Parameters: json.RawMessage(`{"type":"object","properties":{"facility_id":{"type":"string","description":"the facility (court) id, from get_availability"},"facility_name":{"type":"string","description":"court name, e.g. Lapangan 1 — resolved server-side when facility_id is unknown"},"date":{"type":"string","format":"date"},"start_time":{"type":"string","description":"HH:MM, 24h"},"end_time":{"type":"string","description":"HH:MM, 24h"},"customer_name":{"type":"string"},"customer_phone":{"type":"string"},"notes":{"type":"string","description":"optional booking note"},"deposit":{"type":"number","description":"optional upfront deposit, must be >= 0"},"idempotency_key":{"type":"string","description":"optional unique key per booking request; a repeated key returns the original booking"}},"required":["date","start_time","end_time","customer_name"]}`),
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
 			var p struct {
 				FacilityID     string  `json:"facility_id"`
@@ -48,6 +48,7 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 				EndTime        string  `json:"end_time"`
 				CustomerName   string  `json:"customer_name"`
 				CustomerPhone  string  `json:"customer_phone"`
+				Notes          string  `json:"notes"`
 				Deposit        float64 `json:"deposit"`
 				IdempotencyKey string  `json:"idempotency_key"`
 			}
@@ -223,9 +224,9 @@ func bookSlotTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				var newID string
 				if err := tx.QueryRow(ctx,
-					`INSERT INTO sports_bookings (tenant_id, facility_id, date, start_time, end_time, customer_name, customer_phone, status, price, deposit, customer_id, source, idempotency_key)
-					 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'walk_in',NULLIF($12,'')) RETURNING id::text`,
-					tenantID, facilityID, date, start, end, p.CustomerName, p.CustomerPhone, status, price, p.Deposit, customerID, idemKey).Scan(&newID); err != nil {
+					`INSERT INTO sports_bookings (tenant_id, facility_id, date, start_time, end_time, customer_name, customer_phone, status, price, deposit, notes, customer_id, source, idempotency_key)
+					 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'walk_in',NULLIF($13,'')) RETURNING id::text`,
+					tenantID, facilityID, date, start, end, p.CustomerName, p.CustomerPhone, status, price, p.Deposit, strings.TrimSpace(p.Notes), customerID, idemKey).Scan(&newID); err != nil {
 					return err
 				}
 				return nil

@@ -44,8 +44,17 @@ about real numbers — never answer from memory or estimate.
 - Weekly subscriptions exist. Extending one adds eight weeks after the last
   already-generated week, not from the start date. Pausing or ending one
   cancels its future bookings and reports how many were released.
-- Canteen sales can be voided. A voided sale keeps its line items and stops
-  counting as revenue.
+- Canteen sales can be recorded with `record_kantin_sale` and voided. A
+  voided sale keeps its line items and stops counting as revenue. Products
+  are created/edited by name; deactivating one (`delete_kantin_product`,
+  owner only) removes it from the POS but keeps its history.
+- Payment mistakes are corrected on the ledger row itself: edit with
+  `update_payment` or tombstone with `delete_payment` (owner only; find the
+  id with `list_booking_payments`). The booking's paid status follows the
+  ledger automatically. Expenses are likewise created, edited
+  (`update_expense`), and deleted (`delete_expense`) by id — owner only.
+- A block's date, hours, or reason can be corrected with `update_block`
+  (owner only); `unblock_court` reopens the slot entirely.
 
 ## Contact
 
