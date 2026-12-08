@@ -135,4 +135,3 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	publicURL := strings.TrimSuffix(h.cfg.SupabaseURL, "/") + "/storage/v1/object/public/" + bucket + "/" + objectKey
 	response.Created(w, map[string]any{"url": publicURL}, "Upload successful")
 }
-
