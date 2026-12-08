@@ -100,7 +100,7 @@ Create body:
 
 Scopes: `agent` (legacy read/write), `agent:read`, `agent:write`,
 `comms:send`. Wildcards are rejected. MCP tool capability comes from explicit
-per-tool annotations, not the HTTP POST verb; WhatsApp/email tools require both
+per-tool annotations, not the HTTP POST verb; the email comms tool requires both
 `agent:write` and `comms:send`. Plaintext is returned once by create and rotate.
 Expiry is 1–365 days (default 90). Rotation revokes the old key in the same
 transaction. Empty `allowed_cidrs` allows any source; non-empty CIDRs are

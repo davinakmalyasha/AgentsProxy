@@ -30,8 +30,8 @@ func TestAgencyToolScopePolicy(t *testing.T) {
 			t.Errorf("tool %q has no scope policy", name)
 		}
 	}
-	if got := agencyToolScopes["whatsapp_send"]; len(got) != 2 || got[1] != "comms:send" {
-		t.Fatalf("whatsapp_send scopes=%v, want write + comms:send", got)
+	if _, ok := agencyToolScopes["whatsapp_send"]; ok {
+		t.Fatalf("whatsapp_send must not exist: WhatsApp automation was removed")
 	}
 	if got := agencyToolScopes["email_send"]; len(got) != 2 || got[1] != "comms:send" {
 		t.Fatalf("email_send scopes=%v, want write + comms:send", got)
@@ -48,10 +48,9 @@ func TestMCPEnforcesPerToolScopes(t *testing.T) {
 	}{
 		{name: "write key cannot read", scopes: "agent:write", tool: "lead_list", want: "agent:read"},
 		{name: "read key cannot write", scopes: "agent:read", tool: "lead_update", args: map[string]any{"id": 1}, want: "agent:write"},
-		{name: "write key cannot send", scopes: "agent:write", tool: "whatsapp_send", args: map[string]any{"to": "+6281", "message": "hi"}, want: "comms:send"},
 		{name: "read and comms cannot send", scopes: "agent:read,comms:send", tool: "email_send", args: map[string]any{"to": "a@example.invalid", "subject": "x", "html": "x"}, want: "agent:write"},
-		{name: "legacy agent cannot send without comms", scopes: "agent", tool: "whatsapp_send", args: map[string]any{"to": "+6281", "message": "hi"}, want: "comms:send"},
-		{name: "explicit comms passes authorization", scopes: "agent:write,comms:send", tool: "whatsapp_send", args: map[string]any{"to": "+6281", "message": "hi"}, want: "delivery is not configured"},
+		{name: "legacy agent cannot send without comms", scopes: "agent", tool: "email_send", args: map[string]any{"to": "a@example.invalid", "subject": "x", "html": "x"}, want: "comms:send"},
+		{name: "explicit comms passes authorization", scopes: "agent:write,comms:send", tool: "email_send", args: map[string]any{"to": "a@example.invalid", "subject": "x", "html": "x"}, want: "delivery is not configured"},
 		{name: "legacy agent plus comms passes authorization", scopes: "agent,comms:send", tool: "email_send", args: map[string]any{"to": "a@example.invalid", "subject": "x", "html": "x"}, want: "delivery is not configured"},
 	}
 	for _, tc := range cases {

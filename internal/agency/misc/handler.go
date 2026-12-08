@@ -1,5 +1,4 @@
-// Package misc covers the auxiliary back-office endpoints: media upload,
-// WhatsApp session management, and the AI copywriter stub.
+// Package misc covers the auxiliary back-office endpoints: media upload.
 package misc
 
 import (
@@ -43,16 +42,9 @@ func NewHandler(logger *slog.Logger, cfg Config) *Handler {
 	}
 }
 
-// RegisterRoutes mounts misc chi routes (mounted under /api/v1). Media upload
-// and AI copy are content-management actions; WhatsApp admin remains
-// SUPERADMIN-only.
+// RegisterRoutes mounts misc chi routes (mounted under /api/v1).
 func (h *Handler) RegisterRoutes(r chi.Router, superGuard, contentGuard func(http.Handler) http.Handler) {
 	r.With(contentGuard).Post("/upload", h.upload)
-	r.With(superGuard).Get("/whatsapp/status", h.waStatus)
-	r.With(superGuard).Get("/whatsapp/qr", h.waQR)
-	r.With(superGuard).Post("/whatsapp/start", h.waStart)
-	r.With(superGuard).Post("/whatsapp/logout", h.waLogout)
-	r.With(contentGuard).Post("/ai/generate-copy", h.aiCopy)
 }
 
 // ---------------------------------------------------------------------------
@@ -144,43 +136,3 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	response.Created(w, map[string]any{"url": publicURL}, "Upload successful")
 }
 
-// ---------------------------------------------------------------------------
-// WhatsApp (provider-gated stubs)
-// ---------------------------------------------------------------------------
-
-func (h *Handler) waStatus(w http.ResponseWriter, r *http.Request) {
-	response.OK(w, map[string]any{
-		"status":    "not_configured",
-		"connected": false,
-		"detail":    "WhatsApp delivery moves to the Meta Cloud API next; the legacy QR session is retired",
-	}, "WhatsApp status retrieved")
-}
-
-func (h *Handler) waQR(w http.ResponseWriter, r *http.Request) {
-	response.OK(w, map[string]any{"qr": nil}, "No QR session available")
-}
-
-func (h *Handler) waStart(w http.ResponseWriter, r *http.Request) {
-	response.Fail(w, http.StatusNotImplemented,
-		"WhatsApp sessions are disabled pending the Cloud API migration", "NOT_CONFIGURED")
-}
-
-func (h *Handler) waLogout(w http.ResponseWriter, r *http.Request) {
-	response.OK(w, nil, "Logged out")
-}
-
-// ---------------------------------------------------------------------------
-// AI copywriter stub
-// ---------------------------------------------------------------------------
-
-func (h *Handler) aiCopy(w http.ResponseWriter, r *http.Request) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil || len(raw) == 0 {
-		response.BadRequest(w, "Request body is required")
-		return
-	}
-	// The copywriter is external now (chatbot backend / agent layer). The API
-	// intentionally holds no LLM keys.
-	response.Fail(w, http.StatusServiceUnavailable,
-		"AI Service currently unavailable (Missing API Key)", "NO_API_KEY")
-}

@@ -150,7 +150,8 @@ for existing staff rows (verified-email match; SUPERADMIN still completes the
 email-code step), and email-verified CLIENT self-signup (`signup_requests` →
 user on code verify).
 Agency JWTs default to 24 hours (`JWT_TTL_HOURS=24`, maximum 2160) with an
-immutable 90-day absolute ceiling; staff sessions also live 90 days.
+immutable 90-day absolute ceiling; staff sessions live 7 days
+(`SessionTTL`, `internal/authapi/session.go`).
 `tokenVersion` revokes sessions on logout/password change. Google never creates
 a staff account. Web orders require a session and bind `orders.user_id`;
 lead-only relationships no longer grant portal access.

@@ -22,8 +22,9 @@ closing report with an unrecorded cash payment in it is worse than a slow one.
 3. **Record any payment the owner confirms.** A customer paying for a
    booking is `record_booking_payment` (find the booking with
    `find_bookings`; the tool refuses amounts above the outstanding
-   balance). `record_staff_payment` is only for payroll paid *to staff* —
-   if you are unsure which one is meant, ask.
+   balance). `record_staff_payment` (payroll *to staff*) is
+   **owner-only** — staff must not attempt it. If unsure which payment
+   is meant, ask.
 
 4. **Void anything rung up by mistake.** A void keeps the line items and stops
    the sale counting as revenue. Say how many you voided.

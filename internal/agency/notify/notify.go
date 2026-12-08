@@ -1,6 +1,7 @@
-// Package notify delivers outbound notifications. The default implementation
-// logs to the structured logger; production swaps in Meta Cloud API / gateways
-// without touching callers.
+// Package notify delivers outbound notifications. Email is the only
+// automated channel: it goes out through Resend when configured, and
+// fails closed otherwise — a notification is never silently dropped
+// while callers record success.
 package notify
 
 import (
@@ -19,16 +20,15 @@ import (
 
 // Service sends agency notifications.
 type Service struct {
-	logger         *slog.Logger
-	agencyWhatsapp string
-	resendKey      string
-	resendFrom     string
-	client         *http.Client
+	logger     *slog.Logger
+	resendKey  string
+	resendFrom string
+	client     *http.Client
 }
 
 // New builds a notification service.
-func New(logger *slog.Logger, agencyWhatsapp string) *Service {
-	return &Service{logger: logger, agencyWhatsapp: agencyWhatsapp, client: httpx.NewClient(15 * time.Second)}
+func New(logger *slog.Logger) *Service {
+	return &Service{logger: logger, client: httpx.NewClient(15 * time.Second)}
 }
 
 func maskRecipient(s string) string {
@@ -50,24 +50,17 @@ func (s *Service) WithResend(apiKey, from string) *Service {
 // ResendConfigured reports whether real email delivery is available.
 func (s *Service) ResendConfigured() bool { return s.resendKey != "" && s.resendFrom != "" }
 
-// SendWhatsApp accepts a WhatsApp message for delivery.
-func (s *Service) SendWhatsApp(ctx context.Context, to, message string) error {
-	// Placeholder transport: the message is recorded for the delivery worker.
-	// A provider adapter (Meta Cloud API, Fonnte, Wablast) implements the same
-	// call without changing the API contract.
-	s.logger.InfoContext(ctx, "whatsapp outbox",
-		"to", maskRecipient(to),
-		"agency_whatsapp", maskRecipient(s.agencyWhatsapp),
-		"message_len", len(message),
-	)
-	return nil
-}
+// ErrEmailNotConfigured is returned by SendEmail when no Resend key/from
+// is configured. Callers must surface it (or probe ResendConfigured)
+// instead of recording a delivery that never happened.
+var ErrEmailNotConfigured = fmt.Errorf("notify: email delivery not configured (set RESEND_API_KEY and EMAIL_FROM)")
 
-// SendEmail delivers via Resend, or logs when unconfigured (dev).
+// SendEmail delivers via Resend. Unconfigured it fails closed with
+// ErrEmailNotConfigured; there is deliberately no log-only mode, because
+// a log line is not a delivered message.
 func (s *Service) SendEmail(ctx context.Context, to, subject, html string) error {
 	if !s.ResendConfigured() {
-		s.logger.InfoContext(ctx, "email outbox (unconfigured)", "to", maskRecipient(to), "subject_len", len(subject))
-		return nil
+		return ErrEmailNotConfigured
 	}
 	body, _ := json.Marshal(map[string]any{"from": s.resendFrom, "to": []string{to}, "subject": subject, "html": html})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.resend.com/emails", bytes.NewReader(body))
@@ -101,11 +94,15 @@ func NewTelegram(logger *slog.Logger, bot, chatID string) *Telegram {
 	return &Telegram{logger: logger, bot: bot, chatID: chatID, client: httpx.NewClient(15 * time.Second)}
 }
 
-// Post sends a message, or logs when unconfigured.
+// ErrTelegramNotConfigured surfaces an unconfigured poster instead of
+// pretending delivery. Worker jobs log it and move on.
+var ErrTelegramNotConfigured = fmt.Errorf("notify: telegram not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)")
+
+// Post sends a message. Unconfigured it fails closed with
+// ErrTelegramNotConfigured.
 func (t *Telegram) Post(ctx context.Context, message string) error {
 	if t.bot == "" || t.chatID == "" {
-		t.logger.InfoContext(ctx, "telegram outbox (unconfigured)", "message_len", len(message))
-		return nil
+		return ErrTelegramNotConfigured
 	}
 	body, _ := json.Marshal(map[string]any{"chat_id": t.chatID, "text": message})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,

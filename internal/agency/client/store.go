@@ -457,6 +457,15 @@ func (s *Store) RequestAuthor(ctx context.Context, requestID int64) (userID int6
 	return userID, email, username, err
 }
 
+// OrderClientEmail returns the signed-in client's email for an order
+// (the account that owns it), used for portal event emails.
+func (s *Store) OrderClientEmail(ctx context.Context, orderID string) (string, error) {
+	var email string
+	err := s.pool.QueryRow(ctx, `SELECT u.email FROM orders o
+		JOIN users u ON u.id = o.user_id WHERE o.id = $1`, orderID).Scan(&email)
+	return email, err
+}
+
 // LeadNameForOrder returns the lead display name for feedback authorship.
 func (s *Store) LeadNameForOrder(ctx context.Context, orderID string) (name, business string, err error) {
 	var biz pgtype.Text

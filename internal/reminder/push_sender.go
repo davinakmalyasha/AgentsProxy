@@ -37,6 +37,9 @@ type PushSender struct {
 	// Subject identifies the sender in the VAPID JWT (a contact URL
 	// or mailto). Push services may refuse without one.
 	Subject string
+	// Title is the notification title shown to the user. Empty falls
+	// back to a generic title — never another tenant's brand.
+	Title string
 	// HTTP is swappable in tests (httptest server as push service).
 	HTTP *http.Client
 	// allowEndpoint overrides the outbound URL policy in tests. Nil means
@@ -95,8 +98,12 @@ func (s *PushSender) Send(ctx context.Context, tenantID, recipientRef, text stri
 		return errNoSubscriptions
 	}
 
+	title := s.Title
+	if title == "" {
+		title = "Reminder"
+	}
 	body, err := json.Marshal(pushPayload{
-		Title: "Centrum Badminton",
+		Title: title,
 		Body:  "⏰ Reminder: " + text,
 		URL:   "/app",
 	})

@@ -20,9 +20,9 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 )
 
-// Notifier receives client portal events.
+// Notifier receives client portal events. Email is the only automated
+// channel; failures are logged, never swallowed silently.
 type Notifier interface {
-	SendWhatsApp(ctx context.Context, to, message string) error
 	SendEmail(ctx context.Context, to, subject, html string) error
 }
 
@@ -173,7 +173,15 @@ func (h *Handler) decideMilestone(w http.ResponseWriter, r *http.Request) {
 	}
 	worker.Emit(r.Context(), h.pool, "milestone.decided", "order", orderID, result)
 	if h.notifier != nil {
-		_ = h.notifier.SendWhatsApp(r.Context(), "", "milestone decision")
+		if email, err := h.store.OrderClientEmail(r.Context(), orderID); err == nil && email != "" {
+			subject := "Milestone decision recorded — " + strings.ToLower(body.Action)
+			html := "<p>Your milestone decision (" + strings.ToLower(body.Action) + ") was recorded for order " + orderID + ".</p>"
+			if err := h.notifier.SendEmail(r.Context(), email, subject, html); err != nil {
+				h.logger.WarnContext(r.Context(), "milestone decision email failed", "error", err)
+			}
+		} else if err != nil {
+			h.logger.WarnContext(r.Context(), "milestone decision email lookup failed", "error", err)
+		}
 	}
 	response.OK(w, result, "Decision recorded")
 }
@@ -336,7 +344,9 @@ func (h *Handler) decideRequest(w http.ResponseWriter, r *http.Request) {
 	_, email, _, _ := h.store.RequestAuthor(r.Context(), id)
 	if email != "" && h.notifier != nil {
 		subject := "Your request was " + strings.ToLower(body.Status)
-		_ = h.notifier.SendEmail(r.Context(), email, subject, subject)
+		if err := h.notifier.SendEmail(r.Context(), email, subject, "<p>"+subject+"</p>"); err != nil {
+			h.logger.WarnContext(r.Context(), "request decision email failed", "error", err)
+		}
 	}
 	response.OK(w, updated, "Request "+strings.ToLower(body.Status))
 }

@@ -1,16 +1,15 @@
 // Package notify is the notification queue for the sports vertical.
 //
-// The design goal: a booking must NEVER depend on WhatsApp being up.
+// The design goal: a booking must NEVER depend on notifications being up.
 // When a booking is confirmed, the handler enqueues a notification job
 // and returns 201 immediately. A drain loop sends via the configured
 // Sender, retrying with backoff.
 //
-// Two senders ship:
-//   - WaMeSender: produces a wa.me/<phone>?text=... deep link. Zero
-//     credentials, works today. The link is logged and handed to the
-//     customer; it opens WhatsApp with the message pre-filled.
-//   - (future) Meta/Twilio sender: implement Sender and pass it to
-//     Start. The swap is one file.
+// No automated WhatsApp sender ships: the previous WaMeSender only
+// logged a deep link and returned success — a lie dressed as delivery.
+// Automated delivery is email-shaped (to + subject + body) and belongs
+// in a real Sender implementation; until one is wired, the queue is
+// enqueued-but-not-drained and jobs stay visible rather than consumed.
 //
 // DURABLE, NOT IN-PROCESS. This used to be a channel drained by a
 // worker goroutine. That is correct on a long-running host but silently
@@ -82,18 +81,18 @@ const (
 	drainBatch = 20
 )
 
-// WaMeSender "sends" by generating a wa.me deep link. It can't
-// fail, so it never triggers retries. In production, swap for a
-// real provider sender (Meta/Twilio).
-type WaMeSender struct{}
+// ErrNoAutomatedSender is returned by Drain when no real Sender is
+// wired. The previous WaMeSender logged a link and returned nil, which
+// deleted rows as if delivered. Failing closed keeps jobs visible for
+// inspection instead.
+var ErrNoAutomatedSender = fmt.Errorf("notify: no automated sender wired (email/provider sender required)")
 
-// Send logs the wa.me link. WhatsApp Business messaging requires a
-// provider (Meta Cloud API / Twilio) + business verification; until
-// then, a deep link is the zero-credential automated fallback.
-func (WaMeSender) Send(_ context.Context, to, text string) error {
-	slog.Info("notify wa.me link", "to", MaskRecipient(to), "text_len", len(text))
-	return nil
-}
+// NoopSender fails closed: it exists only so Start() can be called
+// without a real delivery channel, and its error keeps the queue's
+// retry/archive semantics honest.
+type NoopSender struct{}
+
+func (NoopSender) Send(_ context.Context, _, _ string) error { return ErrNoAutomatedSender }
 
 // MaskRecipient keeps only the last four characters of a phone number for
 // logs. The full recipient and message body are PII.
@@ -150,9 +149,8 @@ func (q *Queue) Enqueue(ctx context.Context, tenantID, to, text string) error {
 // timeout to reappear. Returns (sent, failed).
 //
 // At-least-once: a send that succeeds but is followed by a crash
-// before delete will be delivered again. WaMeSender has no user-visible
-// effect so this is invisible today; a real provider should dedupe on
-// its own message id.
+// before delete will be delivered again; a real provider should dedupe
+// on its own message id.
 func (q *Queue) Drain(ctx context.Context, s Sender) (sent, failed int) {
 	rows, err := q.pool.Query(ctx,
 		`SELECT private.claim_notifications_v2($1, $2::interval)::text`,

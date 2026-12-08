@@ -15,7 +15,11 @@
 package agentstools_test
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/centrum/agent/tools"
@@ -186,6 +190,38 @@ func TestPegawaiTier_ToolBoundary(t *testing.T) {
 		if _, ok := pegawai.Get(forbidden); ok {
 			t.Errorf("pegawai tier exposes owner-only %q", forbidden)
 		}
+	}
+}
+
+// Per-tool Roles overrides let a project grant its own differently-named
+// tools to staff tiers without editing the platform allowlists, and deny
+// a default-listed tool. Owner always sees everything regardless.
+func TestToolRoleOverrides(t *testing.T) {
+	// Register a throwaway tool under a test tenant with overrides.
+	agentstools.Register("roleoverride-test", "custom_staff_tool", func(pool *pgxpool.Pool) agentstools.Tool {
+		return agentstools.Tool{
+			Name:        "custom_staff_tool",
+			Description: "test staff tool",
+			Run:         func(ctx context.Context, tenantID string, args json.RawMessage) string { return "{}" },
+			Roles:       map[string]bool{"pegawai": true, "anon": false},
+		}
+	})
+	peg := agentstools.NewToolSetFor(nil, "roleoverride-test", "pegawai")
+	if _, ok := peg.Get("custom_staff_tool"); !ok {
+		t.Error("pegawai override true not honored")
+	}
+	anon := agentstools.NewToolSetFor(nil, "roleoverride-test", "anon")
+	if _, ok := anon.Get("custom_staff_tool"); ok {
+		t.Error("anon override false not honored")
+	}
+	own := agentstools.NewToolSetFor(nil, "roleoverride-test", "owner")
+	if _, ok := own.Get("custom_staff_tool"); !ok {
+		t.Error("owner must always see every tool")
+	}
+	// Default deny: a centro tool not in any override and not in the
+	// platform pegawai list stays hidden from pegawai.
+	if _, ok := agentstools.NewToolSetFor(nil, "centrum", "pegawai").Get("record_staff_payment"); ok {
+		t.Error("record_staff_payment must stay owner-only for pegawai")
 	}
 }
 

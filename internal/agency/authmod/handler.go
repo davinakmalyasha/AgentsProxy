@@ -97,6 +97,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, loginLimiter *ratelimit.RateLimit
 	r.With(loginLimiter.Limit, sameOrigin).Post("/register", h.register)
 	r.With(loginLimiter.Limit, sameOrigin).Post("/register/verify", h.registerVerify)
 	r.With(loginLimiter.Limit, sameOrigin).Post("/register/resend", h.registerResend)
+	r.With(loginLimiter.Limit, sameOrigin).Post("/password/forgot", h.passwordForgot)
+	r.With(loginLimiter.Limit, sameOrigin).Post("/password/reset", h.passwordReset)
 	r.With(cookieGuard, sameOrigin).Post("/logout", h.logout)
 	r.With(cookieGuard).Get("/me", h.me)
 	r.With(cookieGuard, sameOrigin).Post("/change-password", h.changePassword)
@@ -105,9 +107,20 @@ func (h *Handler) RegisterRoutes(r chi.Router, loginLimiter *ratelimit.RateLimit
 // config is the public auth capabilities probe used by the login UI.
 func (h *Handler) config(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, map[string]any{
-		"googleEnabled": h.googleClientID != "",
-		"signupEnabled": h.signupAvailable(),
+		"googleEnabled":       h.googleClientID != "",
+		"signupEnabled":       h.signupAvailable(),
+		"passwordResetEnabled": h.passwordResetAvailable(),
 	}, "Auth config retrieved")
+}
+
+// passwordResetAvailable mirrors signupAvailable: resets can only be
+// delivered when the mail provider is configured (dev logs the token
+// path otherwise). The UI hides the flow when false.
+func (h *Handler) passwordResetAvailable() bool {
+	if !strings.EqualFold(h.env, "development") {
+		return h.notifier != nil && h.notifier.ResendConfigured()
+	}
+	return true
 }
 
 // signupAvailable reports whether self-service registration can actually
@@ -216,7 +229,7 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 			h.logger.ErrorContext(r.Context(), "signup cleanup failed", "error", delErr)
 		}
 		h.logger.ErrorContext(r.Context(), "signup email failed", "error", err)
-		response.Fail(w, http.StatusBadGateway, "Could not send the verification email — use Google or WhatsApp us", "SIGNUP_EMAIL_FAILED")
+		response.Fail(w, http.StatusBadGateway, "Could not send the verification email — try Google sign-in", "SIGNUP_EMAIL_FAILED")
 		return
 	}
 	response.Created(w, map[string]any{
@@ -306,7 +319,7 @@ func (h *Handler) registerResend(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.deliverCode(r.Context(), email, "Your DFD verification code", code, "signup-resend"); err != nil {
 		h.logger.ErrorContext(r.Context(), "signup resend email failed", "error", err)
-		response.Fail(w, http.StatusBadGateway, "Could not send the verification email — use Google or WhatsApp us", "SIGNUP_EMAIL_FAILED")
+		response.Fail(w, http.StatusBadGateway, "Could not send the verification email — try Google sign-in", "SIGNUP_EMAIL_FAILED")
 		return
 	}
 	response.OK(w, map[string]any{"email": maskEmail(email), "otpRequired": true}, "Verification code sent")
@@ -679,6 +692,95 @@ func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.OK(w, map[string]any{"user": user}, "User profile retrieved")
+}
+
+// passwordForgot emails a single-use reset link when the account exists
+// and can actually use it. The response is identical either way (no
+// account enumeration): unknown emails, Google-only accounts, and
+// mail outages all answer the same neutral message.
+func (h *Handler) passwordForgot(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Email string `json:"email"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	email := NormalizeEmail(body.Email)
+	neutral := func() {
+		response.OK(w, nil, "If an account exists for that email, a reset link is on its way")
+	}
+	if !strings.Contains(email, "@") || len(email) < 5 {
+		neutral()
+		return
+	}
+	if h.notifier == nil || !h.notifier.ResendConfigured() {
+		if !strings.EqualFold(h.env, "development") {
+			// Fail closed: nothing was sent, so say nothing that
+			// implies it was.
+			response.Fail(w, http.StatusServiceUnavailable, "Email delivery is not configured", "EMAIL_NOT_CONFIGURED")
+			return
+		}
+	}
+	token, err := generateOpaqueToken()
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "reset token failed", "error", err)
+		neutral()
+		return
+	}
+	created, err := h.store.CreatePasswordReset(r.Context(), email, HashResetToken(token), PasswordResetTTL)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "password reset store failed", "error", err)
+		neutral()
+		return
+	}
+	if !created {
+		neutral()
+		return
+	}
+	link := strings.TrimSuffix(h.frontendURL, "/") + "/client/reset-password?token=" + token
+	html := "<p>We received a request to reset your DFD password.</p>" +
+		"<p><a href=\"" + link + "\">Reset your password</a></p>" +
+		"<p>This link expires in 30 minutes and works once. If you didn't request it, ignore this email — your password is unchanged.</p>"
+	if err := h.notifier.SendEmail(r.Context(), email, "Reset your DFD password", html); err != nil {
+		h.logger.ErrorContext(r.Context(), "password reset email failed", "error", err)
+	}
+	neutral()
+}
+
+// passwordReset consumes a reset token and sets the new password. Every
+// existing session dies (token_version bump in the store).
+func (h *Handler) passwordReset(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token       string `json:"token"`
+		NewPassword string `json:"newPassword"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	token := strings.TrimSpace(body.Token)
+	if token == "" || !ValidPassword(body.NewPassword) {
+		response.ValidationError(w, "Invalid password reset", map[string]string{
+			"newPassword": "New password must be at least 8 characters with letters and numbers",
+		})
+		return
+	}
+	hash, err := platformauth.HashPassword(body.NewPassword)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "reset hash failed", "error", err)
+		response.Internal(w)
+		return
+	}
+	_, ok, err := h.store.ResetPasswordByToken(r.Context(), HashResetToken(token), hash)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "password reset failed", "error", err)
+		response.Internal(w)
+		return
+	}
+	if !ok {
+		response.Fail(w, http.StatusBadRequest, "This reset link is invalid or has expired", "RESET_TOKEN_INVALID")
+		return
+	}
+	response.OK(w, nil, "Password updated — sign in with your new password")
 }
 
 func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request) {

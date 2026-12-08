@@ -144,15 +144,17 @@ is expected. Stop and report if you reach real user data.
   the first model call. Committed usage and active reservations are checked
   atomically; Redis is only a rebuildable cache. Missing/interrupted provider
   metadata retains the reservation instead of granting free spend.
-- Every `Mutating` tool requires a human approval capability. The runtime
-  creates a five-minute, argument-hash-bound approval; an authenticated owner
-  approves/denies it through the platform pool; execution atomically consumes
-  it. Duplicate active approvals are impossible. Money tools use the approval
-  UUID as an idempotency key.
+- Mutating agent tools execute immediately on the authenticated user's
+  explicit instruction — there is intentionally no separate human-approval
+  gate (the user typing the instruction *is* the authorization). The
+  boundary is the authenticated staff session plus per-role tool tiers and
+  per-role/per-person daily call caps. The approval tables/endpoints are
+  unused legacy schema. Money tools are idempotent where the underlying
+  operation supports it.
 - Agency API keys expire (90-day default, 365-day maximum), rotate, revoke
   with a reason, support exact tool scopes and optional source CIDRs checked
   against the trusted caller IP, and no longer honour `*`. MCP evaluates tool
-  annotations per call; WhatsApp/email requires `comms:send`.
+  annotations per call; the email comms tool requires `comms:send`.
 - Tenant staff can enroll TOTP MFA with hashed single-use recovery codes.
   Secrets are 48-byte AES-GCM ciphertext bound to tenant/user with AAD and
   encrypted with `MFA_ENCRYPTION_KEY`. MFA definers execute only as the
@@ -191,8 +193,8 @@ is expected. Stop and report if you reach real user data.
 9. Generate `MFA_ENCRYPTION_KEY`, deploy it, enroll every owner, then enable
    `REQUIRE_OWNER_MFA=true`. Existing malformed/legacy MFA ciphertext fails
    closed and requires re-enrollment.
-10. Create/rotate agency API keys with explicit scopes. WhatsApp/email tools
-    require `comms:send`; MCP no longer infers tool capability from HTTP POST.
+10. Create/rotate agency API keys with explicit scopes. The email comms tool
+    requires `comms:send`; MCP no longer infers tool capability from HTTP POST.
 11. Configure encrypted offsite backups exactly as `ops/BACKUP.md` describes;
     run a manual backup + restore drill and record the object checksum.
 12. Keep `REPORT_BUCKET` private, use a separate public `MEDIA_BUCKET`, and

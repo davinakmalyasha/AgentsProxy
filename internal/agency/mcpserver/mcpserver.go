@@ -39,18 +39,53 @@ var agencyToolScopes = map[string][]string{
 	"article_list":     {"agent:read"},
 	"article_create":   {"agent:write"},
 	"article_update":   {"agent:write"},
-	"whatsapp_send":    {"agent:write", "comms:send"},
 	"email_send":       {"agent:write", "comms:send"},
 }
+
+// toolHints classifies every tool for MCP clients (agent hosts gate
+// writes on these). Reads are read-only; updates are idempotent writes;
+// creates are additive; email_send reaches the open world (real mail)
+// and is not idempotent (a retry sends a second copy).
+var toolHints = map[string]mcp.ToolAnnotations{
+	"lead_list":        {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"lead_get":         {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"order_list":       {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"order_get":        {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"order_milestones": {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"request_list":     {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"request_get":      {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"project_list":     {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"project_get":      {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+	"article_list":     {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
+
+	"lead_update":      {DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)},
+	"milestone_update": {DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)},
+	"note_update":      {DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)},
+	"request_update":   {DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)},
+	"project_update":   {DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)},
+	"article_update":   {DestructiveHint: boolPtr(false), IdempotentHint: true, OpenWorldHint: boolPtr(false)},
+
+	"milestone_create": {DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	"note_create":      {DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	"activity_create":  {DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+	"article_create":   {DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
+
+	"email_send": {DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(true)},
+}
+
+func boolPtr(b bool) *bool { return &b }
 
 // Deps are the MCP server dependencies.
 type Deps struct {
 	Store    *agent.Store
 	Logger   *slog.Logger
 	Notifier interface {
-		SendWhatsApp(ctx context.Context, to, message string) error
 		SendEmail(ctx context.Context, to, subject, html string) error
 	}
+	// Audit (optional) records every authorized tool call into
+	// audit_logs: actor key id, tool name, outcome. Nil disables it
+	// (tests). Failures are logged, never fatal to the tool call.
+	Audit func(ctx context.Context, apiKeyID, tool string, ok bool, detail string)
 }
 
 // Build creates the MCP server with every agency tool registered.
@@ -71,14 +106,14 @@ func Build(d Deps) *mcp.Server {
 		Limit  int    `json:"limit,omitempty" jsonschema:"max rows"`
 		Offset int    `json:"offset,omitempty" jsonschema:"skip rows"`
 	}
-	addTool(server, "lead_list", "List sales leads, newest first. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in leadListIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "lead_list", "List sales leads, newest first. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in leadListIn) (*mcp.CallToolResult, error) {
 		leads, err := d.Store.ListLeads(ctx, in.Status, orDefault(in.Limit, 50), in.Offset)
 		return jsonResult(leads, err)
 	})
 	type leadGetIn struct {
 		ID int64 `json:"id" jsonschema:"lead id"`
 	}
-	addTool(server, "lead_get", "Get one sales lead by id.", func(ctx context.Context, _ *mcp.CallToolRequest, in leadGetIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "lead_get", "Get one sales lead by id.", func(ctx context.Context, _ *mcp.CallToolRequest, in leadGetIn) (*mcp.CallToolResult, error) {
 		lead, err := d.Store.GetLead(ctx, in.ID)
 		return jsonResult(lead, err)
 	})
@@ -90,7 +125,7 @@ func Build(d Deps) *mcp.Server {
 		Message      *string `json:"message,omitempty"`
 		Status       *string `json:"status,omitempty"`
 	}
-	addTool(server, "lead_update", "Update a sales lead (name, whatsapp, business, message, status).", func(ctx context.Context, _ *mcp.CallToolRequest, in leadUpdateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "lead_update", "Update a sales lead (name, whatsapp, business, message, status).", func(ctx context.Context, _ *mcp.CallToolRequest, in leadUpdateIn) (*mcp.CallToolResult, error) {
 		lead, err := d.Store.UpdateLead(ctx, in.ID, agent.UpdateLeadRequest{
 			Name: in.Name, Whatsapp: in.Whatsapp, BusinessName: in.BusinessName,
 			Message: in.Message, Status: in.Status,
@@ -104,21 +139,21 @@ func Build(d Deps) *mcp.Server {
 		Limit  int    `json:"limit,omitempty"`
 		Offset int    `json:"offset,omitempty"`
 	}
-	addTool(server, "order_list", "List customer orders, newest first. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in orderListIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "order_list", "List customer orders, newest first. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in orderListIn) (*mcp.CallToolResult, error) {
 		orders, err := d.Store.ListOrders(ctx, in.Status, orDefault(in.Limit, 50), in.Offset)
 		return jsonResult(orders, err)
 	})
 	type orderGetIn struct {
 		ID string `json:"id" jsonschema:"order uuid"`
 	}
-	addTool(server, "order_get", "Get one order with lead and package context.", func(ctx context.Context, _ *mcp.CallToolRequest, in orderGetIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "order_get", "Get one order with lead and package context.", func(ctx context.Context, _ *mcp.CallToolRequest, in orderGetIn) (*mcp.CallToolResult, error) {
 		order, err := d.Store.GetOrder(ctx, in.ID)
 		return jsonResult(order, err)
 	})
 	type orderMilestonesIn struct {
 		OrderID string `json:"orderId" jsonschema:"order uuid"`
 	}
-	addTool(server, "order_milestones", "List production milestones for an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in orderMilestonesIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "order_milestones", "List production milestones for an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in orderMilestonesIn) (*mcp.CallToolResult, error) {
 		milestones, err := d.Store.ListMilestones(ctx, in.OrderID)
 		return jsonResult(milestones, err)
 	})
@@ -131,7 +166,7 @@ func Build(d Deps) *mcp.Server {
 		Category     *string `json:"category,omitempty"`
 		NotifyClient *bool   `json:"notifyClient,omitempty"`
 	}
-	addTool(server, "milestone_create", "Create a production milestone on an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in milestoneCreateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "milestone_create", "Create a production milestone on an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in milestoneCreateIn) (*mcp.CallToolResult, error) {
 		milestone, err := d.Store.CreateMilestone(ctx, in.OrderID, agent.CreateMilestoneRequest{
 			Title: in.Title, Description: in.Description, Category: in.Category, NotifyClient: in.NotifyClient,
 		})
@@ -145,7 +180,7 @@ func Build(d Deps) *mcp.Server {
 		Status       *string `json:"status,omitempty"`
 		NotifyClient *bool   `json:"notifyClient,omitempty"`
 	}
-	addTool(server, "milestone_update", "Update a milestone (title, status, category, notifyClient).", func(ctx context.Context, _ *mcp.CallToolRequest, in milestoneUpdateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "milestone_update", "Update a milestone (title, status, category, notifyClient).", func(ctx context.Context, _ *mcp.CallToolRequest, in milestoneUpdateIn) (*mcp.CallToolResult, error) {
 		milestone, err := d.Store.UpdateMilestone(ctx, in.ID, agent.UpdateMilestoneRequest{
 			Title: in.Title, Description: in.Description, Category: in.Category,
 			Status: in.Status, NotifyClient: in.NotifyClient,
@@ -160,7 +195,7 @@ func Build(d Deps) *mcp.Server {
 		IsPublic *bool  `json:"isPublic,omitempty"`
 		IsClient *bool  `json:"isClient,omitempty"`
 	}
-	addTool(server, "note_create", "Post a timeline note on an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in noteCreateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "note_create", "Post a timeline note on an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in noteCreateIn) (*mcp.CallToolResult, error) {
 		note, err := d.Store.CreateNote(ctx, in.OrderID, agent.CreateNoteRequest{
 			Content: in.Content, IsPublic: in.IsPublic, IsClient: in.IsClient,
 		})
@@ -170,7 +205,7 @@ func Build(d Deps) *mcp.Server {
 		ID      int64  `json:"id"`
 		Content string `json:"content"`
 	}
-	addTool(server, "note_update", "Edit a timeline note.", func(ctx context.Context, _ *mcp.CallToolRequest, in noteUpdateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "note_update", "Edit a timeline note.", func(ctx context.Context, _ *mcp.CallToolRequest, in noteUpdateIn) (*mcp.CallToolResult, error) {
 		content := in.Content
 		note, err := d.Store.UpdateNote(ctx, in.ID, agent.UpdateNoteRequest{Content: &content})
 		return jsonResult(note, err)
@@ -180,7 +215,7 @@ func Build(d Deps) *mcp.Server {
 		Type    string `json:"type"`
 		Message string `json:"message"`
 	}
-	addTool(server, "activity_create", "Record an immutable timeline event on an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in activityCreateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "activity_create", "Record an immutable timeline event on an order.", func(ctx context.Context, _ *mcp.CallToolRequest, in activityCreateIn) (*mcp.CallToolResult, error) {
 		activity, err := d.Store.CreateActivity(ctx, in.OrderID, agent.CreateActivityRequest{
 			Type: in.Type, Message: in.Message,
 		})
@@ -193,14 +228,14 @@ func Build(d Deps) *mcp.Server {
 		Limit  int    `json:"limit,omitempty"`
 		Offset int    `json:"offset,omitempty"`
 	}
-	addTool(server, "request_list", "List client requests. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in requestListIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "request_list", "List client requests. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in requestListIn) (*mcp.CallToolResult, error) {
 		requests, err := d.Store.ListRequests(ctx, in.Status, orDefault(in.Limit, 50), in.Offset)
 		return jsonResult(requests, err)
 	})
 	type requestGetIn struct {
 		ID int64 `json:"id"`
 	}
-	addTool(server, "request_get", "Get one client request.", func(ctx context.Context, _ *mcp.CallToolRequest, in requestGetIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "request_get", "Get one client request.", func(ctx context.Context, _ *mcp.CallToolRequest, in requestGetIn) (*mcp.CallToolResult, error) {
 		request, err := d.Store.GetRequest(ctx, in.ID)
 		return jsonResult(request, err)
 	})
@@ -210,7 +245,7 @@ func Build(d Deps) *mcp.Server {
 		AdminNote *string `json:"adminNote,omitempty"`
 		DriveURL  *string `json:"driveUrl,omitempty"`
 	}
-	addTool(server, "request_update", "Decide or annotate a client request (status, adminNote, driveUrl).", func(ctx context.Context, _ *mcp.CallToolRequest, in requestUpdateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "request_update", "Decide or annotate a client request (status, adminNote, driveUrl).", func(ctx context.Context, _ *mcp.CallToolRequest, in requestUpdateIn) (*mcp.CallToolResult, error) {
 		request, err := d.Store.UpdateRequest(ctx, in.ID, agent.UpdateRequestRequest{
 			Status: in.Status, AdminNote: in.AdminNote, DriveURL: in.DriveURL,
 		})
@@ -222,14 +257,14 @@ func Build(d Deps) *mcp.Server {
 		Limit  int `json:"limit,omitempty"`
 		Offset int `json:"offset,omitempty"`
 	}
-	addTool(server, "project_list", "List portfolio projects.", func(ctx context.Context, _ *mcp.CallToolRequest, in projectListIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "project_list", "List portfolio projects.", func(ctx context.Context, _ *mcp.CallToolRequest, in projectListIn) (*mcp.CallToolResult, error) {
 		projects, err := d.Store.ListProjects(ctx, orDefault(in.Limit, 50), in.Offset)
 		return jsonResult(projects, err)
 	})
 	type projectGetIn struct {
 		ID int64 `json:"id"`
 	}
-	addTool(server, "project_get", "Get one portfolio project.", func(ctx context.Context, _ *mcp.CallToolRequest, in projectGetIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "project_get", "Get one portfolio project.", func(ctx context.Context, _ *mcp.CallToolRequest, in projectGetIn) (*mcp.CallToolResult, error) {
 		project, err := d.Store.GetProject(ctx, in.ID)
 		return jsonResult(project, err)
 	})
@@ -240,7 +275,7 @@ func Build(d Deps) *mcp.Server {
 		MaintenanceStatus *string `json:"maintenanceStatus,omitempty"`
 		IsFeatured        *bool   `json:"isFeatured,omitempty"`
 	}
-	addTool(server, "project_update", "Update a portfolio project (testimonial, featured, maintenance).", func(ctx context.Context, _ *mcp.CallToolRequest, in projectUpdateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "project_update", "Update a portfolio project (testimonial, featured, maintenance).", func(ctx context.Context, _ *mcp.CallToolRequest, in projectUpdateIn) (*mcp.CallToolResult, error) {
 		project, err := d.Store.UpdateProject(ctx, in.ID, agent.UpdateProjectRequest{
 			TestimonialQuote: in.TestimonialQuote, TestimonialAuthor: in.TestimonialAuthor,
 			MaintenanceStatus: in.MaintenanceStatus, IsFeatured: in.IsFeatured,
@@ -254,7 +289,7 @@ func Build(d Deps) *mcp.Server {
 		Limit              int  `json:"limit,omitempty"`
 		Offset             int  `json:"offset,omitempty"`
 	}
-	addTool(server, "article_list", "List articles. Set includeUnpublished for drafts.", func(ctx context.Context, _ *mcp.CallToolRequest, in articleListIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "article_list", "List articles. Set includeUnpublished for drafts.", func(ctx context.Context, _ *mcp.CallToolRequest, in articleListIn) (*mcp.CallToolResult, error) {
 		articles, err := d.Store.ListArticles(ctx, in.IncludeUnpublished, orDefault(in.Limit, 50), in.Offset)
 		return jsonResult(articles, err)
 	})
@@ -263,7 +298,7 @@ func Build(d Deps) *mcp.Server {
 		Slug    string `json:"slug"`
 		Content string `json:"content"`
 	}
-	addTool(server, "article_create", "Create an article draft.", func(ctx context.Context, _ *mcp.CallToolRequest, in articleCreateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "article_create", "Create an article draft.", func(ctx context.Context, _ *mcp.CallToolRequest, in articleCreateIn) (*mcp.CallToolResult, error) {
 		article, err := d.Store.CreateArticle(ctx, agent.CreateArticleRequest{
 			Title: in.Title, Slug: in.Slug, Content: in.Content,
 		})
@@ -275,7 +310,7 @@ func Build(d Deps) *mcp.Server {
 		Content     *string `json:"content,omitempty"`
 		IsPublished *bool   `json:"isPublished,omitempty"`
 	}
-	addTool(server, "article_update", "Update an article (title, slug, content, published).", func(ctx context.Context, _ *mcp.CallToolRequest, in articleUpdateIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "article_update", "Update an article (title, slug, content, published).", func(ctx context.Context, _ *mcp.CallToolRequest, in articleUpdateIn) (*mcp.CallToolResult, error) {
 		article, err := d.Store.UpdateArticle(ctx, in.ID, agent.UpdateArticleRequest{
 			Title: in.Title, Content: in.Content, IsPublished: in.IsPublished,
 		})
@@ -283,25 +318,12 @@ func Build(d Deps) *mcp.Server {
 	})
 
 	// -- Comms --------------------------------------------------------------
-	type whatsappSendIn struct {
-		To      string `json:"to" jsonschema:"destination WhatsApp number"`
-		Message string `json:"message"`
-	}
-	addTool(server, "whatsapp_send", "Queue a WhatsApp progress message to a client.", func(ctx context.Context, _ *mcp.CallToolRequest, in whatsappSendIn) (*mcp.CallToolResult, error) {
-		if d.Notifier == nil {
-			return errResult("WhatsApp delivery is not configured"), nil
-		}
-		if err := d.Notifier.SendWhatsApp(ctx, in.To, in.Message); err != nil {
-			return errResult(err.Error()), nil
-		}
-		return jsonResult(map[string]any{"to": in.To, "accepted": true}, nil)
-	})
 	type emailSendIn struct {
 		To      string `json:"to"`
 		Subject string `json:"subject"`
 		HTML    string `json:"html" jsonschema:"HTML email body"`
 	}
-	addTool(server, "email_send", "Send a client email (progress reports, decisions). Non-money only.", func(ctx context.Context, _ *mcp.CallToolRequest, in emailSendIn) (*mcp.CallToolResult, error) {
+	addTool(d, server, "email_send", "Send a client email (progress reports, decisions). Non-money only.", func(ctx context.Context, _ *mcp.CallToolRequest, in emailSendIn) (*mcp.CallToolResult, error) {
 		if d.Notifier == nil {
 			return errResult("email delivery is not configured"), nil
 		}
@@ -314,19 +336,38 @@ func Build(d Deps) *mcp.Server {
 	return server
 }
 
-func addTool[In any](server *mcp.Server, name, desc string, handler func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, error)) {
+// auditDetail extracts a short, safe outcome string for the audit log:
+// never arguments, never result bodies (PII/secret surface).
+func auditDetail(res *mcp.CallToolResult, err error) string {
+	if err != nil {
+		return "error"
+	}
+	if res != nil && res.IsError {
+		return "tool_error"
+	}
+	return "ok"
+}
+
+func addTool[In any](d Deps, server *mcp.Server, name, desc string, handler func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, error)) {
 	required := agencyToolScopes[name]
 	if len(required) == 0 {
 		panic("mcpserver: tool has no scope policy: " + name)
 	}
-	mcp.AddTool(server, &mcp.Tool{Name: name, Description: desc},
+	hints, ok := toolHints[name]
+	if !ok {
+		panic("mcpserver: tool has no annotations: " + name)
+	}
+	mcp.AddTool(server, &mcp.Tool{Name: name, Description: desc, Annotations: &hints},
 		func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			actor, ok := agencyauth.ActorFrom(ctx)
 			if !ok || actor.Type != "agent" || !agencyauth.HasAgentToolScopes(actor.Scopes, required) {
 				return errResult("forbidden: api key missing tool scope " + strings.Join(required, ", ")), nil, nil
 			}
-			res, err := handler(ctx, req, in)
-			return res, nil, err
+			res, herr := handler(ctx, req, in)
+			if d.Audit != nil {
+				d.Audit(ctx, actor.APIKeyID, name, herr == nil && res != nil && !res.IsError, auditDetail(res, herr))
+			}
+			return res, nil, herr
 		})
 }
 

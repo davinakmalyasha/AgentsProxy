@@ -287,7 +287,7 @@ func NewRouter(d Deps) http.Handler {
 		AllowOrigins:       d.Cfg.AllowOrigins,
 		Origins:            d.Origins,
 		TrustedProxyMode:   d.Cfg.TrustedProxyMode,
-		AgencyWhatsapp:     d.Cfg.AgencyWhatsapp,
+
 		GoogleClientID:     d.Cfg.GoogleClientID,
 		ResendKey:          d.Cfg.ResendAPIKey,
 		ResendFrom:         d.Cfg.EmailFrom,

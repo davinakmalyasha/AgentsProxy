@@ -20,9 +20,9 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 )
 
-// Notifier delivers an outbound WhatsApp message.
+// Notifier delivers outbound email (the agency's only automated channel).
 type Notifier interface {
-	SendWhatsApp(ctx context.Context, to, message string) error
+	SendEmail(ctx context.Context, to, subject, html string) error
 }
 
 // Handler serves the agent API.
@@ -68,9 +68,9 @@ func (h *Handler) RegisterRoutes(r chi.Router) {
 	r.Patch("/articles/{id}", h.updateArticle)
 }
 
-// WhatsAppSend is mounted separately with an explicit comms:send guard.
-func (h *Handler) WhatsAppSend(w http.ResponseWriter, r *http.Request) {
-	h.whatsappSend(w, r)
+// EmailSend is mounted separately with an explicit comms:send guard.
+func (h *Handler) EmailSend(w http.ResponseWriter, r *http.Request) {
+	h.emailSend(w, r)
 }
 
 func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
@@ -413,30 +413,30 @@ func (h *Handler) updateArticle(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
-// WhatsApp
+// Email (comms)
 // ---------------------------------------------------------------------------
 
-func (h *Handler) whatsappSend(w http.ResponseWriter, r *http.Request) {
-	var req WhatsAppSendRequest
+func (h *Handler) emailSend(w http.ResponseWriter, r *http.Request) {
+	var req EmailSendRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if strings.TrimSpace(req.To) == "" || strings.TrimSpace(req.Message) == "" {
-		response.ValidationError(w, "to and message are required", map[string]string{
-			"to": "required", "message": "required",
+	if strings.TrimSpace(req.To) == "" || strings.TrimSpace(req.Subject) == "" || strings.TrimSpace(req.HTML) == "" {
+		response.ValidationError(w, "to, subject and html are required", map[string]string{
+			"to": "required", "subject": "required", "html": "required",
 		})
 		return
 	}
 	if h.notifier == nil {
-		response.Fail(w, http.StatusServiceUnavailable, "WhatsApp delivery is not configured", "NOT_CONFIGURED")
+		response.Fail(w, http.StatusServiceUnavailable, "Email delivery is not configured", "NOT_CONFIGURED")
 		return
 	}
-	if err := h.notifier.SendWhatsApp(r.Context(), req.To, req.Message); err != nil {
-		h.logger.ErrorContext(r.Context(), "whatsapp send failed", "error", err, "to", maskRecipient(req.To))
-		response.Fail(w, http.StatusBadGateway, "WhatsApp delivery failed", "DELIVERY_FAILED")
+	if err := h.notifier.SendEmail(r.Context(), req.To, req.Subject, req.HTML); err != nil {
+		h.logger.ErrorContext(r.Context(), "email send failed", "error", err, "to", maskRecipient(req.To))
+		response.Fail(w, http.StatusBadGateway, "Email delivery failed", "DELIVERY_FAILED")
 		return
 	}
-	response.OK(w, map[string]any{"to": req.To, "accepted": true}, "WhatsApp message accepted")
+	response.OK(w, map[string]any{"to": req.To, "accepted": true}, "Email accepted")
 }
 
 // ---------------------------------------------------------------------------

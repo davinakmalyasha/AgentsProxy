@@ -141,9 +141,12 @@ async function sendPush(
   }
 }
 
+// Notification title: prefer a per-deployment env brand
+// (PUSH_TITLE), otherwise a generic title — never another tenant's name.
 function reminderPayload(text: string): Uint8Array<ArrayBuffer> {
+  const title = Deno.env.get("PUSH_TITLE")?.trim() || "Reminder";
   return new TextEncoder().encode(
-    JSON.stringify({ title: "Centrum Badminton", body: `⏰ Reminder: ${text}`, url: "/app" }),
+    JSON.stringify({ title, body: `⏰ Reminder: ${text}`, url: "/app" }),
   );
 }
 

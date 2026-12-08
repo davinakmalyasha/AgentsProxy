@@ -54,6 +54,12 @@ type Tool struct {
 	// it should not be, so TestMutatingToolsAreExplicitlyClassified fails
 	// the build if a tool is added to that list without the flag.
 	Mutating bool
+	// Roles optionally overrides the platform role tiers for this tool:
+	// role -> allowed. Missing roles fall back to AllowedToolsFor (the
+	// platform defaults, currently Centrum-shaped). Projects with
+	// differently-named tools set this instead of editing core. Owner
+	// always sees every tool regardless.
+	Roles map[string]bool
 }
 
 // Constructor builds one tool against a pool. Registered by name; called
@@ -160,6 +166,16 @@ func NewToolSetFor(pool *pgxpool.Pool, tenant, role string) *ToolSet {
 		}
 		if role == "owner" {
 			ts.tools[t.Name] = t
+			continue
+		}
+		// Per-tool role override (set by the registering project) wins
+		// over the platform defaults below — this is how a second
+		// client's differently-named tools get staff/anon access
+		// without editing core.
+		if allowed, ok := t.Roles[role]; ok {
+			if allowed {
+				ts.tools[t.Name] = t
+			}
 			continue
 		}
 		if AllowedToolsFor(role)[t.Name] {

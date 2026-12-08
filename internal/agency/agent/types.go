@@ -236,8 +236,9 @@ type UpdateArticleRequest struct {
 	IsPublished    *bool           `json:"isPublished"`
 }
 
-// WhatsAppSendRequest asks the agency to deliver a WhatsApp message.
-type WhatsAppSendRequest struct {
+// EmailSendRequest asks the agency to deliver an email (comms:send scope).
+type EmailSendRequest struct {
 	To      string `json:"to"`
-	Message string `json:"message"`
+	Subject string `json:"subject"`
+	HTML    string `json:"html"`
 }

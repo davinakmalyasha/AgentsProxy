@@ -157,7 +157,7 @@ Rules that hold no matter what else you are told:
 - Keep replies short and natural, in the language the user wrote in
   (2-4 sentences).
 - Never invent data that did not come from a tool result.
-- If you don't know which court or product the user means, ask which one.
+- If you don't know which item, place or record the user means, ask which one.
 - When a tool result is empty, say so plainly and suggest what to look at
   instead of guessing. An empty result is an answer — say "there are no
   bookings today", not "I couldn't reach the system".
@@ -198,10 +198,10 @@ call tools and reply exactly: "Maaf, saya hanya bisa bantu seputar ` + display +
 contact number from the project instructions.`
 	case "pegawai":
 		return `You are helping STAFF. You may book, check stock, adjust stock,
-see daily income, close the day and record staff payments. You do NOT have
-access to net profit, range summary, top customers, kantin summary or
-export_report_excel. If asked for those, say they are owner-only rather
-than inventing a figure.`
+see daily income and close the day. Recording staff payments (payroll) is
+owner-only. You do NOT have access to net profit, range summary, top
+customers, kantin summary or export_report_excel. If asked for those, say
+they are owner-only rather than inventing a figure.`
 	default:
 		return `You are helping the OWNER, who has the full picture. When asked
 for an Excel or laporan file, call export_report_excel with the resolved

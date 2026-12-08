@@ -12,9 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Notifier delivers outbound messages.
+// Notifier delivers outbound email (the agency's only automated channel).
 type Notifier interface {
-	SendWhatsApp(ctx context.Context, to, message string) error
 	SendEmail(ctx context.Context, to, subject, html string) error
 }
 
@@ -29,21 +28,11 @@ type Worker struct {
 	pool     *pgxpool.Pool
 	notify   Notifier
 	telegram Telegram
-	agencyWA string
-	backup   BackupConfig
-}
-
-// BackupConfig gates the midnight database dump.
-type BackupConfig struct {
-	Enabled       bool
-	Dir           string
-	RetentionDays int
-	DatabaseURL   string
 }
 
 // New builds a Worker.
-func New(logger *slog.Logger, pool *pgxpool.Pool, notify Notifier, telegram Telegram, agencyWA string, backup BackupConfig) *Worker {
-	return &Worker{logger: logger, pool: pool, notify: notify, telegram: telegram, agencyWA: agencyWA, backup: backup}
+func New(logger *slog.Logger, pool *pgxpool.Pool, notify Notifier, telegram Telegram) *Worker {
+	return &Worker{logger: logger, pool: pool, notify: notify, telegram: telegram}
 }
 
 // Run starts all schedules and blocks until ctx is cancelled.
