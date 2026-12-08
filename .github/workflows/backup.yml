@@ -102,7 +102,7 @@ jobs:
 
       - name: Configure AWS via GitHub OIDC
         if: steps.encrypt.outputs.mode == 's3'
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.BACKUP_AWS_ROLE_ARN }}
           aws-region: ${{ vars.BACKUP_AWS_REGION }}
@@ -188,7 +188,7 @@ jobs:
 
       - name: Configure AWS via GitHub OIDC
         if: needs.dump.outputs.mode == 's3'
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.BACKUP_AWS_ROLE_ARN }}
           aws-region: ${{ vars.BACKUP_AWS_REGION }}
