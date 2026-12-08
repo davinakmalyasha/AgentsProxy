@@ -34,6 +34,11 @@ import (
 	"google.golang.org/genai"
 )
 
+// maxRecentEvents caps how much transcript a turn loads and sends to
+// the model (see Get). Tuned against observed turn shapes: ~15-25 recent
+// turns of context, half the previous 200-event worst case.
+const maxRecentEvents = 120
+
 // pgxSessionService implements session.Service directly on pgx.
 type pgxSessionService struct {
 	pool *pgxpool.Pool
@@ -690,11 +695,14 @@ func (s *pgxSessionService) Get(ctx context.Context, req *session.GetRequest) (*
 		q += ` ORDER BY "timestamp" DESC, id DESC`
 		// Bound the transcript sent to the model on every turn. A long-lived
 		// session must not resend an unbounded history against the shared
-		// provider key. 200 events is comfortably larger than a normal
-		// support conversation and still bounds prompt cost.
+		// provider key. 120 events ≈ the last 15-25 turns (a tool turn is
+		// ~4-6 events; a plain exchange is 2) — comfortably beyond any
+		// "yang tadi" reference in an ops chat, at roughly half the worst-
+		// case prompt cost of the previous 200. Older facts remain
+		// retrievable through the lookup tools.
 		limit := req.NumRecentEvents
-		if limit <= 0 || limit > 200 {
-			limit = 200
+		if limit <= 0 || limit > maxRecentEvents {
+			limit = maxRecentEvents
 		}
 		q += fmt.Sprintf(` LIMIT %d`, limit)
 
