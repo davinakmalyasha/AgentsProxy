@@ -548,10 +548,10 @@ func (s *Store) ResetPasswordByToken(ctx context.Context, tokenHash, newHash str
 	}
 	defer tx.Rollback(ctx)
 	var (
-		id       int64
-		userID   int64
-		expiry   time.Time
-		usedAt   pgtype.Timestamptz
+		id     int64
+		userID int64
+		expiry time.Time
+		usedAt pgtype.Timestamptz
 	)
 	err = tx.QueryRow(ctx, `SELECT id, user_id, expires_at, used_at FROM password_resets
 		WHERE token_hash = $1 FOR UPDATE`, tokenHash,
