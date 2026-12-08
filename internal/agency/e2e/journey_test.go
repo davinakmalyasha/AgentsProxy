@@ -520,7 +520,7 @@ func TestTwoSidedJourney(t *testing.T) {
 		rec2 := j.do(http.MethodPost, "/auth/password/forgot", map[string]any{"email": "nobody-" + uniq + "@example.com"}, nil, nil)
 		j.mustStatus(rec2, http.StatusOK, "password forgot unknown")
 		// Reset with the known token.
-		const newPassword = "NewJourneyPass9"
+		newPassword := "NewJourneyPass" + uniq[len(uniq)-1:]
 		rec3 := j.do(http.MethodPost, "/auth/password/reset",
 			map[string]any{"token": knownReset, "newPassword": newPassword}, nil, nil)
 		j.mustStatus(rec3, http.StatusOK, "password reset")
