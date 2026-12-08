@@ -107,8 +107,8 @@ func (h *Handler) RegisterRoutes(r chi.Router, loginLimiter *ratelimit.RateLimit
 // config is the public auth capabilities probe used by the login UI.
 func (h *Handler) config(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, map[string]any{
-		"googleEnabled":       h.googleClientID != "",
-		"signupEnabled":       h.signupAvailable(),
+		"googleEnabled":        h.googleClientID != "",
+		"signupEnabled":        h.signupAvailable(),
 		"passwordResetEnabled": h.passwordResetAvailable(),
 	}, "Auth config retrieved")
 }
