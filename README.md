@@ -18,7 +18,7 @@ Docs: `README.md` (this file = what it is) · `ARCHITECTURE.md` (how it works) �
 The client plane intentionally has one live tenant: `centrum` (Centrum
 Badminton, vertical `sports`). The paused `dfd-agency` row in `clients` is
 not a customer tenant; it exists only so its `frontend_origins` entry can
-authorize CORS for the live DFD Agency site. See `RUNBOOK.md` §8a for the
+authorize CORS for the live DFD Agency site. See `RUNBOOK.md` §8c for the
 prune script and tenant hygiene.
 
 New projects are not shared vertical code: each one gets

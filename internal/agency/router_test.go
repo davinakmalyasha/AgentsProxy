@@ -59,10 +59,10 @@ func TestRouter_ChiRoutesRegistered(t *testing.T) {
 		"POST /client/requests",
 		"PATCH /client/admin/requests/{id}",
 		"GET /agent/leads",
-		"POST /agent/whatsapp/send",
+		"POST /agent/email/send",
 		"POST /upload",
-		"GET /whatsapp/status",
-		"POST /ai/generate-copy",
+		"POST /auth/password/forgot",
+		"POST /auth/password/reset",
 	} {
 		found := false
 		for _, p := range paths {

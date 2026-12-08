@@ -495,6 +495,90 @@ func (s *Store) ChangePassword(ctx context.Context, userID int64, currentPasswor
 	return version, nil
 }
 
+// PasswordResetTTL is the emailed reset-link lifetime.
+const PasswordResetTTL = 30 * time.Minute
+
+// HashResetToken hashes a plaintext reset token for storage.
+func HashResetToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// CreatePasswordReset invalidates older unused resets for the user and
+// stores a new token hash. Returns false when no active password-login
+// account exists for the email (the caller answers identically either
+// way — no account enumeration).
+func (s *Store) CreatePasswordReset(ctx context.Context, email, tokenHash string, ttl time.Duration) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var userID int64
+	err = tx.QueryRow(ctx, `SELECT id FROM users
+		WHERE email = $1 AND deleted_at IS NULL AND password_login_enabled`, NormalizeEmail(email),
+	).Scan(&userID)
+	if err == pgx.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE password_resets SET used_at = now()
+		WHERE user_id = $1 AND used_at IS NULL`, userID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO password_resets (user_id, token_hash, expires_at)
+		VALUES ($1, $2, now() + ($3::text)::interval)`, userID, tokenHash, ttl.String()); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ResetPasswordByToken consumes a reset token and sets the new password in
+// one transaction, bumping token_version so every existing session dies.
+// Returns false for unknown/expired/used tokens.
+func (s *Store) ResetPasswordByToken(ctx context.Context, tokenHash, newHash string) (int64, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback(ctx)
+	var (
+		id     int64
+		userID int64
+		expiry time.Time
+		usedAt pgtype.Timestamptz
+	)
+	err = tx.QueryRow(ctx, `SELECT id, user_id, expires_at, used_at FROM password_resets
+		WHERE token_hash = $1 FOR UPDATE`, tokenHash,
+	).Scan(&id, &userID, &expiry, &usedAt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	if usedAt.Valid || time.Now().After(expiry) {
+		return 0, false, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE users SET password_hash = $1,
+		password_login_enabled = true, token_version = token_version + 1
+		WHERE id = $2 AND deleted_at IS NULL`, newHash, userID); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE password_resets SET used_at = now() WHERE id = $1`, id); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, err
+	}
+	return userID, true, nil
+}
+
 // TokenVersion returns the current session version for re-issue.
 func (s *Store) TokenVersion(ctx context.Context, userID int64) (int, error) {
 	var v int

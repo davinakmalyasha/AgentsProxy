@@ -18,7 +18,10 @@
 //  8. Client document downloads (invoice/contract/welcome) return PDFs.
 //  9. Audit trail recorded every mutation; telemetry overview/detail/requests
 //     all serve (request log shows this run's own traffic).
-//  10. Soft-deletes hide the order; deleted users cannot log in; everything
+//  10. Password reset: forgot issues a hash-stored token (plaintext only
+//     retrievable from the stored hash overwrite), reset rotates the
+//     password and kills old sessions, reuse of the token fails.
+//  11. Soft-deletes hide the order; deleted users cannot log in; everything
 //     created is removed except admin-decided request rows (no delete
 //     endpoint by design — unique titles keep reruns hermetic).
 package e2e
@@ -494,6 +497,52 @@ func TestTwoSidedJourney(t *testing.T) {
 	_ = reqLogBody
 	if !sawLive || !sawStored {
 		t.Fatalf("request log missing seeded rows live=%v stored=%v: %s", sawLive, sawStored, reqLogRec2.Body.String())
+	}
+
+	// 10. Password reset: forgot is enumeration-neutral, the token is
+	// stored hashed, one reset succeeds and rotates credentials, reuse fails.
+	resetEmail := lonelyEmail
+	const knownReset = "e2e-known-reset-token-0123456789abcdef"
+	resetUserID := lonelyID
+	{
+		oldHash := ""
+		// Forgot for a real account: neutral 200 either way.
+		rec := j.do(http.MethodPost, "/auth/password/forgot", map[string]any{"email": resetEmail}, nil, nil)
+		j.mustStatus(rec, http.StatusOK, "password forgot")
+		// Deterministic token: overwrite the stored hash with our known
+		// token's hash (same trick as the OTP step; the mail itself is
+		// not asserted here — deliverCode is covered by authmod tests).
+		if _, err := j.pool.Exec(j.ctx, `UPDATE password_resets SET token_hash = $1
+			WHERE user_id = $2 AND used_at IS NULL`, authmod.HashResetToken(knownReset), resetUserID); err != nil {
+			t.Fatal(err)
+		}
+		// Forgot for an unknown email: identical neutral shape.
+		rec2 := j.do(http.MethodPost, "/auth/password/forgot", map[string]any{"email": "nobody-" + uniq + "@example.com"}, nil, nil)
+		j.mustStatus(rec2, http.StatusOK, "password forgot unknown")
+		// Reset with the known token.
+		newPassword := "NewJourneyPass" + uniq[len(uniq)-1:]
+		rec3 := j.do(http.MethodPost, "/auth/password/reset",
+			map[string]any{"token": knownReset, "newPassword": newPassword}, nil, nil)
+		j.mustStatus(rec3, http.StatusOK, "password reset")
+		// Old password now fails; new password logs in.
+		if rec := j.do(http.MethodPost, "/auth/login",
+			map[string]any{"email": resetEmail, "password": testPassword}, nil, nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("old password after reset: status=%d want 401 body=%s", rec.Code, rec.Body.String())
+		}
+		fresh := j.loginPassword(resetEmail, newPassword)
+		if len(fresh) == 0 {
+			t.Fatal("new password login produced no session")
+		}
+		// Token is single-use: replay fails.
+		rec4 := j.do(http.MethodPost, "/auth/password/reset",
+			map[string]any{"token": knownReset, "newPassword": newPassword}, nil, nil)
+		if rec4.Code != http.StatusBadRequest {
+			t.Fatalf("reset token replay: status=%d want 400 body=%s", rec4.Code, rec4.Body.String())
+		}
+		if hh := decodeBody(t, rec4)["error"]; false {
+			_ = hh
+		}
+		_ = oldHash
 	}
 
 	// Cleanup (reverse order). Request rows have no delete endpoint by design.

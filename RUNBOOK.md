@@ -153,9 +153,9 @@ git push origin main
 # 3. Wait for CI to pass; the deploy workflow stages the build, smokes it,
 #    then promotes it. Vercel auto-deploy for main is disabled.
 #    For an immediate binary rollback, promote the last known-good
-#    production deployment (Vercel dashboard → Deployments → Promote, or):
-vercel ls agents-proxy
-vercel rollback <known-good-deployment-url> --yes
+#    production deployment via the Vercel REST API (the CLI 66.6.0
+#    scoped-token promote/rollback path is broken — see ops/RUNBOOK-vercel.md):
+vercel ls agents-proxy   # list deployments; promote via REST (see ops/RUNBOOK-vercel.md)
 ```
 
 Database migrations follow expand/contract. Rolling the binary back does not
@@ -180,7 +180,10 @@ checksum, decrypt with the offline identity, then pre-create the cluster roles:
 psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1 -f scripts/restore-roles.sql
 gunzip -c backups/db-backup.sql.gz \
   | psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1
+psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1 -f scripts/restore-grants.sql
 ```
+`restore-grants.sql` re-applies definer-role schema grants; without it the
+restored database boots but runtime roles cannot reach the definers.
 The dump already contains both migration ledgers; do not re-run `migrate
 apply` against a restored database. Verify as the runtime role:
 ```bash
@@ -351,6 +354,19 @@ Otherwise: **Edge Function** (DFD Supabase Edge Functions or a Hostinger serverl
 
 ## 8. Client Onboarding (DFD agent flow)
 
+**Order matters.** A project tenant is born folder-first: the
+`projects/<slug>/` folder and its schema must exist **before** the client
+row does — the admin API never creates DDL, and it returns 409 until the
+schema and ledger are complete. The curl shortcut below exists only for
+**platform tenants** (shared `public` schema, no folder); for a real
+project tenant follow the ordered steps first.
+
+### 8a. Platform tenant (DB row only — quick, limited)
+
+No code, no folder, no rebuild. Shared `public` schema + generic feature
+set only; **no staff login** (no project auth provider) and a minimal
+agent. Good for a records-only integration, not a full client site.
+
 ```bash
 ADMIN="Authorization: Bearer $ADMIN_API_KEY"
 
@@ -368,6 +384,10 @@ curl -s -X POST https://<host>/v1/admin/clients \
 #    NEXT_PUBLIC_AGENTS_PROXY_URL=https://<host>
 #    NEXT_PUBLIC_AGENTS_PROXY_TOKEN=<token from step 1>
 #    NEXT_PUBLIC_AGENTS_PROXY_TENANT=warung-sari
+#    NOTE: the client token grants full business-data writes for the
+#    tenant (see ARCHITECTURE §security model). NEXT_PUBLIC_ means it is
+#    public by design — scope sensitive deployments accordingly and
+#    rotate on any suspected leak.
 
 # 3. Verify (new projects use the project-scoped prefix)
 curl -s https://<host>/v1/p/warung-sari/records -H "X-Client-Token: <token>"
@@ -379,18 +399,45 @@ curl -X PATCH https://<host>/v1/admin/clients/<id> \
   -d '{"status":"paused"}'
 ```
 
-A project tenant is born in this order. The folder and its schema must exist
-before the client row does; the admin API never creates DDL.
+### 8b. Project tenant (real custom client — ordered)
+
+1. **Code + folder:** create `projects/<slug>/project.json`,
+   `migrations/*.sql` (must include `tenant_records` with RLS),
+   `backend/<feature>/` packages, optional `backend/auth/` provider, and
+   `agent/tools/*.go`. Run `go generate ./...` (regenerates
+   `internal/projectsgen`), rebuild, and deploy — manifests are
+   compile-time embedded, so even a persona wording change needs a deploy.
+2. **Migrate before the client row exists:** production uses the gated
+   `db-migrate` workflow; local/staging may use
+   `go run ./cmd/migrate apply` (`--migrate` on provision is refused under
+   `ENV=production`).
+3. **Provision the row + first owner** (prints token/password once,
+   pauses the tenant if owner seeding fails):
 
 ```bash
-# 1. Add projects/<slug>/project.json and migrations/, deploy the build.
-# 2. Apply the migrations as a deploy step. Production uses the db-migrate
-#    workflow; local/staging may use the guarded CLI:
-go run ./cmd/migrate apply        # local/staging only
+export AGENTS_PROXY_URL=https://<host>
+export ADMIN_API_KEY=...                    # from the password manager
 
-# 3. One audited command: validate, create the client, seed the first owner.
-#    It does not apply DDL by default; pass --migrate only for a local or
-#    staging database that has not been migrated yet.
+go run ./cmd/provision --slug <slug> --name "<Name>" \
+  --owner-email owner@<client>.example --generate-owner-password
+```
+
+4. **Register the frontend origin for CORS** — origins are rows, created
+   with the client or via `POST /v1/admin/origins`. Without the row the
+   browser cannot call the API from the new domain.
+5. **Frontend:** separate Vercel project (template repo per
+   `projects/README.md`), env `NEXT_PUBLIC_AGENTS_PROXY_URL/TOKEN/TENANT`,
+   custom domain + DNS, then verify
+   `GET /v1/p/<slug>/records` → 200 empty.
+6. **Handover security checklist:** owner MFA enrollment
+   (`REQUIRE_OWNER_MFA` after enrollment), token rotation path, report
+   bucket env (`SUPABASE_URL`/`SUPABASE_STORAGE_KEY` for Excel exports),
+   VAPID keys if push reminders are wanted, and a tested suspend path
+   (`PATCH status=paused`).
+
+Worked example (step 3, local/staging DDL via the guarded CLI):
+
+```bash
 export AGENTS_PROXY_URL=https://<host>
 export ADMIN_API_KEY=...                    # from the password manager
 
@@ -442,7 +489,7 @@ on `/v1/p/centrum/...`, and the old `/v1/sports/...` alias is gone.
 
 ---
 
-## 8a. Tenant hygiene
+## 8c. Tenant hygiene
 
 Production is intentionally single-tenant for the client plane: `centrum`.
 The paused `dfd-agency` row is retained only because its `frontend_origins`
@@ -721,9 +768,10 @@ in production.
 
 `backup.yml` runs every 2 hours at two offsets, dumps through
 `ops/backup.sh`, and restores the dump into a scratch `postgres:17` in the
-same workflow. The uploaded artifact is retained for 7 days and is not a
-long-term backup; encrypt and move production dumps to offsite storage
-(age/KMS) before relying on them for recovery.
+same workflow. Retention depends on storage mode: with the S3 bucket
+configured, dumps are age-encrypted offsite (7-day retention); in
+artifact-only fallback mode the encrypted GitHub artifact is retained
+90 days and is not a long-term backup. See `ops/BACKUP.md` for both modes.
 
 * **RPO:** up to 2 hours when the scheduler runs; GitHub's scheduler is
   best-effort and can be delayed or skipped. The free Supabase plan has no
@@ -784,7 +832,7 @@ Honesty rules enforced in code:
 `slo-burn.yml` checks the endpoint hourly and opens/updates the
 `[slo-alert]` issue on a breach. It requires the production admin key as the
 `ADMIN_API_KEY` secret in the `production` GitHub Environment; without it the
-job exits 0 with a notice and only manual reads work.
+job FAILS (a silently-green SLO check is worse than none).
 
 Every response carries `X-Instance-Id` (process-boot identity) and
 `Server-Timing: app;dur=<ms>` (application time to first response byte).

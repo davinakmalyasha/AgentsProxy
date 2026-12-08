@@ -6,8 +6,8 @@
 # ignored: a low-volume tenant must never produce a fabricated alert.
 #
 # Requires the production admin key as a repository secret named ADMIN_API_KEY.
-# Without it the job exits 0 with a notice — the SLO endpoint is still live and
-# can be read manually, but no automated alert runs.
+# Without it the job FAILS LOUDLY: a silently-green SLO check is worse than
+# none, because it looks like coverage that does not exist.
 name: slo-burn
 
 on:
@@ -41,9 +41,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${ADMIN_API_KEY:-}" ]; then
-            echo "::warning::ADMIN_API_KEY secret is not set; automated SLO burn check has no coverage (endpoint still readable manually)"
-            echo "skip=1" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::ADMIN_API_KEY secret is not set — SLO burn check has NO coverage. Set the production-environment secret (see RUNBOOK §9)."
+            exit 1
           fi
           curl -fsS --max-time 30 \
             -H "Authorization: Bearer $ADMIN_API_KEY" \
@@ -70,7 +69,7 @@ jobs:
           PY
 
       - name: open or update the SLO alert issue
-        if: failure() && steps.report.outputs.skip != '1'
+        if: failure() && steps.report.outcome == 'failure' && steps.report.outputs.skip != '1'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27"
+          go-version: "1.27.4"
           cache: true
       - name: contract smoke (3 attempts, 20s apart)
         # Retries are load-bearing: a single sample can catch a cold start
@@ -47,6 +47,7 @@ jobs:
     env:
       CENTRUM_URL: https://centrumbadminton.web.id
       DFD_URL: https://dfdagency.vercel.app
+      BACKEND_URL: https://agents-proxy-nine.vercel.app
     steps:
       - name: probe frontend + API contracts (3 attempts, 20s apart)
         # The Oct 2026 outage was a CORS break that health-only checks
@@ -77,6 +78,7 @@ jobs:
           probe "centrum health" "$CENTRUM_URL/api/health" '"configured":true'
           probe "centrum availability" "$CENTRUM_URL/api/availability?date=$(date -u +%F)" '"facilities"'
           probe "dfd catalog" "$DFD_URL/id" ""
+          probe "dfd packages API" "$BACKEND_URL/api/v1/packages" 'Landing Page'
 
   backup-freshness:
     runs-on: ubuntu-latest

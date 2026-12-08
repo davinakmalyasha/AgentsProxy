@@ -167,15 +167,18 @@ type Config struct {
 	AgencyFrontend  string
 	// PublicAPIHost is the canonical host used for direct-origin HTTPS
 	// redirects. It must be configured explicitly in production.
-	PublicAPIHost  string
-	AgencyWhatsapp string
+	PublicAPIHost string
 	// Google OAuth client ID (aud) for agency "Continue with Google".
 	// Empty disables POST /api/v1/auth/google (503).
 	GoogleClientID string
-	// Resend email for the superadmin OTP step. Empty keeps SendEmail
-	// log-only (dev); the OTP step fails closed in production.
+	// Resend email is the agency's only automated channel (OTP, password
+	// reset, portal events). Empty fails closed outside development.
 	ResendAPIKey string
 	EmailFrom    string
+	// Telegram agency alerts (worker jobs). Empty disables posting;
+	// failures are logged honestly.
+	TelegramBotToken string
+	TelegramChatID   string
 	// SignupEnabled gates self-service CLIENT registration. It defaults
 	// to true in development and false in production: production must not
 	// accept signups until EMAIL_FROM is on a Resend-verified domain (the
@@ -224,10 +227,11 @@ func Load() (*Config, error) {
 		AgencyJWTSecret:     os.Getenv("JWT_SECRET"),
 		AgencyFrontend:      frontendURL(env, frontendDefault),
 		PublicAPIHost:       strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
-		AgencyWhatsapp:      os.Getenv("AGENCY_WHATSAPP"),
 		GoogleClientID:      strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
 		ResendAPIKey:        os.Getenv("RESEND_API_KEY"),
 		EmailFrom:           getenv("EMAIL_FROM", "DFD Agency <hello@dfdagency.com>"),
+		TelegramBotToken:    strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		TelegramChatID:      strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
 		VAPIDPublicKey:      os.Getenv("VAPID_PUBLIC_KEY"),
 		VAPIDPrivateKey:     os.Getenv("VAPID_PRIVATE_KEY"),
 		VAPIDSubject:        getenv("VAPID_SUBJECT", "mailto:admin@localhost"),

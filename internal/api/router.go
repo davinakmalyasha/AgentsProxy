@@ -276,18 +276,18 @@ func NewRouter(d Deps) http.Handler {
 	// JWT_SECRET enables it; empty disables (503) so proxy-only deploys
 	// keep booting unchanged.
 	agencyDeps := agency.Deps{
-		Pool:               agencyPool,
-		Redis:              d.Redis,
-		Logger:             nil, // agency falls back to slog.Default (JSON, redacting)
-		Env:                d.Cfg.Env,
-		JWTSecret:          d.Cfg.AgencyJWTSecret,
-		JWTTTL:             d.Cfg.AgencyJWTTTL,
-		SecureCookie:       d.Cfg.SecureCookies(),
-		FrontendURL:        d.Cfg.AgencyFrontend,
-		AllowOrigins:       d.Cfg.AllowOrigins,
-		Origins:            d.Origins,
-		TrustedProxyMode:   d.Cfg.TrustedProxyMode,
-		AgencyWhatsapp:     d.Cfg.AgencyWhatsapp,
+		Pool:             agencyPool,
+		Redis:            d.Redis,
+		Logger:           nil, // agency falls back to slog.Default (JSON, redacting)
+		Env:              d.Cfg.Env,
+		JWTSecret:        d.Cfg.AgencyJWTSecret,
+		JWTTTL:           d.Cfg.AgencyJWTTTL,
+		SecureCookie:     d.Cfg.SecureCookies(),
+		FrontendURL:      d.Cfg.AgencyFrontend,
+		AllowOrigins:     d.Cfg.AllowOrigins,
+		Origins:          d.Origins,
+		TrustedProxyMode: d.Cfg.TrustedProxyMode,
+
 		GoogleClientID:     d.Cfg.GoogleClientID,
 		ResendKey:          d.Cfg.ResendAPIKey,
 		ResendFrom:         d.Cfg.EmailFrom,

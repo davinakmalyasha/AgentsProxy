@@ -2,3 +2,11 @@
 # hardening commit. The value was a fake LLM key, never a live credential;
 # it is replaced with low-entropy test data in the current tree.
 db8a2d9fabbd4fb2ddac8fea021af07d10a6df7b:internal/config/config_test.go:generic-api-key:287
+
+# Test-only false positive: the agency journey reset password literal in
+# internal/agency/e2e/journey_test.go. It is a throwaway credential for a
+# disposable test DB (the whole journey runs against fresh local
+# databases), never a live secret. The literal was replaced with a
+# run-derived value in the follow-up commit; the fingerprint pins the
+# introducing commit's line only.
+bb0aa1597c3c175f44a40136af634fd2535148cf:internal/agency/e2e/journey_test.go:generic-api-key:523

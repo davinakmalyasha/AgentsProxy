@@ -7,6 +7,8 @@
 package agency
 
 import (
+	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"time"
@@ -32,8 +34,8 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 )
 
-// Notifier is the agency outbound transport (log-backed unless a provider
-// adapter replaces it, mirroring the DFD design).
+// Notifier is the agency outbound transport (email via Resend; fails
+// closed when unconfigured).
 type Notifier = notify.Service
 
 // Deps wires the agency plane. Pool is the agency_runtime pool: agency tables
@@ -54,12 +56,10 @@ type Deps struct {
 	Origins          *middleware.DBResolver
 	TrustedProxyMode string
 
-	AgencyWhatsapp string
-
 	// GoogleClientID enables POST /auth/google; empty disables it (503).
 	GoogleClientID string
-	// ResendKey/ResendFrom enable the superadmin OTP email. Empty keeps
-	// SendEmail log-only (dev); the OTP step fails closed in production.
+	// ResendKey/ResendFrom enable email delivery (OTP, password reset,
+	// portal events). Empty fails closed outside development.
 	ResendKey  string
 	ResendFrom string
 	// SignupEnabled gates self-service CLIENT registration.
@@ -88,7 +88,7 @@ func NewRouter(d Deps) chi.Router {
 	// Agency JSON handlers self-cap at 1 MiB; upload needs 6 MiB (5 MiB
 	// file + multipart framing).
 	r.Use(middleware.LimitJSONBody(6 << 20))
-	notifier := notify.New(logger, d.AgencyWhatsapp).WithResend(d.ResendKey, d.ResendFrom)
+	notifier := notify.New(logger).WithResend(d.ResendKey, d.ResendFrom)
 	docsStore := docs.NewStore(d.Pool)
 
 	// Public catalog reads. An optional session lets a signed-in
@@ -158,10 +158,10 @@ func NewRouter(d Deps) chi.Router {
 		agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
 		agentH.RegisterRoutes(r)
 		r.With(agencyauth.APIKeyAuth(d.Pool, "agent", "comms:send")).
-			Post("/whatsapp/send", http.HandlerFunc(agentH.WhatsAppSend))
+			Post("/email/send", http.HandlerFunc(agentH.EmailSend))
 	})
 
-	// Misc: upload, WhatsApp stubs, AI stub (SUPERADMIN).
+	// Misc: media upload (SUPERADMIN/content).
 	misc.NewHandler(logger, misc.Config{
 		SupabaseURL:        d.SupabaseURL,
 		SupabaseServiceKey: d.SupabaseServiceKey,
@@ -178,12 +178,12 @@ func NewAgentRouter(d Deps) chi.Router {
 	logger := d.logger()
 	r.Use(ratelimit.NewRateLimiter(d.Redis, 120, time.Minute, "agent-global").Limit)
 	r.Use(middleware.LimitJSONBody(1 << 20))
-	notifier := notify.New(logger, d.AgencyWhatsapp).WithResend(d.ResendKey, d.ResendFrom)
+	notifier := notify.New(logger).WithResend(d.ResendKey, d.ResendFrom)
 	r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
 	agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
 	agentH.RegisterRoutes(r)
 	r.With(agencyauth.APIKeyAuth(d.Pool, "agent", "comms:send")).
-		Post("/whatsapp/send", http.HandlerFunc(agentH.WhatsAppSend))
+		Post("/email/send", http.HandlerFunc(agentH.EmailSend))
 	return r
 }
 
@@ -191,12 +191,24 @@ func NewAgentRouter(d Deps) chi.Router {
 // the caller, scope agent).
 func NewMCPHandler(d Deps) http.Handler {
 	logger := d.logger()
-	notifier := notify.New(logger, d.AgencyWhatsapp).WithResend(d.ResendKey, d.ResendFrom)
+	notifier := notify.New(logger).WithResend(d.ResendKey, d.ResendFrom)
+	audit := func(ctx context.Context, apiKeyID, tool string, ok bool, detail string) {
+		action := "mcp.tool_denied"
+		if ok {
+			action = "mcp.tool_ok"
+		}
+		details, _ := json.Marshal(map[string]string{"tool": tool, "outcome": detail})
+		if _, err := d.Pool.Exec(ctx, `INSERT INTO audit_logs (actor_type, actor_id, action, target, details)
+			VALUES ('AGENT', NULLIF($1,''), $2, $3, $4::jsonb)`, apiKeyID, action, tool, string(details)); err != nil {
+			logger.WarnContext(ctx, "mcp audit write failed", "error", err, "tool", tool)
+		}
+	}
 	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return mcpserver.Build(mcpserver.Deps{
 			Store:    agent.NewStore(d.Pool),
 			Logger:   logger,
 			Notifier: notifier,
+			Audit:    audit,
 		})
 	}, &mcp.StreamableHTTPOptions{
 		// Tools are request/response. Stateful sessions are retained in SDK

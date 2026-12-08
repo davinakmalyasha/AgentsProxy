@@ -418,7 +418,11 @@ func main() {
 	// FORCE RLS and app_runtime holds no table grant.
 	notifyQ := notify.New(pool)
 	if cfg.BackgroundTickers {
-		notifyQ.Start(notify.WaMeSender{})
+		// No automated WhatsApp/email sender is wired for the sports
+		// queue: NoopSender fails closed so jobs stay visible instead
+		// of being deleted as if delivered. Wire a real Sender here
+		// when a provider exists.
+		notifyQ.Start(notify.NoopSender{})
 	} else {
 		slog.Info("notify drain disabled; Supabase webhook + pg_cron own delivery")
 	}
@@ -466,9 +470,9 @@ func main() {
 	// every other background loop: long-lived hosts own it, serverless
 	// leaves it to pg_cron. Disabled entirely without JWT_SECRET.
 	if cfg.AgencyJWTSecret != "" && cfg.BackgroundTickers {
-		agencyNotify := agencynotify.New(slog.Default(), cfg.AgencyWhatsapp)
-		agencyTelegram := agencynotify.NewTelegram(slog.Default(), "", "")
-		agencyWorker := agencyworker.New(slog.Default(), agencyPool, agencyNotify, agencyTelegram, cfg.AgencyWhatsapp, agencyworker.BackupConfig{})
+		agencyNotify := agencynotify.New(slog.Default()).WithResend(cfg.ResendAPIKey, cfg.EmailFrom)
+		agencyTelegram := agencynotify.NewTelegram(slog.Default(), cfg.TelegramBotToken, cfg.TelegramChatID)
+		agencyWorker := agencyworker.New(slog.Default(), agencyPool, agencyNotify, agencyTelegram)
 		agencyCtx, agencyCancel := context.WithCancel(context.Background())
 		defer agencyCancel()
 		go agencyWorker.Run(agencyCtx)
