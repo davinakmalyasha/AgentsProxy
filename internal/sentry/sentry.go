@@ -10,6 +10,7 @@ package sentry
 import (
 	"context"
 	"log/slog"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -35,7 +36,15 @@ type Options struct {
 // process exit.
 func Init(o Options) {
 	if strings.TrimSpace(o.DSN) == "" {
-		slog.Info("sentry disabled (SENTRY_DSN empty)")
+		// Loud in hosted/production boots: stdout may be the only error
+		// record, and a silently-disabled Sentry is how panics vanish.
+		// Local development stays quiet.
+		env := strings.ToLower(strings.TrimSpace(os.Getenv("ENV")))
+		if env == "production" || env == "staging" || os.Getenv("VERCEL") != "" {
+			slog.Warn("sentry DISABLED (SENTRY_DSN empty) — errors/panics will only exist in ephemeral stdout", "env", env)
+		} else {
+			slog.Info("sentry disabled (SENTRY_DSN empty)")
+		}
 		return
 	}
 	env := o.Environment

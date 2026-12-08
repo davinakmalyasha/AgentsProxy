@@ -97,7 +97,7 @@ func Build(d Deps) *mcp.Server {
 	_ = logger
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "dfd-agency",
-		Version: "1.0.0",
+		Version: "1.1.0",
 	}, nil)
 
 	// -- Leads ------------------------------------------------------------
@@ -348,6 +348,50 @@ func auditDetail(res *mcp.CallToolResult, err error) string {
 	return "ok"
 }
 
+// toolOutputSchemas declares a lenient JSON Schema per tool. "Lenient"
+// means additionalProperties everywhere and only the stable identity
+// fields required — the schema documents the contract and lets hosts
+// validate shape without pinning every field the store may grow.
+// A tool with no entry panics at boot (same discipline as scopes/hints).
+var toolOutputSchemas = map[string]string{
+	"lead_list":        `{"type":"array","items":{"$ref":"#/$defs/lead"}}`,
+	"lead_get":         `{"$ref":"#/$defs/lead"}`,
+	"lead_update":      `{"$ref":"#/$defs/lead"}`,
+	"order_list":       `{"type":"array","items":{"$ref":"#/$defs/order"}}`,
+	"order_get":        `{"$ref":"#/$defs/order"}`,
+	"order_milestones": `{"type":"array","items":{"$ref":"#/$defs/milestone"}}`,
+	"milestone_create": `{"$ref":"#/$defs/milestone"}`,
+	"milestone_update": `{"$ref":"#/$defs/milestone"}`,
+	"note_create":      `{"$ref":"#/$defs/note"}`,
+	"note_update":      `{"$ref":"#/$defs/note"}`,
+	"activity_create":  `{"$ref":"#/$defs/activity"}`,
+	"request_list":     `{"type":"array","items":{"$ref":"#/$defs/request"}}`,
+	"request_get":      `{"$ref":"#/$defs/request"}`,
+	"request_update":   `{"$ref":"#/$defs/request"}`,
+	"project_list":     `{"type":"array","items":{"$ref":"#/$defs/project"}}`,
+	"project_get":      `{"$ref":"#/$defs/project"}`,
+	"project_update":   `{"$ref":"#/$defs/project"}`,
+	"article_list":     `{"type":"array","items":{"$ref":"#/$defs/article"}}`,
+	"article_create":   `{"$ref":"#/$defs/article"}`,
+	"article_update":   `{"$ref":"#/$defs/article"}`,
+	"email_send":       `{"type":"object","required":["to","accepted"],"properties":{"to":{"type":"string"},"accepted":{"type":"boolean"}},"additionalProperties":true}`,
+}
+
+// outputSchemaBundle wraps a per-tool schema with shared $defs so each
+// tool's OutputSchema is self-contained.
+const outputSchemaDefs = `"$defs":{"lead":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":true},"order":{"type":"object","required":["id"],"properties":{"id":{"type":"string"}},"additionalProperties":true},"milestone":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":true},"note":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":true},"activity":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":true},"request":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":true},"project":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":true},"article":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":true}}`
+
+func outputSchemaFor(name string) any {
+	schema := toolOutputSchemas[name]
+	if strings.HasPrefix(schema, `{"$ref"`) {
+		return json.RawMessage(`{"$ref":` + schema[len(`{"$ref":`):len(schema)-1] + `,` + outputSchemaDefs + `}`)
+	}
+	if strings.HasPrefix(schema, `{"type":"array"`) {
+		return json.RawMessage(schema[:len(schema)-1] + `,` + outputSchemaDefs + `}`)
+	}
+	return json.RawMessage(schema)
+}
+
 func addTool[In any](d Deps, server *mcp.Server, name, desc string, handler func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, error)) {
 	required := agencyToolScopes[name]
 	if len(required) == 0 {
@@ -357,7 +401,11 @@ func addTool[In any](d Deps, server *mcp.Server, name, desc string, handler func
 	if !ok {
 		panic("mcpserver: tool has no annotations: " + name)
 	}
-	mcp.AddTool(server, &mcp.Tool{Name: name, Description: desc, Annotations: &hints},
+	outSchema, ok := toolOutputSchemas[name]
+	if !ok || outSchema == "" {
+		panic("mcpserver: tool has no output schema: " + name)
+	}
+	mcp.AddTool(server, &mcp.Tool{Name: name, Description: desc, Annotations: &hints, OutputSchema: outputSchemaFor(name)},
 		func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			actor, ok := agencyauth.ActorFrom(ctx)
 			if !ok || actor.Type != "agent" || !agencyauth.HasAgentToolScopes(actor.Scopes, required) {
