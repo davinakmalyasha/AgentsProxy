@@ -53,7 +53,7 @@ Recommended keys:
 - **Comms key** — operator scopes + `comms:send`, used only by the
   component that sends client email.
 
-## Tools (v1.0.0)
+## Tools (v1.1.0)
 
 All tools are **non-money operations**: the MCP surface can manage leads,
 orders, milestones, notes, requests, portfolio projects and articles, and
@@ -90,6 +90,11 @@ Hints follow the MCP `ToolAnnotations` convention: `readOnlyHint`,
 (it reaches real mailboxes). Agent hosts should auto-approve readOnly
 tools and gate writes per their own policy — the server enforces scopes
 regardless.
+
+Every tool also declares an **output schema** (lenient: identity fields
+required, `additionalProperties: true`) so hosts can validate result
+shape. v1.1.0 added output schemas + call auditing; the tool list and
+scopes are unchanged from v1.0.0.
 
 Every authorized call is written to `audit_logs`
 (`mcp.tool_ok` / `mcp.tool_denied`, key id + tool + outcome; never

@@ -15,7 +15,18 @@ The public health response is liveness-only and cached for two seconds. Pool
 metrics and tenant counts are intentionally not exposed. If `db` or `redis` is
 `false`, see "Service Down" below.
 
-UptimeRobot should ping `GET /healthz` every 5 min and alert on 5xx.
+**External alerting (operator-owned, verify once after any deploy):**
+GitHub Actions is not a pager — smoke failures open issues that nobody may
+see for days. Set up both:
+1. **UptimeRobot** (free tier is enough): HTTP(S) monitor on
+   `GET https://agents-proxy-nine.vercel.app/healthz`, interval 5 min,
+   alert on non-200. Also ping `https://centrumbadminton.web.id/api/health`
+   if the Centrum cutover is complete.
+2. **GitHub environment secret** `ADMIN_API_KEY` in the `production`
+   Environment (Settings → Environments → production → Secrets). Without
+   it `slo-burn.yml` now *fails loudly* every hour by design — a red
+   slo-burn means "set the secret", not a traffic breach. Check the run
+   log to distinguish (missing-secret error vs `[slo-alert]` issue).
 
 ---
 
