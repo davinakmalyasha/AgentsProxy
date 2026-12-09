@@ -204,6 +204,12 @@ type Config struct {
 	// production/staging boot.
 	DFDRevalidateURL    string
 	DFDRevalidateSecret string
+	// TurnstileSecretKey is the Cloudflare Turnstile server secret for
+	// POST /leads (pairs with the frontend NEXT_PUBLIC_TURNSTILE_SITE_KEY).
+	// Empty disables Turnstile verification (dark) while the honeypot,
+	// min-time trap and lead idempotency stay active; staging/production
+	// boot warns when it is unset.
+	TurnstileSecretKey string
 }
 
 func Load() (*Config, error) {
@@ -257,6 +263,7 @@ func Load() (*Config, error) {
 		VAPIDSubject:        getenv("VAPID_SUBJECT", "mailto:admin@localhost"),
 		DFDRevalidateURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("DFD_REVALIDATE_URL")), "/"),
 		DFDRevalidateSecret: strings.TrimSpace(os.Getenv("DFD_REVALIDATE_SECRET")),
+		TurnstileSecretKey:  strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
 	}
 	// Numeric knobs are strict: a typo or a negative value is a boot
 	// error, never a silent fallback to a different limit. A silent
@@ -975,7 +982,7 @@ func splitCSV(s string) []string {
 // String redacts secrets for safe logging.
 func (c *Config) String() string {
 	return fmt.Sprintf(
-		"Config{port=%s env=%s db=%s platform=%s agency=%s auth=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm mcp_email_daily_cap=%d origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s public_api=%s dfd_revalidate_url=%s dfd_revalidate_token=%t}",
+		"Config{port=%s env=%s db=%s platform=%s agency=%s auth=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm mcp_email_daily_cap=%d origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s public_api=%s dfd_revalidate_url=%s dfd_revalidate_token=%t turnstile=%t}",
 		c.Port, c.Env, redactDSN(c.DatabaseURL), redactDSN(c.PlatformDatabaseURL), redactDSN(c.AgencyDatabaseURL), redactDSN(c.AuthDatabaseURL), redactDSN(c.DatabaseAdminURL), redactDSN(c.RedisURL), redactDSN(c.LLMBaseURL), c.LLMModel,
 		redact(c.AdminAPIKey), c.MFAEncryptionKey != "", c.RequireOwnerMFA,
 		redact(c.ReportWorkerToken), c.MaxTokensPerReq, c.RateLimitPerMinute,
@@ -983,7 +990,7 @@ func (c *Config) String() string {
 		redactDSN(c.SentryDSN), c.SentryEnv, c.SentryRelease, c.TracesSampleRate,
 		c.DBPoolMin, c.DBPoolMax, c.DBSimpleProtocol, reportBackend(c), c.ReportBucket, c.ReportMaxBytes, c.VAPIDPrivateKey != "", c.BackgroundTickers, c.RunMigrations,
 		c.AllowRemoteDB, c.AllowInsecureDB, c.AgencyJWTSecret != "", c.AgencyFrontend, c.PublicAPIHost,
-		c.DFDRevalidateURL, c.DFDRevalidateSecret != "",
+		c.DFDRevalidateURL, c.DFDRevalidateSecret != "", c.TurnstileSecretKey != "",
 	)
 }
 

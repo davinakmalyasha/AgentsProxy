@@ -149,6 +149,34 @@ func TestLoad_DFDRevalidate(t *testing.T) {
 	})
 }
 
+func TestLoad_TurnstileSecret(t *testing.T) {
+	t.Run("set, trimmed, and redacted in String", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("TURNSTILE_SECRET_KEY", "  test-turnstile-secret  ")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if c.TurnstileSecretKey != "test-turnstile-secret" {
+			t.Fatalf("secret=%q want trimmed value", c.TurnstileSecretKey)
+		}
+		if s := c.String(); strings.Contains(s, "test-turnstile-secret") {
+			t.Errorf("config String leaked the Turnstile secret: %s", s)
+		}
+	})
+	t.Run("unset defaults to disabled", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("TURNSTILE_SECRET_KEY", "")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if c.TurnstileSecretKey != "" {
+			t.Fatalf("secret=%q want empty (checks dark)", c.TurnstileSecretKey)
+		}
+	})
+}
+
 func TestLoad_ParseOrigins(t *testing.T) {
 	t.Setenv("DATABASE_URL", "x")
 	t.Setenv("LLM_API_KEY", "x")

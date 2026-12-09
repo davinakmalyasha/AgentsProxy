@@ -295,6 +295,7 @@ func NewRouter(d Deps) http.Handler {
 		MCPEmailDailyCap:    d.Cfg.MCPEmailDailyCap,
 		DFDRevalidateURL:    d.Cfg.DFDRevalidateURL,
 		DFDRevalidateSecret: d.Cfg.DFDRevalidateSecret,
+		TurnstileSecretKey:  d.Cfg.TurnstileSecretKey,
 		SupabaseURL:         d.Cfg.SupabaseURL,
 		SupabaseServiceKey:  d.Cfg.SupabaseStorageKey,
 		SupabaseBucket:      d.Cfg.ReportBucket,

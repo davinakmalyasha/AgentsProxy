@@ -114,6 +114,10 @@ func main() {
 		slog.Warn("DFD revalidation half-configured: DFD_REVALIDATE_URL and DFD_REVALIDATE_SECRET must both be set (frontend cache busts disabled until then)",
 			"url_present", cfg.DFDRevalidateURL != "", "token_present", cfg.DFDRevalidateSecret != "")
 	}
+	if (cfg.Env == "production" || cfg.Env == "staging") && cfg.TurnstileSecretKey == "" {
+		slog.Warn("TURNSTILE_SECRET_KEY unset: Turnstile verification disabled on POST /leads (honeypot, min-time and idempotency checks still active)",
+			"turnstile_present", false)
+	}
 	phase("config", cfgStart)
 
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 2*time.Minute)

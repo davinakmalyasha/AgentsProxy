@@ -77,6 +77,9 @@ type Deps struct {
 	// disables revalidation (no-op).
 	DFDRevalidateURL    string
 	DFDRevalidateSecret string
+	// TurnstileSecretKey enables Cloudflare Turnstile verification on
+	// POST /leads; empty disables it (checks dark, other traps active).
+	TurnstileSecretKey string
 
 	SupabaseURL        string
 	SupabaseServiceKey string
@@ -128,7 +131,7 @@ func NewRouter(d Deps) chi.Router {
 	}
 
 	// Intake: public lead capture, authenticated web orders.
-	intakeH := intake.NewHandler(intake.NewStore(d.Pool), d.Pool, logger)
+	intakeH := intake.NewHandler(intake.NewStore(d.Pool), d.Pool, logger).WithTurnstileSecret(d.TurnstileSecretKey)
 	intakeH.RegisterRoutes(r, ratelimit.NewRateLimiter(d.Redis, 3, time.Hour, "intake"), cookieMutationAuth)
 
 	// Human auth.

@@ -10,12 +10,18 @@ import (
 // whatsappRe mirrors the shared Zod rule: E.164 without spaces.
 var whatsappRe = regexp.MustCompile(`^\+?[1-9]\d{1,14}$`)
 
-// CreateLeadRequest is a public inquiry.
+// CreateLeadRequest is a public inquiry. Website is a honeypot (humans
+// leave it empty), StartedAt is the form-mount time in ms epoch, and
+// TurnstileToken is the optional Cloudflare Turnstile response token;
+// none are validated here — the handler's bot traps consume them.
 type CreateLeadRequest struct {
-	Name         string  `json:"name"`
-	Whatsapp     string  `json:"whatsapp"`
-	BusinessName *string `json:"businessName"`
-	Message      *string `json:"message"`
+	Name           string  `json:"name"`
+	Whatsapp       string  `json:"whatsapp"`
+	BusinessName   *string `json:"businessName"`
+	Message        *string `json:"message"`
+	Website        string  `json:"website,omitempty"`
+	StartedAt      *int64  `json:"startedAt,omitempty"`
+	TurnstileToken string  `json:"turnstileToken,omitempty"`
 }
 
 func (r CreateLeadRequest) validate() map[string]string {
