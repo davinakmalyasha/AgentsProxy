@@ -9,6 +9,7 @@ import (
 
 	platformauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/revalidate"
 	"github.com/davinakmalyasha/agents-proxy/internal/netguard"
 	"github.com/go-chi/chi/v5"
 )
@@ -172,6 +173,7 @@ func (h *Handler) createPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r, "CREATE_PACKAGE", "Package: "+pkg.Slug, nil)
+	h.bustRevalidate(r.Context(), revalidate.TagPackages)
 	response.Created(w, pkg, "Package created")
 }
 
@@ -190,6 +192,7 @@ func (h *Handler) updatePackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r, "UPDATE_PACKAGE", "Package ID: "+itoa64(id), nil)
+	h.bustRevalidate(r.Context(), revalidate.TagPackages)
 	response.OK(w, pkg, "Package updated")
 }
 
@@ -203,6 +206,7 @@ func (h *Handler) deletePackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r, "DELETE_PACKAGE", "Package ID: "+itoa64(id), nil)
+	h.bustRevalidate(r.Context(), revalidate.TagPackages)
 	response.OK(w, nil, "Package deleted")
 }
 
@@ -225,6 +229,7 @@ func (h *Handler) createProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r, "CREATE_PROJECT", "Project: "+project.Slug, nil)
+	h.bustRevalidate(r.Context(), revalidate.TagProjects, revalidate.ProjectTag(project.Slug))
 	response.Created(w, project, "Project created")
 }
 
@@ -237,12 +242,23 @@ func (h *Handler) updateProject(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	// On a slug rename the old detail page must be busted too; capture
+	// the old slug before the update (it is gone afterwards).
+	var oldSlug string
+	if h.revalidator.Enabled() {
+		if _, renames := body["slug"]; renames {
+			if old, err := h.store.GetProject(r.Context(), id); err == nil {
+				oldSlug = old.Slug
+			}
+		}
+	}
 	project, err := h.store.UpdateProject(r.Context(), id, body)
 	if err != nil {
 		writeErr(w, h.logger, err)
 		return
 	}
 	h.audit(r, "UPDATE_PROJECT", "Project ID: "+itoa64(id), nil)
+	h.bustRevalidate(r.Context(), revalidate.TagProjects, revalidate.ProjectTag(project.Slug), revalidate.ProjectTag(oldSlug))
 	response.OK(w, project, "Project updated")
 }
 
@@ -251,11 +267,21 @@ func (h *Handler) deleteProject(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The detail tag needs the slug, which the soft-delete hides from
+	// GetProject afterwards — capture it first (list tag still busts
+	// alone if the capture fails).
+	var slug string
+	if h.revalidator.Enabled() {
+		if project, err := h.store.GetProject(r.Context(), id); err == nil {
+			slug = project.Slug
+		}
+	}
 	if err := h.store.SoftDeleteProject(r.Context(), id); err != nil {
 		writeErr(w, h.logger, err)
 		return
 	}
 	h.audit(r, "DELETE_PROJECT", "Project ID: "+itoa64(id), nil)
+	h.bustRevalidate(r.Context(), revalidate.TagProjects, revalidate.ProjectTag(slug))
 	response.OK(w, nil, "Project deleted")
 }
 
@@ -319,6 +345,7 @@ func (h *Handler) createArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r, "CREATE_ARTICLE", "Article: "+article.Slug, nil)
+	h.bustRevalidate(r.Context(), revalidate.TagArticles, revalidate.ArticleTag(article.Slug))
 	response.Created(w, article, "Article created")
 }
 
@@ -331,12 +358,23 @@ func (h *Handler) updateArticle(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	// On a slug rename the old detail page must be busted too; capture
+	// the old slug before the update (it is gone afterwards).
+	var oldSlug string
+	if h.revalidator.Enabled() {
+		if _, renames := body["slug"]; renames {
+			if old, err := h.store.GetArticle(r.Context(), id); err == nil {
+				oldSlug = old.Slug
+			}
+		}
+	}
 	article, err := h.store.UpdateArticle(r.Context(), id, body)
 	if err != nil {
 		writeErr(w, h.logger, err)
 		return
 	}
 	h.audit(r, "UPDATE_ARTICLE", "Article ID: "+itoa64(id), nil)
+	h.bustRevalidate(r.Context(), revalidate.TagArticles, revalidate.ArticleTag(article.Slug), revalidate.ArticleTag(oldSlug))
 	response.OK(w, article, "Article updated")
 }
 
@@ -345,11 +383,21 @@ func (h *Handler) deleteArticle(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The detail tag needs the slug, which the soft-delete hides from
+	// GetArticle afterwards — capture it first (list tag still busts
+	// alone if the capture fails).
+	var slug string
+	if h.revalidator.Enabled() {
+		if article, err := h.store.GetArticle(r.Context(), id); err == nil {
+			slug = article.Slug
+		}
+	}
 	if err := h.store.SoftDeleteArticle(r.Context(), id); err != nil {
 		writeErr(w, h.logger, err)
 		return
 	}
 	h.audit(r, "DELETE_ARTICLE", "Article ID: "+itoa64(id), nil)
+	h.bustRevalidate(r.Context(), revalidate.TagArticles, revalidate.ArticleTag(slug))
 	response.OK(w, nil, "Article deleted")
 }
 
@@ -382,6 +430,7 @@ func (h *Handler) createPromo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.logger, err)
 		return
 	}
+	h.bustRevalidate(r.Context(), revalidate.TagPromo)
 	response.Created(w, promo, "Promo created")
 }
 
@@ -399,6 +448,9 @@ func (h *Handler) updatePromo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.logger, err)
 		return
 	}
+	// Activation is just an isActive update through this handler, so
+	// busting here covers create/update/activate alike.
+	h.bustRevalidate(r.Context(), revalidate.TagPromo)
 	response.OK(w, promo, "Promo updated")
 }
 
@@ -411,6 +463,7 @@ func (h *Handler) deletePromo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.logger, err)
 		return
 	}
+	h.bustRevalidate(r.Context(), revalidate.TagPromo)
 	response.OK(w, nil, "Promo deleted")
 }
 
@@ -429,6 +482,7 @@ func (h *Handler) updateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r, "UPDATE_SETTINGS", "global", nil)
+	h.bustRevalidate(r.Context(), revalidate.TagSettings)
 	response.OK(w, settings, "Settings updated")
 }
 

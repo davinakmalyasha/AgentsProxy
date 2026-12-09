@@ -696,6 +696,11 @@ func (s *Store) getArticle(ctx context.Context, id int64) (*Article, error) {
 	return scanArticle(s.pool.QueryRow(ctx, `SELECT `+articleColumns+` FROM articles WHERE id = $1 AND deleted_at IS NULL`, id))
 }
 
+// GetArticle returns one article by id.
+func (s *Store) GetArticle(ctx context.Context, id int64) (*Article, error) {
+	return s.getArticle(ctx, id)
+}
+
 // ---------------------------------------------------------------------------
 // Scan helpers
 // ---------------------------------------------------------------------------

@@ -104,6 +104,16 @@ func main() {
 	// prints every boot so a misconfiguration is visible from the first
 	// screen; Config.String masks keys and DSN credentials.
 	slog.Info("config loaded", "summary", cfg.String())
+	if cfg.MCPEmailDailyCapInvalid {
+		slog.Warn("MCP_EMAIL_DAILY_CAP invalid; using default 100")
+	}
+	if cfg.Env == "production" && cfg.MCPEmailDailyCapExplicitZero {
+		slog.Warn("MCP_EMAIL_DAILY_CAP=0: daily email cap disabled in production")
+	}
+	if (cfg.Env == "production" || cfg.Env == "staging") && ((cfg.DFDRevalidateURL == "") != (cfg.DFDRevalidateSecret == "")) {
+		slog.Warn("DFD revalidation half-configured: DFD_REVALIDATE_URL and DFD_REVALIDATE_SECRET must both be set (frontend cache busts disabled until then)",
+			"url_present", cfg.DFDRevalidateURL != "", "token_present", cfg.DFDRevalidateSecret != "")
+	}
 	phase("config", cfgStart)
 
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 2*time.Minute)

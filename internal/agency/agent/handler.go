@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgerrcode"
@@ -15,8 +16,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	agencyauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/emailledger"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/revalidate"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 )
 
@@ -31,11 +35,45 @@ type Handler struct {
 	pool     *pgxpool.Pool
 	logger   *slog.Logger
 	notifier Notifier
+	// ledger dedupes+caps EmailSend via the same mcp_email_sends table
+	// as the MCP email_send tool. Nil when pool is nil (no-DB tests),
+	// which keeps the legacy direct-send behavior.
+	ledger emailledger.Ledger
+	// emailDailyCap is the per-API-key sent-per-UTC-day budget for
+	// EmailSend (0 disables). The router wires it from
+	// MCP_EMAIL_DAILY_CAP (config default 100).
+	emailDailyCap int
+	// revalidator busts the DFDWebsite frontend cache after successful
+	// project/article mutations. Nil/disabled is a no-op.
+	revalidator *revalidate.Client
 }
 
 // NewHandler builds an agent handler.
 func NewHandler(store *Store, pool *pgxpool.Pool, logger *slog.Logger, notifier Notifier) *Handler {
-	return &Handler{store: store, pool: pool, logger: logger, notifier: notifier}
+	h := &Handler{store: store, pool: pool, logger: logger, notifier: notifier}
+	if pool != nil {
+		h.ledger = &emailledger.PG{Pool: pool}
+	}
+	return h
+}
+
+// WithEmailDailyCap sets the per-key daily email cap (0 disables).
+func (h *Handler) WithEmailDailyCap(n int) *Handler {
+	h.emailDailyCap = n
+	return h
+}
+
+// WithRevalidator sets the frontend cache revalidator (nil disables).
+func (h *Handler) WithRevalidator(c *revalidate.Client) *Handler {
+	h.revalidator = c
+	return h
+}
+
+// bustRevalidate busts frontend cache tags synchronously post-commit
+// (see revalidate.Bust for the serverless rationale); failures are
+// logged there and never fail the mutation.
+func (h *Handler) bustRevalidate(ctx context.Context, tags ...string) {
+	revalidate.Bust(ctx, h.revalidator, h.logger, tags...)
 }
 
 // RegisterRoutes mounts every agent chi route (mounted under /api/v1/agent).
@@ -356,6 +394,7 @@ func (h *Handler) updateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	worker.Emit(r.Context(), h.pool, "project.updated", "project", itoa64(project.ID), project)
+	h.bustRevalidate(r.Context(), revalidate.TagProjects, revalidate.ProjectTag(project.Slug))
 	response.OK(w, project, "Project updated")
 }
 
@@ -391,6 +430,7 @@ func (h *Handler) createArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	worker.Emit(r.Context(), h.pool, "article.created", "article", itoa64(article.ID), article)
+	h.bustRevalidate(r.Context(), revalidate.TagArticles, revalidate.ArticleTag(article.Slug))
 	response.Created(w, article, "Article created")
 }
 
@@ -403,12 +443,21 @@ func (h *Handler) updateArticle(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	// On a slug rename the old detail page must be busted too; capture
+	// the old slug before the update (it is gone afterwards).
+	var oldSlug string
+	if h.revalidator.Enabled() && req.Slug != nil {
+		if old, err := h.store.GetArticle(r.Context(), id); err == nil {
+			oldSlug = old.Slug
+		}
+	}
 	article, err := h.store.UpdateArticle(r.Context(), id, req)
 	if err != nil {
 		writeStoreError(w, h.logger, err)
 		return
 	}
 	worker.Emit(r.Context(), h.pool, "article.updated", "article", itoa64(article.ID), article)
+	h.bustRevalidate(r.Context(), revalidate.TagArticles, revalidate.ArticleTag(article.Slug), revalidate.ArticleTag(oldSlug))
 	response.OK(w, article, "Article updated")
 }
 
@@ -427,15 +476,96 @@ func (h *Handler) emailSend(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// Idempotency-Key mirrors the MCP email_send idempotencyKey: same
+	// key + same payload replays without resending. Optional; legacy
+	// callers without the header send on every call (still recorded
+	// under a random key hash when a ledger is wired, for the cap).
+	idem := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idem != "" && !emailledger.ValidIdempotencyKey(idem) {
+		response.BadRequest(w, "Invalid Idempotency-Key: must be 8-128 characters")
+		return
+	}
+	// Checked before reserving so a pending row is never created for a
+	// sender that cannot send.
 	if h.notifier == nil {
 		response.Fail(w, http.StatusServiceUnavailable, "Email delivery is not configured", "NOT_CONFIGURED")
 		return
 	}
+
+	haveReservation := false
+	var reservationID int64
+	if h.ledger != nil {
+		actor, _ := agencyauth.ActorFrom(r.Context())
+		keyHash := emailledger.KeyHash(idem)
+		if idem == "" {
+			randomHash, err := emailledger.RandomKeyHash()
+			if err != nil {
+				h.logger.ErrorContext(r.Context(), "email key hash failed", "error", err)
+				response.Internal(w)
+				return
+			}
+			keyHash = randomHash
+		}
+		reservation, err := h.ledger.Reserve(r.Context(), emailledger.Request{
+			APIKeyID:    actor.APIKeyID,
+			KeyHash:     keyHash,
+			PayloadHash: emailledger.PayloadHash(req.To, req.Subject, req.HTML),
+			Recipient:   strings.TrimSpace(req.To),
+			DailyCap:    h.emailDailyCap,
+		})
+		if err != nil {
+			h.logger.ErrorContext(r.Context(), "email ledger reserve failed", "error", err)
+			response.Internal(w)
+			return
+		}
+		switch reservation.Outcome {
+		case emailledger.OutcomeDuplicate:
+			dupTo := reservation.Recipient
+			if dupTo == "" {
+				dupTo = req.To
+			}
+			response.OK(w, map[string]any{"to": dupTo, "accepted": true, "duplicate": true}, "Email accepted")
+			return
+		case emailledger.OutcomeConflict:
+			response.Conflict(w, "conflict: idempotency key already used with different payload")
+			return
+		case emailledger.OutcomeInProgress:
+			response.Fail(w, http.StatusConflict, "send in progress, retry shortly", "EMAIL_IN_PROGRESS")
+			return
+		case emailledger.OutcomeCapExceeded:
+			response.TooManyRequests(w, "daily email limit reached for this api key")
+			return
+		case emailledger.OutcomeReserved:
+			haveReservation = true
+			reservationID = reservation.ID
+		default:
+			h.logger.ErrorContext(r.Context(), "email ledger unknown reservation outcome", "outcome", reservation.Outcome.String())
+			response.Internal(w)
+			return
+		}
+	}
+
+	// Detached marking: losing the sent/failed stamp to a client
+	// disconnect would turn a delivered mail into a reclaimable
+	// pending row (duplicate on retry). A failed Mark after a
+	// successful send is logged in mark but never reported as failure.
+	mark := func(status string) {
+		if !haveReservation {
+			return
+		}
+		mctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		if err := h.ledger.Mark(mctx, reservationID, status); err != nil {
+			h.logger.WarnContext(r.Context(), "email ledger mark failed", "status", status, "error", err)
+		}
+	}
 	if err := h.notifier.SendEmail(r.Context(), req.To, req.Subject, req.HTML); err != nil {
+		mark(emailledger.StatusFailed)
 		h.logger.ErrorContext(r.Context(), "email send failed", "error", err, "to", maskRecipient(req.To))
 		response.Fail(w, http.StatusBadGateway, "Email delivery failed", "DELIVERY_FAILED")
 		return
 	}
+	mark(emailledger.StatusSent)
 	response.OK(w, map[string]any{"to": req.To, "accepted": true}, "Email accepted")
 }
 

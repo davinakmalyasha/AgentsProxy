@@ -288,13 +288,16 @@ func NewRouter(d Deps) http.Handler {
 		Origins:          d.Origins,
 		TrustedProxyMode: d.Cfg.TrustedProxyMode,
 
-		GoogleClientID:     d.Cfg.GoogleClientID,
-		ResendKey:          d.Cfg.ResendAPIKey,
-		ResendFrom:         d.Cfg.EmailFrom,
-		SignupEnabled:      d.Cfg.SignupEnabled,
-		SupabaseURL:        d.Cfg.SupabaseURL,
-		SupabaseServiceKey: d.Cfg.SupabaseStorageKey,
-		SupabaseBucket:     d.Cfg.ReportBucket,
+		GoogleClientID:      d.Cfg.GoogleClientID,
+		ResendKey:           d.Cfg.ResendAPIKey,
+		ResendFrom:          d.Cfg.EmailFrom,
+		SignupEnabled:       d.Cfg.SignupEnabled,
+		MCPEmailDailyCap:    d.Cfg.MCPEmailDailyCap,
+		DFDRevalidateURL:    d.Cfg.DFDRevalidateURL,
+		DFDRevalidateSecret: d.Cfg.DFDRevalidateSecret,
+		SupabaseURL:         d.Cfg.SupabaseURL,
+		SupabaseServiceKey:  d.Cfg.SupabaseStorageKey,
+		SupabaseBucket:      d.Cfg.ReportBucket,
 	}
 	if d.Cfg.AgencyJWTSecret == "" {
 		disabled := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
