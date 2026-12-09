@@ -230,35 +230,49 @@ func (s *Store) MarkViewed(ctx context.Context, orderID string, milestoneID, use
 	return err
 }
 
-// DecideMilestone applies a client decision.
+// DecideMilestone applies a client decision atomically: one guarded
+// UPDATE (only undecided rows) + activity insert in a single tx, so two
+// concurrent decisions cannot both win. The pre-check only classifies
+// the error (forbidden vs conflict vs not-found); the UPDATE is the
+// authority.
 func (s *Store) DecideMilestone(ctx context.Context, milestoneID, userID int64, action, note, orderID string) (map[string]any, error) {
-	var (
-		current string
-		title   string
-		belongs bool
-	)
-	err := s.pool.QueryRow(ctx, `SELECT status, title, order_id = $2 FROM order_milestones WHERE id = $1`,
-		milestoneID, orderID).Scan(&current, &title, &belongs)
-	if err != nil {
-		return nil, err
-	}
-	if !belongs {
-		return nil, errForbidden("milestone does not belong to this order")
-	}
-	if current == "APPROVED" || current == "REJECTED" {
-		return nil, errConflict("Already decided")
-	}
 	status := "REVISION_NEEDED"
 	activityType := "MILESTONE_REVISION_REQUESTED"
 	if action == "APPROVE" {
 		status = "APPROVED"
 		activityType = "MILESTONE_APPROVED"
 	}
-	var decidedAt time.Time
-	if err := s.pool.QueryRow(ctx, `UPDATE order_milestones SET status = $1, decided_at = now()
-		WHERE id = $2 RETURNING decided_at`, status, milestoneID).Scan(&decidedAt); err != nil {
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback(ctx)
+
+	var title string
+	var decidedAt time.Time
+	err = tx.QueryRow(ctx, `UPDATE order_milestones SET status = $1, decided_at = now()
+		WHERE id = $2 AND order_id = $3 AND status NOT IN ('APPROVED','REJECTED')
+		RETURNING title, decided_at`, status, milestoneID, orderID).Scan(&title, &decidedAt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			// Classify: wrong order (forbidden), already decided
+			// (conflict), or missing (propagate ErrNoRows).
+			var belongs bool
+			var current string
+			qerr := tx.QueryRow(ctx, `SELECT status, order_id = $2 FROM order_milestones WHERE id = $1`,
+				milestoneID, orderID).Scan(&current, &belongs)
+			if qerr != nil {
+				return nil, qerr
+			}
+			if !belongs {
+				return nil, errForbidden("milestone does not belong to this order")
+			}
+			return nil, errConflict("Already decided")
+		}
+		return nil, err
+	}
+
 	message := "Client approved: " + title
 	if action != "APPROVE" {
 		message = "Client requested revision: " + title
@@ -267,11 +281,24 @@ func (s *Store) DecideMilestone(ctx context.Context, milestoneID, userID int64, 
 		}
 	}
 	meta := `{"milestoneId":` + itoa64(milestoneID) + `}`
-	if _, err := s.pool.Exec(ctx, `INSERT INTO order_activities (order_id, actor_id, type, message, meta)
+	if _, err := tx.Exec(ctx, `INSERT INTO order_activities (order_id, actor_id, type, message, meta)
 		VALUES ($1,$2,$3,$4,$5::jsonb)`, orderID, userID, activityType, message, meta); err != nil {
 		return nil, err
 	}
-	if err := s.MarkViewed(ctx, orderID, milestoneID, userID); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO milestone_views (milestone_id, user_id, viewed_at)
+		SELECT m.id, $2, now() FROM order_milestones m
+		 WHERE m.id = $1 AND m.order_id = $3
+		ON CONFLICT (milestone_id, user_id) DO UPDATE SET viewed_at = now()`,
+		milestoneID, userID, orderID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE order_milestones SET viewed_at = now()
+		  WHERE id = $1 AND order_id = $2 AND viewed_at IS NULL`,
+		milestoneID, orderID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": milestoneID, "status": status, "decidedAt": decidedAt}, nil

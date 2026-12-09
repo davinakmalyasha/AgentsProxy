@@ -153,7 +153,7 @@ func (s *Store) CreateOrder(ctx context.Context, req CreateOrderRequest, idempot
 		discount pgtype.Numeric
 	)
 	if err := tx.QueryRow(ctx, `SELECT price, discount_price FROM packages
-		WHERE id = $1 AND deleted_at IS NULL`, req.PackageID).Scan(&price, &discount); err != nil {
+		WHERE id = $1 AND deleted_at IS NULL AND is_active = TRUE`, req.PackageID).Scan(&price, &discount); err != nil {
 		return nil, err
 	}
 	total := numericFloat(price)

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,10 +13,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
@@ -57,6 +60,14 @@ func CookieAuth(secret string, pool *pgxpool.Pool, ttl time.Duration, secure boo
 			err = pool.QueryRow(r.Context(),
 				`SELECT token_version, deleted_at, role FROM users WHERE id = $1`, claims.UserID,
 			).Scan(&tokenVersion, &deletedAt, &dbRole)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				// Transient DB failure is NOT a revocation: 503 without
+				// clearing the cookie (a pool blip must not log out
+				// every user). Mirrors the login handler's shape.
+				slog.ErrorContext(r.Context(), "session lookup failed (transient)", "error", err)
+				response.Fail(w, http.StatusServiceUnavailable, "Service temporarily unavailable, please retry", "SESSION_UNAVAILABLE")
+				return
+			}
 			if err != nil || deletedAt != nil || tokenVersion != claims.TokenVersion {
 				clearSessionCookie(w, secure)
 				response.Unauthorized(w, "Unauthorized: Token revoked")
@@ -99,6 +110,14 @@ func CookieAuth(secret string, pool *pgxpool.Pool, ttl time.Duration, secure boo
 func OptionalCookieAuth(secret string, pool *pgxpool.Pool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Fast path: the actor only matters when a draft-including
+			// flag is present. Signed-in visitors browsing the plain
+			// public catalog skip the users-table lookup entirely.
+			q := r.URL.Query()
+			if q.Get("includeInactive") != "true" && q.Get("includeUnpublished") != "true" {
+				next.ServeHTTP(w, r)
+				return
+			}
 			cookie, err := r.Cookie(CookieName)
 			if err != nil || cookie.Value == "" {
 				next.ServeHTTP(w, r)
@@ -284,16 +303,37 @@ func RequireRole(roles ...string) func(http.Handler) http.Handler {
 // APIKeyAuth validates `Authorization: Bearer <key>`, enforces expiry,
 // revocation, exact scopes and optional source CIDRs, and injects an agent
 // actor. Usage stamps are throttled to once per minute per key.
+// mcpChallenge stamps RFC 6750 WWW-Authenticate guidance on /mcp
+// rejections. This server authenticates with scoped API keys, not an
+// OAuth authorization server, so there is deliberately NO
+// resource_metadata parameter: advertising metadata for an AS that
+// does not exist would break conformance clients. The scope parameter
+// still gives hosts the least-privilege hint the spec wants.
+// 401s ask for agent:read first; tool-level scope denials inside the
+// MCP server carry their own precise error. 403s name the route scope.
+func mcpChallenge(w http.ResponseWriter, r *http.Request, status int, routeScope string) {
+	if strings.TrimSuffix(r.URL.Path, "/") != "/mcp" {
+		return
+	}
+	scope := routeScope
+	if status == http.StatusUnauthorized {
+		scope = "agent:read"
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer scope="`+scope+`"`)
+}
+
 func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			header := r.Header.Get("Authorization")
 			if !strings.HasPrefix(header, "Bearer ") {
+				mcpChallenge(w, r, http.StatusUnauthorized, "")
 				response.Unauthorized(w, "Unauthorized: missing bearer key")
 				return
 			}
 			plain, err := NormalizeAPIKey(strings.TrimPrefix(header, "Bearer "))
 			if err != nil {
+				mcpChallenge(w, r, http.StatusUnauthorized, "")
 				response.Unauthorized(w, "Unauthorized: invalid api key")
 				return
 			}
@@ -316,29 +356,41 @@ func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler)
 				        last_used_at, allowed_cidrs
 				   FROM api_keys WHERE key_hash = $1`, hash).
 				Scan(&id, &keyHash, &scopes, &revokedAt, &expiresAt, &lastUsedAt, &allowed)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				// Transient pool failure: 503, no denial audit (the
+				// audit would read as key probing and spam the table).
+				slog.ErrorContext(r.Context(), "api key lookup failed (transient)", "error", err)
+				response.Fail(w, http.StatusServiceUnavailable, "Service temporarily unavailable, please retry", "AUTH_UNAVAILABLE")
+				return
+			}
 			if err != nil {
 				auditAPIKeyDenial(r.Context(), pool, "", hash, ip, "unknown")
+				mcpChallenge(w, r, http.StatusUnauthorized, "")
 				response.Unauthorized(w, "Unauthorized: unknown api key")
 				return
 			}
 			if revokedAt.Valid {
 				auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "revoked")
+				mcpChallenge(w, r, http.StatusUnauthorized, "")
 				response.Unauthorized(w, "Unauthorized: api key revoked")
 				return
 			}
 			if !time.Now().Before(expiresAt) {
 				auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "expired")
+				mcpChallenge(w, r, http.StatusUnauthorized, "")
 				response.Unauthorized(w, "Unauthorized: api key expired")
 				return
 			}
 			if !apiKeyIPAllowed(allowed, ip) {
 				auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "cidr")
+				mcpChallenge(w, r, http.StatusUnauthorized, "")
 				response.Unauthorized(w, "Unauthorized: api key source not allowed")
 				return
 			}
 			for _, required := range requiredScopes {
 				if !apiKeyScopeAllowed(scopes, required, r) {
 					auditAPIKeyDenial(r.Context(), pool, id, hash, ip, "scope")
+					mcpChallenge(w, r, http.StatusForbidden, required)
 					response.Forbidden(w, "Forbidden: api key missing scope "+required)
 					return
 				}
@@ -355,7 +407,10 @@ func APIKeyAuth(pool *pgxpool.Pool, requiredScopes ...string) func(http.Handler)
 			}
 
 			actor := Actor{Type: "agent", APIKeyID: id, Scopes: scopes}
-			next.ServeHTTP(w, r.WithContext(WithActor(r.Context(), actor)))
+			// Verified identity for per-key rate limiting + request logs:
+			// the key id (never the secret) becomes CtxClientID.
+			ctx := middleware.SetClientID(r.Context(), "apikey:"+id)
+			next.ServeHTTP(w, r.WithContext(WithActor(ctx, actor)))
 		})
 	}
 }

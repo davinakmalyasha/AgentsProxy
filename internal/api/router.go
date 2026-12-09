@@ -306,7 +306,13 @@ func NewRouter(d Deps) http.Handler {
 	} else {
 		r.Mount("/api/v1", agency.NewRouter(agencyDeps))
 		r.Mount("/api/agent", agency.NewAgentRouter(agencyDeps))
-		mcpGuarded := agency.GuardAgent(agencyPool, agency.NewMCPHandler(agencyDeps))
+		// Per-key limiter INSIDE the guard (identity is in context by
+		// then): one key cannot multiply its budget by rotating IPs,
+		// and NAT-mates stop sharing a bucket. The outer per-IP scope
+		// bounds unauthenticated key probing.
+		mcpPerKey := middleware.RateLimitClient(d.Redis, 60, "mcp-key")(
+			agency.NewMCPHandler(agencyDeps))
+		mcpGuarded := agency.GuardAgent(agencyPool, mcpPerKey)
 		// Bound the pre-auth bearer lookup and the JSON body separately.
 		// Invalid dfd_agent_* keys otherwise reach the admin pool on every
 		// request with no throttle.

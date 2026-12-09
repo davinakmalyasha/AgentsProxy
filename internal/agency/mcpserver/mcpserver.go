@@ -7,9 +7,12 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/agent"
@@ -73,6 +76,33 @@ var toolHints = map[string]mcp.ToolAnnotations{
 	"email_send": {DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(true)},
 }
 
+// toolTitles gives every tool a human-readable display title (MCP
+// display-name precedence: title > annotations.title > name). Kept in
+// lockstep with scopes/hints/schemas — a new tool without one panics.
+var toolTitles = map[string]string{
+	"lead_list":        "List leads",
+	"lead_get":         "Get lead",
+	"lead_update":      "Update lead",
+	"order_list":       "List orders",
+	"order_get":        "Get order",
+	"order_milestones": "List order milestones",
+	"milestone_create": "Create milestone",
+	"milestone_update": "Update milestone",
+	"note_create":      "Create note",
+	"note_update":      "Update note",
+	"activity_create":  "Record activity",
+	"request_list":     "List client requests",
+	"request_get":      "Get client request",
+	"request_update":   "Update client request",
+	"project_list":     "List projects",
+	"project_get":      "Get project",
+	"project_update":   "Update project",
+	"article_list":     "List articles",
+	"article_create":   "Create article",
+	"article_update":   "Update article",
+	"email_send":       "Send email",
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 // Deps are the MCP server dependencies.
@@ -88,6 +118,11 @@ type Deps struct {
 	Audit func(ctx context.Context, apiKeyID, tool string, ok bool, detail string)
 }
 
+// serverInstructions is sent at initialize: scope of the surface, the
+// non-money boundary, and discovery guidance a host/agent needs without
+// a second round-trip.
+const serverInstructions = `DFD Agency operations MCP (dfd-agency). Manage sales leads, client orders and production milestones, timeline notes/activities, client requests, portfolio projects/articles, and send client email (email_send, gated by the comms:send scope). All tools are non-money: payments, prices and invoices are intentionally NOT reachable here. Reads are idempotent; updates are idempotent; creates append new rows. Discover records with the *_list/*_get tools before mutating. Errors are returned as tool errors with actionable messages.`
+
 // Build creates the MCP server with every agency tool registered.
 func Build(d Deps) *mcp.Server {
 	logger := d.Logger
@@ -96,9 +131,27 @@ func Build(d Deps) *mcp.Server {
 	}
 	_ = logger
 	server := mcp.NewServer(&mcp.Implementation{
-		Name:    "dfd-agency",
-		Version: "1.1.0",
-	}, nil)
+		Name:        "dfd-agency",
+		Title:       "DFD Agency",
+		Description: "DFD Agency operations: leads, orders, milestones, client requests, portfolio and client email.",
+		Version:     "1.1.0",
+		WebsiteURL:  "https://dfdagency.vercel.app",
+	}, &mcp.ServerOptions{
+		Instructions: serverInstructions,
+		Logger:       logger,
+		PageSize:     100,
+		// Pin the protocol we actually serve and test against. The SDK
+		// also speaks 2026-07-28 (discover/multi-round-trip); adopting it
+		// is a deliberate, tested step — not a library accident. Legacy
+		// initialize with an older version is answered with 2025-11-25
+		// per SDK negotiation rules.
+		SupportedProtocolVersions: []string{"2025-11-25", "2025-06-18"},
+		// Stateless transport: no GET stream exists, so listChanged
+		// notifications can never be delivered — advertise honestly.
+		Capabilities: &mcp.ServerCapabilities{
+			Tools: &mcp.ToolCapabilities{ListChanged: false},
+		},
+	})
 
 	// -- Leads ------------------------------------------------------------
 	type leadListIn struct {
@@ -107,7 +160,7 @@ func Build(d Deps) *mcp.Server {
 		Offset int    `json:"offset,omitempty" jsonschema:"skip rows"`
 	}
 	addTool(d, server, "lead_list", "List sales leads, newest first. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in leadListIn) (*mcp.CallToolResult, error) {
-		leads, err := d.Store.ListLeads(ctx, in.Status, orDefault(in.Limit, 50), in.Offset)
+		leads, err := d.Store.ListLeads(ctx, in.Status, orDefault(in.Limit, 50), clampOffset(in.Offset))
 		return jsonResult(leads, err)
 	})
 	type leadGetIn struct {
@@ -140,7 +193,7 @@ func Build(d Deps) *mcp.Server {
 		Offset int    `json:"offset,omitempty"`
 	}
 	addTool(d, server, "order_list", "List customer orders, newest first. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in orderListIn) (*mcp.CallToolResult, error) {
-		orders, err := d.Store.ListOrders(ctx, in.Status, orDefault(in.Limit, 50), in.Offset)
+		orders, err := d.Store.ListOrders(ctx, in.Status, orDefault(in.Limit, 50), clampOffset(in.Offset))
 		return jsonResult(orders, err)
 	})
 	type orderGetIn struct {
@@ -229,7 +282,7 @@ func Build(d Deps) *mcp.Server {
 		Offset int    `json:"offset,omitempty"`
 	}
 	addTool(d, server, "request_list", "List client requests. Optional status filter.", func(ctx context.Context, _ *mcp.CallToolRequest, in requestListIn) (*mcp.CallToolResult, error) {
-		requests, err := d.Store.ListRequests(ctx, in.Status, orDefault(in.Limit, 50), in.Offset)
+		requests, err := d.Store.ListRequests(ctx, in.Status, orDefault(in.Limit, 50), clampOffset(in.Offset))
 		return jsonResult(requests, err)
 	})
 	type requestGetIn struct {
@@ -258,7 +311,7 @@ func Build(d Deps) *mcp.Server {
 		Offset int `json:"offset,omitempty"`
 	}
 	addTool(d, server, "project_list", "List portfolio projects.", func(ctx context.Context, _ *mcp.CallToolRequest, in projectListIn) (*mcp.CallToolResult, error) {
-		projects, err := d.Store.ListProjects(ctx, orDefault(in.Limit, 50), in.Offset)
+		projects, err := d.Store.ListProjects(ctx, orDefault(in.Limit, 50), clampOffset(in.Offset))
 		return jsonResult(projects, err)
 	})
 	type projectGetIn struct {
@@ -290,7 +343,7 @@ func Build(d Deps) *mcp.Server {
 		Offset             int  `json:"offset,omitempty"`
 	}
 	addTool(d, server, "article_list", "List articles. Set includeUnpublished for drafts.", func(ctx context.Context, _ *mcp.CallToolRequest, in articleListIn) (*mcp.CallToolResult, error) {
-		articles, err := d.Store.ListArticles(ctx, in.IncludeUnpublished, orDefault(in.Limit, 50), in.Offset)
+		articles, err := d.Store.ListArticles(ctx, in.IncludeUnpublished, orDefault(in.Limit, 50), clampOffset(in.Offset))
 		return jsonResult(articles, err)
 	})
 	type articleCreateIn struct {
@@ -307,12 +360,13 @@ func Build(d Deps) *mcp.Server {
 	type articleUpdateIn struct {
 		ID          int64   `json:"id"`
 		Title       *string `json:"title,omitempty"`
+		Slug        *string `json:"slug,omitempty"`
 		Content     *string `json:"content,omitempty"`
 		IsPublished *bool   `json:"isPublished,omitempty"`
 	}
 	addTool(d, server, "article_update", "Update an article (title, slug, content, published).", func(ctx context.Context, _ *mcp.CallToolRequest, in articleUpdateIn) (*mcp.CallToolResult, error) {
 		article, err := d.Store.UpdateArticle(ctx, in.ID, agent.UpdateArticleRequest{
-			Title: in.Title, Content: in.Content, IsPublished: in.IsPublished,
+			Title: in.Title, Slug: in.Slug, Content: in.Content, IsPublished: in.IsPublished,
 		})
 		return jsonResult(article, err)
 	})
@@ -324,11 +378,15 @@ func Build(d Deps) *mcp.Server {
 		HTML    string `json:"html" jsonschema:"HTML email body"`
 	}
 	addTool(d, server, "email_send", "Send a client email (progress reports, decisions). Non-money only.", func(ctx context.Context, _ *mcp.CallToolRequest, in emailSendIn) (*mcp.CallToolResult, error) {
+		if msg := validateEmailSend(in.To, in.Subject, in.HTML); msg != "" {
+			return errResult(msg), nil
+		}
 		if d.Notifier == nil {
 			return errResult("email delivery is not configured"), nil
 		}
 		if err := d.Notifier.SendEmail(ctx, in.To, in.Subject, in.HTML); err != nil {
-			return errResult(err.Error()), nil
+			slog.WarnContext(ctx, "mcp email_send failed", "error", err)
+			return errResult("email delivery failed"), nil
 		}
 		return jsonResult(map[string]any{"to": in.To, "accepted": true}, nil)
 	})
@@ -405,18 +463,54 @@ func addTool[In any](d Deps, server *mcp.Server, name, desc string, handler func
 	if !ok || outSchema == "" {
 		panic("mcpserver: tool has no output schema: " + name)
 	}
+	title, ok := toolTitles[name]
+	if !ok || title == "" {
+		panic("mcpserver: tool has no title: " + name)
+	}
+	hints.Title = title
 	mcp.AddTool(server, &mcp.Tool{Name: name, Description: desc, Annotations: &hints, OutputSchema: outputSchemaFor(name)},
 		func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 			actor, ok := agencyauth.ActorFrom(ctx)
 			if !ok || actor.Type != "agent" || !agencyauth.HasAgentToolScopes(actor.Scopes, required) {
+				// Authorization probing by an under-scoped key is the
+				// highest-signal audit event — record it too.
+				if d.Audit != nil {
+					d.Audit(ctx, actor.APIKeyID, name, false, "forbidden:"+strings.Join(required, ","))
+				}
 				return errResult("forbidden: api key missing tool scope " + strings.Join(required, ", ")), nil, nil
 			}
-			res, herr := handler(ctx, req, in)
+			// Per-tool deadline: reads 15s, writes 30s, email 20s
+			// (Resend client is 15s). Pool statement_timeout is the
+			// backstop; ctx cancellation stops the wait promptly.
+			timeout := toolTimeout(name)
+			tctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			start := time.Now()
+			res, herr := handler(tctx, req, in)
 			if d.Audit != nil {
-				d.Audit(ctx, actor.APIKeyID, name, herr == nil && res != nil && !res.IsError, auditDetail(res, herr))
+				// Detached write: a client disconnect right after a
+				// successful write must not lose the audit row.
+				actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				d.Audit(actx, actor.APIKeyID, name, herr == nil && res != nil && !res.IsError, auditDetail(res, herr))
+				acancel()
+				_ = start
 			}
 			return res, nil, herr
 		})
+}
+
+// toolTimeout bounds one tool execution. Reads are sub-second-to-2s in
+// practice; the deadline exists to stop a pathological query/roow from
+// holding the request (and the connection) open.
+func toolTimeout(name string) time.Duration {
+	switch name {
+	case "email_send":
+		return 20 * time.Second
+	}
+	if hints, ok := toolHints[name]; ok && hints.ReadOnlyHint {
+		return 15 * time.Second
+	}
+	return 30 * time.Second
 }
 
 func orDefault(v, d int) int {
@@ -431,17 +525,90 @@ func orDefault(v, d int) int {
 	return v
 }
 
+// clampOffset bounds caller offset: negative offsets are SQL errors,
+// giant offsets are deep-scan abuse. Mirrors the REST pagination cap.
+func clampOffset(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 1_000_000 {
+		return 1_000_000
+	}
+	return v
+}
+
+// maxResultBytes caps a single tool result. List endpoints already
+// paginate; this is the backstop so a pathological row (a huge article
+// body, say) cannot blow a model's context or the response budget.
+const maxResultBytes = 256 << 10
+
+// validateEmailSend mirrors the REST /agent/email/send checks plus
+// length caps, so MCP cannot mail unbounded bodies through Resend.
+func validateEmailSend(to, subject, html string) string {
+	to = strings.TrimSpace(to)
+	if to == "" || !strings.Contains(to, "@") || len(to) > 320 {
+		return "invalid argument: to must be a valid email address"
+	}
+	if strings.TrimSpace(subject) == "" || len(subject) > 200 {
+		return "invalid argument: subject is required (max 200 chars)"
+	}
+	if strings.TrimSpace(html) == "" || len(html) > 100_000 {
+		return "invalid argument: html is required (max 100000 chars)"
+	}
+	return ""
+}
+
+// sanitizeToolError maps store errors to stable client text. Raw pgx
+// errors leak SQLSTATEs, constraint and table names — the REST plane
+// already refuses this; MCP must too. Detail stays in server logs.
+func sanitizeToolError(err error) string {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "not found: no record matches the given id"
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "violates unique constraint"),
+		strings.Contains(msg, "violates check constraint"),
+		strings.Contains(msg, "violates foreign key constraint"):
+		return "invalid argument: the change conflicts with existing data"
+	case strings.Contains(msg, "invalid input syntax for type uuid"),
+		strings.Contains(msg, "invalid input syntax for type bigint"):
+		return "invalid argument: malformed id"
+	case strings.Contains(msg, "duplicate key"):
+		return "invalid argument: the change conflicts with existing data"
+	default:
+		return "operation failed"
+	}
+}
+
 func jsonResult(v any, err error) (*mcp.CallToolResult, error) {
 	if err != nil {
-		return errResult(err.Error()), nil
+		slog.Warn("mcp tool failed", "error", err)
+		return errResult(sanitizeToolError(err)), nil
 	}
 	raw, merr := json.Marshal(v)
 	if merr != nil {
 		return errResult(merr.Error()), nil
 	}
-	return &mcp.CallToolResult{
+	truncated := false
+	if len(raw) > maxResultBytes {
+		raw = raw[:maxResultBytes]
+		truncated = true
+	}
+	res := &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
-	}, nil
+	}
+	// Structured content mirrors the text payload for hosts that read
+	// structuredContent; the text copy keeps older hosts working.
+	// A truncated payload is NOT valid JSON — only attach structured
+	// content when complete.
+	if !truncated {
+		var structured any
+		if jerr := json.Unmarshal(raw, &structured); jerr == nil {
+			res.StructuredContent = structured
+		}
+	}
+	return res, nil
 }
 
 func errResult(msg string) *mcp.CallToolResult {

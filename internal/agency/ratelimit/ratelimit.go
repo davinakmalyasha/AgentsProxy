@@ -59,6 +59,14 @@ func (l *RateLimiter) Limit(next http.Handler) http.Handler {
 			return
 		}
 		if int(n) > l.limit {
+			// Seconds until the fixed window rolls over — honest
+			// Retry-After instead of a bare 429.
+			nowUnix := time.Now().Unix()
+			retryAfter := windowSecs - (nowUnix % windowSecs)
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(retryAfter, 10))
 			response.TooManyRequests(w, "Too many requests, please try again later.")
 			return
 		}

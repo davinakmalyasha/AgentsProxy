@@ -350,23 +350,39 @@ func emptySeries(days int) []DayPoint {
 // Requests/errors come from telemetry_daily (API traffic, accumulating from
 // the per-project release forward); older days read 0, honestly.
 func (s *Store) agencySeries(ctx context.Context, days int) ([]DayPoint, error) {
+	// One grouped range scan per source (no ::date casts, so created_at
+	// indexes apply) LEFT JOINed onto the gap-filled day spine.
 	rows, err := s.pool.Query(ctx, `WITH days AS (
 			SELECT generate_series(
 				date_trunc('day', now() - (($1 || ' days')::interval))::date,
 				date_trunc('day', now())::date, '1 day')::date AS day
+		), ord AS (
+			SELECT date_trunc('day', created_at)::date AS day, count(*) AS n,
+				COALESCE(SUM(total_amount) FILTER (WHERE EXISTS (
+					SELECT 1 FROM payments p WHERE p.order_id = orders.id AND p.payment_status = 'PAID')), 0) AS rev
+			FROM orders WHERE deleted_at IS NULL
+			AND created_at >= date_trunc('day', now() - (($1 || ' days')::interval))
+			GROUP BY 1
+		), ld AS (
+			SELECT date_trunc('day', created_at)::date AS day, count(*) AS n
+			FROM leads WHERE deleted_at IS NULL
+			AND created_at >= date_trunc('day', now() - (($1 || ' days')::interval))
+			GROUP BY 1
+		), au AS (
+			SELECT date_trunc('day', created_at)::date AS day, count(*) AS n
+			FROM audit_logs
+			WHERE created_at >= date_trunc('day', now() - (($1 || ' days')::interval))
+			GROUP BY 1
 		)
 		SELECT d.day,
-			(SELECT count(*) FROM orders o WHERE o.deleted_at IS NULL AND o.created_at::date = d.day),
-			(SELECT count(*) FROM leads l WHERE l.deleted_at IS NULL AND l.created_at::date = d.day),
-			(SELECT COALESCE(SUM(o.total_amount), 0) FROM orders o
-				WHERE o.deleted_at IS NULL AND o.created_at::date = d.day
-				AND EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.payment_status = 'PAID')),
-			(SELECT count(*) FROM audit_logs a WHERE a.created_at::date = d.day),
-			COALESCE((SELECT t.requests FROM public.telemetry_daily t
-				WHERE t.project_slug = 'dfd-agency' AND t.day = d.day), 0),
-			COALESCE((SELECT t.errors FROM public.telemetry_daily t
-				WHERE t.project_slug = 'dfd-agency' AND t.day = d.day), 0)
-		FROM days d ORDER BY d.day`, fmt.Sprintf("%d", days-1))
+			COALESCE(o.n, 0), COALESCE(l.n, 0), COALESCE(o.rev, 0), COALESCE(a.n, 0),
+			COALESCE(t.requests, 0), COALESCE(t.errors, 0)
+		FROM days d
+		LEFT JOIN ord o ON o.day = d.day
+		LEFT JOIN ld l ON l.day = d.day
+		LEFT JOIN au a ON a.day = d.day
+		LEFT JOIN public.telemetry_daily t ON t.project_slug = 'dfd-agency' AND t.day = d.day
+		ORDER BY d.day`, fmt.Sprintf("%d", days-1))
 	if err != nil {
 		return nil, err
 	}
@@ -391,13 +407,18 @@ func (s *Store) proxySeries(ctx context.Context, schema string, days int) ([]Day
 			SELECT generate_series(
 				date_trunc('day', now() - (($1 || ' days')::interval))::date,
 				date_trunc('day', now())::date, '1 day')::date AS day
+		), rec AS (
+			SELECT date_trunc('day', created_at)::date AS day, count(*) AS n
+			FROM `+tn+`
+			WHERE created_at >= date_trunc('day', now() - (($1 || ' days')::interval))
+			GROUP BY 1
 		)
-		SELECT d.day, (SELECT count(*) FROM `+tn+` t WHERE t.created_at::date = d.day),
-			COALESCE((SELECT td.requests FROM public.telemetry_daily td
-				WHERE td.project_slug = $2 AND td.day = d.day), 0),
-			COALESCE((SELECT td.errors FROM public.telemetry_daily td
-				WHERE td.project_slug = $2 AND td.day = d.day), 0)
-		FROM days d ORDER BY d.day`, fmt.Sprintf("%d", days-1), slug)
+		SELECT d.day, COALESCE(r.n, 0),
+			COALESCE(td.requests, 0), COALESCE(td.errors, 0)
+		FROM days d
+		LEFT JOIN rec r ON r.day = d.day
+		LEFT JOIN public.telemetry_daily td ON td.project_slug = $2 AND td.day = d.day
+		ORDER BY d.day`, fmt.Sprintf("%d", days-1), slug)
 	if err != nil {
 		return nil, err
 	}

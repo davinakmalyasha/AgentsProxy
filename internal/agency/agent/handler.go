@@ -463,7 +463,7 @@ func pagination(r *http.Request) (limit, offset int) {
 		limit = 200
 	}
 	if raw := r.URL.Query().Get("offset"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 && v <= 1_000_000 {
 			offset = v
 		}
 	}

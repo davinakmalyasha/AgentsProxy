@@ -13,8 +13,24 @@ POST https://agents-proxy-nine.vercel.app/mcp
 ```
 
 Streamable HTTP transport, **stateless** (no session pinning; every request
-is independent). Protocol version: MCP 2025-03-26 via
-`github.com/modelcontextprotocol/go-sdk` v1.9.
+is independent). Protocol pinned to **2025-11-25** (2025-06-18 negotiation
+also answered) via `github.com/modelcontextprotocol/go-sdk` v1.9. Server
+identity at `initialize`: name `dfd-agency`, title "DFD Agency", version
+below, with server instructions describing the non-money boundary.
+
+**Authentication model (honest boundary):** this is a *private* MCP server
+using scoped API keys — not an OAuth 2.1 resource server. 401/403 responses
+carry an RFC 6750 `WWW-Authenticate: Bearer scope="…"` challenge, but there
+is deliberately **no** RFC 9728 protected-resource metadata and no
+`resource_metadata` parameter, because no authorization server exists to
+point at. OAuth-only connector directories therefore cannot auto-connect;
+header-capable hosts (the documented setup below) work today. Adopting a
+real OAuth AS (discovery + PRM + audience-validated tokens) is a separate,
+deliberate programme — see "Versioning & changelog".
+
+Not supported (by design, stateless): sampling, elicitation, roots, and
+server→client requests of any kind. The SDK requires `Accept` to include
+both `application/json` and `text/event-stream`.
 
 ## Authentication
 
@@ -92,13 +108,25 @@ tools and gate writes per their own policy — the server enforces scopes
 regardless.
 
 Every tool also declares an **output schema** (lenient: identity fields
-required, `additionalProperties: true`) so hosts can validate result
-shape. v1.1.0 added output schemas + call auditing; the tool list and
-scopes are unchanged from v1.0.0.
+required, `additionalProperties: true`) and every success returns
+`structuredContent` mirroring the text JSON payload, as the protocol
+requires when an output schema is present. Results are byte-capped
+(256 KiB, truncated text-only with no structured mirror) so one call
+cannot blow a context window. Errors are sanitized to stable client
+text (`not found`, `invalid argument`, `operation failed`) — raw SQL
+errors never reach the model; detail stays in server logs.
 
-Every authorized call is written to `audit_logs`
+Every call — including scope-forbidden ones — is written to `audit_logs`
 (`mcp.tool_ok` / `mcp.tool_denied`, key id + tool + outcome; never
-arguments or bodies).
+arguments or bodies), written with a detached context so a client
+disconnect cannot lose the row. Per-tool deadlines: reads 15s, writes
+30s, email 20s. Rate limiting is **per API key** (60/min) inside the
+guard, plus a per-IP pre-auth bucket (60/min) that bounds key probing.
+
+Deprecation convention: a tool slated for removal is announced in its
+description + these docs at least one minor version ahead, keeps
+responding during the window, and is removed only in a major bump.
+Usage during the window is visible in `audit_logs` (`mcp.tool_ok`).
 
 ## Host configuration examples (generic)
 
@@ -126,16 +154,31 @@ claude mcp add --transport http dfd-agency \
 
 ## Versioning
 
-Server identity: `dfd-agency`, version `1.0.0`. Additive tools/hints are
-minor changes; removing or re-scoping a tool is a major change and will
-bump the version. Scope-policy changes are security changes: they are
-reviewed like auth code.
+Server identity: `dfd-agency`, version `1.1.0` (asserted by the
+conformance test against the negotiated protocol too). Additive
+tools/hints are minor changes; removing or re-scoping a tool is a major
+change and will bump the version. Scope-policy changes are security
+changes: they are reviewed like auth code.
+
+Changelog:
+- **1.1.0** — output schemas declared *and* returned as
+  `structuredContent`; protocol pinned to 2025-11-25; initialize
+  instructions/titles; sanitized tool errors; per-key rate limits;
+  per-tool deadlines; forbidden calls audited; `WWW-Authenticate`
+  scope challenges. Tool list and scopes unchanged from 1.0.0.
+- **1.0.0** — initial surface: 21 non-money tools, per-tool scopes,
+  annotations, call auditing.
 
 ## Failure semantics
 
 - Missing scope → tool error `forbidden: api key missing tool scope …`
+  (and an HTTP 403 `insufficient_scope`-style challenge is NOT used:
+  with static keys the tool error is the self-correction channel)
+- Missing/invalid key → HTTP 401 with `WWW-Authenticate: Bearer scope="agent:read"`
 - Email unconfigured on the server → `email delivery is not configured`
   (honest failure; nothing is queued or faked)
+- Store failures → sanitized tool errors (`not found` /
+  `invalid argument` / `operation failed`); raw DB errors stay in logs
 - Unknown tool / bad args → standard MCP/SDK errors
 
 There is deliberately **no** WhatsApp tool: WhatsApp automation was

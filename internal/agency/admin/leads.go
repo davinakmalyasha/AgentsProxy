@@ -87,7 +87,7 @@ func (s *Store) GetLead(ctx context.Context, id int64) (*AdminLead, error) {
 	l.Message = textPtr(msg)
 
 	rows, err := s.pool.Query(ctx, `SELECT id, status, total_amount, created_at FROM orders
-		WHERE lead_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC`, id)
+		WHERE lead_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 500`, id)
 	if err != nil {
 		return nil, err
 	}

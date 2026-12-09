@@ -46,7 +46,7 @@ func (s *Store) ListPackages(ctx context.Context, includeInactive, hasDiscount b
 		where += ` AND discount_price IS NOT NULL`
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+packageColumns+` FROM packages `+
-		where+` ORDER BY sort_order ASC`)
+		where+` ORDER BY sort_order ASC LIMIT 500`)
 	if err != nil {
 		return nil, err
 	}
@@ -68,9 +68,12 @@ func (s *Store) GetPackageBySlug(ctx context.Context, slug string) (*Package, er
 		WHERE slug = $1 AND deleted_at IS NULL AND is_active = TRUE`, slug))
 }
 
+// projectColumns never selects domain_expiry_date: public portfolio
+// payloads must not leak operational domain data (admin/agent stores
+// keep their own column lists).
 const projectColumns = `id, order_id, title, slug, client_name, category, thumbnail_url, description,
 	tech_stack, duration, testimonial_quote, testimonial_author, maintenance_status,
-	domain_expiry_date, completion_date, seo_title, seo_description, views_count, is_featured, created_at, updated_at`
+	completion_date, seo_title, seo_description, views_count, is_featured, created_at, updated_at`
 
 // ListProjects returns portfolio projects newest first.
 func (s *Store) ListProjects(ctx context.Context, limit, offset int) ([]Project, error) {
@@ -203,14 +206,13 @@ func scanProject(row pgx.Row) (*Project, error) {
 		techStack []byte
 		quote     pgtype.Text
 		author    pgtype.Text
-		expiry    pgtype.Timestamptz
 		completed pgtype.Timestamptz
 		seoTitle  pgtype.Text
 		seoDesc   pgtype.Text
 	)
 	if err := row.Scan(&p.ID, &orderID, &p.Title, &p.Slug, &p.ClientName, &p.Category, &thumb,
 		&p.Description, &techStack, &p.Duration, &quote, &author, &p.MaintenanceStatus,
-		&expiry, &completed, &seoTitle, &seoDesc, &p.ViewsCount, &p.IsFeatured, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&completed, &seoTitle, &seoDesc, &p.ViewsCount, &p.IsFeatured, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
 	}
 	p.OrderID = uuidPtr(orderID)
@@ -218,7 +220,6 @@ func scanProject(row pgx.Row) (*Project, error) {
 	p.TechStack = jsonRaw(techStack)
 	p.TestimonialQuote = textPtr(quote)
 	p.TestimonialAuthor = textPtr(author)
-	p.DomainExpiryDate = timePtr(expiry)
 	p.CompletionDate = timePtr(completed)
 	p.SEOTitle = textPtr(seoTitle)
 	p.SEODescription = textPtr(seoDesc)

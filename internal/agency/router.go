@@ -30,6 +30,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/misc"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/notify"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/ratelimit"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/telemetry"
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 )
@@ -98,8 +99,11 @@ func NewRouter(d Deps) chi.Router {
 
 	cookieAuth := agencyauth.CookieAuth(d.JWTSecret, d.Pool, d.JWTTTL, d.SecureCookie)
 	originAllowed := func(origin string) bool {
+		// Wildcard "*" is a CORS-read convenience only: it must never
+		// satisfy the cookie-mutation origin check (a compromised
+		// sibling subdomain would otherwise pass SameOrigin).
 		for _, allowed := range d.AllowOrigins {
-			if allowed == "*" || allowed == origin {
+			if allowed != "*" && allowed == origin {
 				return true
 			}
 		}
@@ -157,7 +161,9 @@ func NewRouter(d Deps) chi.Router {
 		r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
 		agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
 		agentH.RegisterRoutes(r)
-		r.With(agencyauth.APIKeyAuth(d.Pool, "agent", "comms:send")).
+		// comms:send checked against the already-authenticated actor —
+		// no second key lookup per email request.
+		r.With(requireCommsScope).
 			Post("/email/send", http.HandlerFunc(agentH.EmailSend))
 	})
 
@@ -182,9 +188,22 @@ func NewAgentRouter(d Deps) chi.Router {
 	r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
 	agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
 	agentH.RegisterRoutes(r)
-	r.With(agencyauth.APIKeyAuth(d.Pool, "agent", "comms:send")).
+	r.With(requireCommsScope).
 		Post("/email/send", http.HandlerFunc(agentH.EmailSend))
 	return r
+}
+
+// requireCommsScope gates comms routes on the actor APIKeyAuth already
+// resolved (one DB lookup per request, not two).
+func requireCommsScope(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := agencyauth.ActorFrom(r.Context())
+		if !ok || actor.Type != "agent" || !agencyauth.HasScope(actor.Scopes, "comms:send") {
+			response.Forbidden(w, "Forbidden: api key missing scope comms:send")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // NewMCPHandler builds the MCP streamable-HTTP handler (bearer-guarded by

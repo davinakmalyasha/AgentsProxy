@@ -55,6 +55,22 @@ var allowedExt = map[string]bool{
 	".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true,
 }
 
+// uploadTypeMatchesExt requires the sniffed content type to agree with
+// the claimed extension family (GIF bytes named .png are rejected).
+func uploadTypeMatchesExt(ext, ct string) bool {
+	switch ext {
+	case ".jpg", ".jpeg":
+		return ct == "image/jpeg"
+	case ".png":
+		return ct == "image/png"
+	case ".webp":
+		return ct == "image/webp"
+	case ".gif":
+		return ct == "image/gif"
+	}
+	return false
+}
+
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.SupabaseURL == "" || h.cfg.SupabaseServiceKey == "" {
 		response.Fail(w, http.StatusNotImplemented,
@@ -91,8 +107,9 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		response.BadRequest(w, "File too large (max 5MB) or empty")
 		return
 	}
-	if ct := http.DetectContentType(data); !strings.HasPrefix(ct, "image/") {
-		response.ValidationError(w, "File content is not an image", map[string]string{"file": "invalid content"})
+	ct := http.DetectContentType(data)
+	if !strings.HasPrefix(ct, "image/") || !uploadTypeMatchesExt(ext, ct) {
+		response.ValidationError(w, "File content does not match its extension", map[string]string{"file": "invalid content"})
 		return
 	}
 
@@ -117,7 +134,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Header.Set("Authorization", "Bearer "+h.cfg.SupabaseServiceKey)
 	req.Header.Set("apikey", h.cfg.SupabaseServiceKey)
-	req.Header.Set("Content-Type", http.DetectContentType(data))
+	req.Header.Set("Content-Type", ct)
 	resp, err := h.client.Do(req)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "supabase upload failed", "error", err)

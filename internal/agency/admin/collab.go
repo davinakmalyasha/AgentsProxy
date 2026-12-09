@@ -35,7 +35,7 @@ func (s *Store) ListNotes(ctx context.Context, orderID string) ([]AdminNote, err
 	rows, err := s.pool.Query(ctx, `SELECT n.id, n.order_id, n.content, n.is_public, n.is_client,
 			n.author_id, u.username, n.is_edited, n.is_deleted, n.parent_id, n.created_at, n.updated_at
 		FROM order_notes n LEFT JOIN users u ON u.id = n.author_id
-		WHERE n.order_id = $1 AND n.is_deleted = FALSE ORDER BY n.created_at ASC`, orderID)
+		WHERE n.order_id = $1 AND n.is_deleted = FALSE ORDER BY n.created_at ASC LIMIT 500`, orderID)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +144,7 @@ type Resource struct {
 // ListResources returns order resources.
 func (s *Store) ListResources(ctx context.Context, orderID string) ([]Resource, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id, order_id, title, url, icon, created_at FROM order_resources
-		WHERE order_id = $1 ORDER BY created_at DESC`, orderID)
+		WHERE order_id = $1 ORDER BY created_at DESC LIMIT 500`, orderID)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +262,7 @@ type Milestone struct {
 func (s *Store) ListMilestones(ctx context.Context, orderID string) ([]Milestone, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id, order_id, title, description, cover_url, category, status,
 		notify_client, created_by_id, created_at, updated_at FROM order_milestones
-		WHERE order_id = $1 ORDER BY created_at ASC`, orderID)
+		WHERE order_id = $1 ORDER BY created_at ASC LIMIT 500`, orderID)
 	if err != nil {
 		return nil, err
 	}

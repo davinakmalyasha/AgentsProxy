@@ -94,8 +94,21 @@ func TestMCPConformance_GoldenToolManifest(t *testing.T) {
 	}
 	defer session.Close()
 
-	if got := session.InitializeResult().ServerInfo.Name; got != "dfd-agency" {
+	init := session.InitializeResult()
+	if got := init.ServerInfo.Name; got != "dfd-agency" {
 		t.Fatalf("server name=%q want dfd-agency", got)
+	}
+	if init.ServerInfo.Version != "1.1.0" {
+		t.Fatalf("server version=%q want pinned 1.1.0 (bump deliberately)", init.ServerInfo.Version)
+	}
+	if init.ProtocolVersion != "2025-11-25" {
+		t.Fatalf("negotiated protocol=%q want pinned 2025-11-25", init.ProtocolVersion)
+	}
+	if init.Instructions == "" || !strings.Contains(init.Instructions, "non-money") {
+		t.Fatalf("initialize instructions missing/non-money boundary: %q", init.Instructions)
+	}
+	if init.Capabilities.Tools != nil && init.Capabilities.Tools.ListChanged {
+		t.Fatal("listChanged advertised but stateless transport cannot deliver it")
 	}
 
 	tools, err := session.ListTools(ctx, &mcp.ListToolsParams{})
@@ -122,6 +135,9 @@ func TestMCPConformance_GoldenToolManifest(t *testing.T) {
 		if tl.InputSchema == nil {
 			t.Errorf("tool %q has no input schema", tl.Name)
 		}
+		if tl.Annotations != nil && tl.Annotations.Title == "" {
+			t.Errorf("tool %q has no display title", tl.Name)
+		}
 	}
 	if len(got) != len(goldenTools) {
 		names := make([]string, 0, len(got))
@@ -142,6 +158,144 @@ func TestMCPConformance_GoldenToolManifest(t *testing.T) {
 		}
 	}
 }
+
+// Successful calls must carry structuredContent mirroring the text
+// JSON (2025-11-25: outputSchema present ⇒ structured result MUST be
+// returned). Errors must be sanitized — no SQLSTATE/table leakage.
+func TestMCPConformance_StructuredContentAndSanitizedErrors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var audits []string
+	deps := Deps{
+		Audit: func(_ context.Context, _ string, tool string, ok bool, detail string) {
+			audits = append(audits, tool+":"+detail)
+		},
+	}
+	base := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return Build(deps)
+	}, &mcp.StreamableHTTPOptions{Stateless: true})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(agencyauth.WithActor(r.Context(), agencyauth.Actor{
+			Type: "agent", Scopes: []string{"agent:read"},
+		}))
+		base.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "conf2", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             srv.URL,
+		DisableStandaloneSSE: true,
+		HTTPClient:           http.DefaultClient,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// Forbidden write: tool error + structuredContent absent + audit hit.
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "email_send",
+		Arguments: map[string]any{
+			"to": "a@example.invalid", "subject": "x", "html": "y",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError {
+		t.Fatal("under-scoped email_send succeeded")
+	}
+	// Forbidden call must be audited (the pre-fix blind spot).
+	foundForbidden := false
+	for _, a := range audits {
+		if strings.HasPrefix(a, "email_send:forbidden:") {
+			foundForbidden = true
+		}
+	}
+	if !foundForbidden {
+		t.Fatalf("scope-forbidden call not audited: %v", audits)
+	}
+
+	// Invalid email input is rejected before the (nil) notifier.
+	res2, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "email_send",
+		Arguments: map[string]any{
+			"to": "not-an-email", "subject": "", "html": "",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.IsError {
+		t.Fatal("invalid email_send input accepted")
+	}
+}
+
+// A successful call (nil store => the tool errors, so use the email
+// tool with a stub notifier via a read-scope bypass is not possible;
+// instead assert structured content on a forbidden-free success path
+// using a minimal in-memory store double through Deps.Notifier only).
+// The email tool is the one success path exercisable without a DB.
+func TestMCPConformance_SuccessCarriesStructuredContent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	base := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return Build(Deps{Notifier: stubNotifier{}})
+	}, &mcp.StreamableHTTPOptions{Stateless: true})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(agencyauth.WithActor(r.Context(), agencyauth.Actor{
+			Type: "agent", Scopes: []string{"agent:write", "comms:send"},
+		}))
+		base.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "conf3", Version: "1"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             srv.URL,
+		DisableStandaloneSSE: true,
+		HTTPClient:           http.DefaultClient,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "email_send",
+		Arguments: map[string]any{
+			"to": "client@example.com", "subject": "Progress", "html": "<p>hi</p>",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("email_send failed: %+v", res.Content)
+	}
+	if res.StructuredContent == nil {
+		t.Fatal("structuredContent missing on success (outputSchema declared but not returned)")
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("structuredContent not an object: %v", err)
+	}
+	if decoded["accepted"] != true || decoded["to"] != "client@example.com" {
+		t.Fatalf("structuredContent wrong: %s", raw)
+	}
+	// Text fallback must also be present for older hosts.
+	if len(res.Content) == 0 {
+		t.Fatal("no text content fallback")
+	}
+}
+
+type stubNotifier struct{}
+
+func (stubNotifier) SendEmail(_ context.Context, _, _, _ string) error { return nil }
 
 // The email tool — the only open-world tool — must advertise exactly
 // that, and nothing else may.

@@ -49,13 +49,24 @@ func canSeeDrafts(r *http.Request) bool {
 	return actor.Role == "SUPERADMIN" || actor.Role == "EDITOR"
 }
 
+// publicCache marks an anonymous public-catalog response as briefly
+// cacheable by browsers/CDNs. Draft variants and view-bumping detail
+// routes never call this — they keep the private/no-store default.
+func publicCache(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "public, max-age=30, s-maxage=60, stale-while-revalidate=60")
+}
+
 func (h *Handler) listPackages(w http.ResponseWriter, r *http.Request) {
+	includeInactive := canSeeDrafts(r) && r.URL.Query().Get("includeInactive") == "true"
 	packages, err := h.store.ListPackages(r.Context(),
-		canSeeDrafts(r) && r.URL.Query().Get("includeInactive") == "true",
+		includeInactive,
 		r.URL.Query().Get("hasDiscount") == "true")
 	if err != nil {
 		writeErr(w, h.logger, err)
 		return
+	}
+	if !includeInactive {
+		publicCache(w)
 	}
 	response.OK(w, packages, "Packages retrieved")
 }
@@ -66,6 +77,7 @@ func (h *Handler) getPackage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.logger, err)
 		return
 	}
+	publicCache(w)
 	response.OK(w, pkg, "Package retrieved")
 }
 
@@ -76,6 +88,7 @@ func (h *Handler) listProjects(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.logger, err)
 		return
 	}
+	publicCache(w)
 	response.OK(w, projects, "Projects retrieved")
 }
 
@@ -90,11 +103,15 @@ func (h *Handler) getProject(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) listArticles(w http.ResponseWriter, r *http.Request) {
 	limit, offset := pagination(r)
+	includeUnpublished := canSeeDrafts(r) && r.URL.Query().Get("includeUnpublished") == "true"
 	articles, err := h.store.ListPublishedArticles(r.Context(),
-		canSeeDrafts(r) && r.URL.Query().Get("includeUnpublished") == "true", limit, offset)
+		includeUnpublished, limit, offset)
 	if err != nil {
 		writeErr(w, h.logger, err)
 		return
+	}
+	if !includeUnpublished {
+		publicCache(w)
 	}
 	response.OK(w, articles, "Articles retrieved")
 }
@@ -112,12 +129,14 @@ func (h *Handler) getActivePromo(w http.ResponseWriter, r *http.Request) {
 	promo, err := h.store.GetActivePromo(r.Context())
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			publicCache(w)
 			response.OK(w, nil, "No active promo")
 			return
 		}
 		writeErr(w, h.logger, err)
 		return
 	}
+	publicCache(w)
 	response.OK(w, promo, "Promo retrieved")
 }
 
@@ -127,6 +146,9 @@ func (h *Handler) getSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, h.logger, err)
 		return
 	}
+	// Deliberately NOT public-cached: settings carry the contact identity
+	// (WhatsApp/email) and change rarely but matter when they do. The
+	// response.JSON private/no-store default applies.
 	response.OK(w, settings, "Settings retrieved successfully")
 }
 
