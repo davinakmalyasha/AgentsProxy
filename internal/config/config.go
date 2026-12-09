@@ -195,6 +195,15 @@ type Config struct {
 	MCPEmailDailyCap             int
 	MCPEmailDailyCapExplicitZero bool
 	MCPEmailDailyCapInvalid      bool
+	// DFDRevalidateURL/DFDRevalidateSecret enable on-demand busts of the
+	// DFDWebsite (Next.js) frontend cache after agency content mutations:
+	// POST {DFDRevalidateURL}/api/revalidate with Bearer
+	// DFDRevalidateSecret (must match the frontend's REVALIDATE_SECRET).
+	// URL is a bare origin (scheme + host, no path). Both halves must be
+	// set; exactly one set disables the client and warns loudly at
+	// production/staging boot.
+	DFDRevalidateURL    string
+	DFDRevalidateSecret string
 }
 
 func Load() (*Config, error) {
@@ -246,6 +255,8 @@ func Load() (*Config, error) {
 		VAPIDPublicKey:      os.Getenv("VAPID_PUBLIC_KEY"),
 		VAPIDPrivateKey:     os.Getenv("VAPID_PRIVATE_KEY"),
 		VAPIDSubject:        getenv("VAPID_SUBJECT", "mailto:admin@localhost"),
+		DFDRevalidateURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("DFD_REVALIDATE_URL")), "/"),
+		DFDRevalidateSecret: strings.TrimSpace(os.Getenv("DFD_REVALIDATE_SECRET")),
 	}
 	// Numeric knobs are strict: a typo or a negative value is a boot
 	// error, never a silent fallback to a different limit. A silent
@@ -449,6 +460,12 @@ func Load() (*Config, error) {
 		u, err := url.Parse("https://" + c.PublicAPIHost)
 		if err != nil || u.Host != c.PublicAPIHost || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return nil, errors.New("PUBLIC_API_HOST must be a bare canonical hostname (optional port, no scheme/path)")
+		}
+	}
+	if c.DFDRevalidateURL != "" {
+		u, err := url.Parse(c.DFDRevalidateURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return nil, errors.New("DFD_REVALIDATE_URL must be a bare origin (scheme + host, no path/query), e.g. https://dfdagency.vercel.app")
 		}
 	}
 	if c.AgencyJWTSecret != "" && len(c.AgencyJWTSecret) < 32 {
@@ -958,7 +975,7 @@ func splitCSV(s string) []string {
 // String redacts secrets for safe logging.
 func (c *Config) String() string {
 	return fmt.Sprintf(
-		"Config{port=%s env=%s db=%s platform=%s agency=%s auth=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm mcp_email_daily_cap=%d origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s public_api=%s}",
+		"Config{port=%s env=%s db=%s platform=%s agency=%s auth=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm mcp_email_daily_cap=%d origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s public_api=%s dfd_revalidate_url=%s dfd_revalidate_token=%t}",
 		c.Port, c.Env, redactDSN(c.DatabaseURL), redactDSN(c.PlatformDatabaseURL), redactDSN(c.AgencyDatabaseURL), redactDSN(c.AuthDatabaseURL), redactDSN(c.DatabaseAdminURL), redactDSN(c.RedisURL), redactDSN(c.LLMBaseURL), c.LLMModel,
 		redact(c.AdminAPIKey), c.MFAEncryptionKey != "", c.RequireOwnerMFA,
 		redact(c.ReportWorkerToken), c.MaxTokensPerReq, c.RateLimitPerMinute,
@@ -966,6 +983,7 @@ func (c *Config) String() string {
 		redactDSN(c.SentryDSN), c.SentryEnv, c.SentryRelease, c.TracesSampleRate,
 		c.DBPoolMin, c.DBPoolMax, c.DBSimpleProtocol, reportBackend(c), c.ReportBucket, c.ReportMaxBytes, c.VAPIDPrivateKey != "", c.BackgroundTickers, c.RunMigrations,
 		c.AllowRemoteDB, c.AllowInsecureDB, c.AgencyJWTSecret != "", c.AgencyFrontend, c.PublicAPIHost,
+		c.DFDRevalidateURL, c.DFDRevalidateSecret != "",
 	)
 }
 

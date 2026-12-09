@@ -110,6 +110,10 @@ func main() {
 	if cfg.Env == "production" && cfg.MCPEmailDailyCapExplicitZero {
 		slog.Warn("MCP_EMAIL_DAILY_CAP=0: daily email cap disabled in production")
 	}
+	if (cfg.Env == "production" || cfg.Env == "staging") && ((cfg.DFDRevalidateURL == "") != (cfg.DFDRevalidateSecret == "")) {
+		slog.Warn("DFD revalidation half-configured: DFD_REVALIDATE_URL and DFD_REVALIDATE_SECRET must both be set (frontend cache busts disabled until then)",
+			"url_present", cfg.DFDRevalidateURL != "", "token_present", cfg.DFDRevalidateSecret != "")
+	}
 	phase("config", cfgStart)
 
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), 2*time.Minute)

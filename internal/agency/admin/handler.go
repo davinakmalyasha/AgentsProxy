@@ -17,6 +17,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/docs"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/revalidate"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
@@ -28,11 +29,20 @@ type Handler struct {
 	pool        *pgxpool.Pool
 	logger      *slog.Logger
 	frontendURL string
+	// revalidator busts the DFDWebsite frontend cache after successful
+	// catalog mutations. Nil/disabled is a no-op (see WithRevalidator).
+	revalidator *revalidate.Client
 }
 
 // NewHandler builds an admin handler.
 func NewHandler(store *Store, docStore *docs.Store, pool *pgxpool.Pool, logger *slog.Logger, frontendURL string) *Handler {
 	return &Handler{store: store, docs: docStore, pool: pool, logger: logger, frontendURL: frontendURL}
+}
+
+// WithRevalidator sets the frontend cache revalidator (nil disables).
+func (h *Handler) WithRevalidator(c *revalidate.Client) *Handler {
+	h.revalidator = c
+	return h
 }
 
 // RegisterRoutes mounts admin chi routes (mounted under /api/v1).

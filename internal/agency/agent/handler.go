@@ -20,6 +20,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/emailledger"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/jsonarg"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/response"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/revalidate"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/worker"
 )
 
@@ -42,6 +43,9 @@ type Handler struct {
 	// EmailSend (0 disables). The router wires it from
 	// MCP_EMAIL_DAILY_CAP (config default 100).
 	emailDailyCap int
+	// revalidator busts the DFDWebsite frontend cache after successful
+	// project/article mutations. Nil/disabled is a no-op.
+	revalidator *revalidate.Client
 }
 
 // NewHandler builds an agent handler.
@@ -57,6 +61,19 @@ func NewHandler(store *Store, pool *pgxpool.Pool, logger *slog.Logger, notifier 
 func (h *Handler) WithEmailDailyCap(n int) *Handler {
 	h.emailDailyCap = n
 	return h
+}
+
+// WithRevalidator sets the frontend cache revalidator (nil disables).
+func (h *Handler) WithRevalidator(c *revalidate.Client) *Handler {
+	h.revalidator = c
+	return h
+}
+
+// bustRevalidate busts frontend cache tags synchronously post-commit
+// (see revalidate.Bust for the serverless rationale); failures are
+// logged there and never fail the mutation.
+func (h *Handler) bustRevalidate(ctx context.Context, tags ...string) {
+	revalidate.Bust(ctx, h.revalidator, h.logger, tags...)
 }
 
 // RegisterRoutes mounts every agent chi route (mounted under /api/v1/agent).
@@ -377,6 +394,7 @@ func (h *Handler) updateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	worker.Emit(r.Context(), h.pool, "project.updated", "project", itoa64(project.ID), project)
+	h.bustRevalidate(r.Context(), revalidate.TagProjects, revalidate.ProjectTag(project.Slug))
 	response.OK(w, project, "Project updated")
 }
 
@@ -412,6 +430,7 @@ func (h *Handler) createArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	worker.Emit(r.Context(), h.pool, "article.created", "article", itoa64(article.ID), article)
+	h.bustRevalidate(r.Context(), revalidate.TagArticles, revalidate.ArticleTag(article.Slug))
 	response.Created(w, article, "Article created")
 }
 
@@ -424,12 +443,21 @@ func (h *Handler) updateArticle(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	// On a slug rename the old detail page must be busted too; capture
+	// the old slug before the update (it is gone afterwards).
+	var oldSlug string
+	if h.revalidator.Enabled() && req.Slug != nil {
+		if old, err := h.store.GetArticle(r.Context(), id); err == nil {
+			oldSlug = old.Slug
+		}
+	}
 	article, err := h.store.UpdateArticle(r.Context(), id, req)
 	if err != nil {
 		writeStoreError(w, h.logger, err)
 		return
 	}
 	worker.Emit(r.Context(), h.pool, "article.updated", "article", itoa64(article.ID), article)
+	h.bustRevalidate(r.Context(), revalidate.TagArticles, revalidate.ArticleTag(article.Slug), revalidate.ArticleTag(oldSlug))
 	response.OK(w, article, "Article updated")
 }
 

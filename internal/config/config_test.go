@@ -99,6 +99,56 @@ func TestLoad_MCPEmailDailyCap(t *testing.T) {
 	})
 }
 
+func TestLoad_DFDRevalidate(t *testing.T) {
+	t.Run("both set, trailing slash stripped", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("DFD_REVALIDATE_URL", "https://dfdagency.vercel.app/")
+		t.Setenv("DFD_REVALIDATE_SECRET", "test-revalidate-secret")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if c.DFDRevalidateURL != "https://dfdagency.vercel.app" || c.DFDRevalidateSecret != "test-revalidate-secret" {
+			t.Errorf("url=%q secret-set=%t, want trimmed origin + secret", c.DFDRevalidateURL, c.DFDRevalidateSecret != "")
+		}
+		if s := c.String(); strings.Contains(s, "test-revalidate-secret") {
+			t.Errorf("config String leaked the revalidate secret: %s", s)
+		}
+	})
+	t.Run("half set still loads (boot warning is main.go's job)", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("DFD_REVALIDATE_URL", "https://dfdagency.vercel.app")
+		t.Setenv("DFD_REVALIDATE_SECRET", "")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if c.DFDRevalidateURL == "" || c.DFDRevalidateSecret != "" {
+			t.Errorf("url=%q secret=%q, want url set only", c.DFDRevalidateURL, c.DFDRevalidateSecret)
+		}
+	})
+	t.Run("unset defaults to disabled", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("DFD_REVALIDATE_URL", "")
+		t.Setenv("DFD_REVALIDATE_SECRET", "")
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		if c.DFDRevalidateURL != "" || c.DFDRevalidateSecret != "" {
+			t.Errorf("url=%q secret-set=%t, want both empty", c.DFDRevalidateURL, c.DFDRevalidateSecret != "")
+		}
+	})
+	t.Run("path-bearing URL is a boot error", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("DFD_REVALIDATE_URL", "https://dfdagency.vercel.app/some/path")
+		t.Setenv("DFD_REVALIDATE_SECRET", "x")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DFD_REVALIDATE_URL") {
+			t.Fatalf("expected DFD_REVALIDATE_URL error, got %v", err)
+		}
+	})
+}
+
 func TestLoad_ParseOrigins(t *testing.T) {
 	t.Setenv("DATABASE_URL", "x")
 	t.Setenv("LLM_API_KEY", "x")

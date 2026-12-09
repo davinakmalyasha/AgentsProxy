@@ -19,6 +19,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/agent"
 	agencyauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/emailledger"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/revalidate"
 )
 
 // agencyToolScopes is an explicit capability policy, not an inference from
@@ -131,6 +132,9 @@ type Deps struct {
 	// MCP_EMAIL_DAILY_CAP to 100; wire it explicitly (the zero value
 	// of an unwired Deps disables the cap).
 	EmailDailyCap int
+	// Revalidator busts the DFDWebsite frontend cache after successful
+	// project/article mutations. Nil/disabled is a no-op.
+	Revalidator *revalidate.Client
 	// ledger overrides the Pool-backed email ledger (tests inject a
 	// shared in-memory ledger; per-request Build() calls in prod are
 	// backed by the shared Pool instead).
@@ -387,6 +391,11 @@ func Build(d Deps) *mcp.Server {
 			TestimonialQuote: in.TestimonialQuote, TestimonialAuthor: in.TestimonialAuthor,
 			MaintenanceStatus: in.MaintenanceStatus, IsFeatured: in.IsFeatured,
 		})
+		// project_update cannot rename the slug, so the returned slug
+		// is the only detail tag. Bust synchronously post-commit.
+		if err == nil && project != nil {
+			revalidate.Bust(ctx, d.Revalidator, logger, revalidate.TagProjects, revalidate.ProjectTag(project.Slug))
+		}
 		return jsonResult(project, err)
 	})
 
@@ -409,6 +418,9 @@ func Build(d Deps) *mcp.Server {
 		article, err := d.Store.CreateArticle(ctx, agent.CreateArticleRequest{
 			Title: in.Title, Slug: in.Slug, Content: in.Content,
 		})
+		if err == nil && article != nil {
+			revalidate.Bust(ctx, d.Revalidator, logger, revalidate.TagArticles, revalidate.ArticleTag(article.Slug))
+		}
 		return jsonResult(article, err)
 	})
 	type articleUpdateIn struct {
@@ -419,9 +431,20 @@ func Build(d Deps) *mcp.Server {
 		IsPublished *bool   `json:"isPublished,omitempty"`
 	}
 	addTool(d, server, "article_update", "Update an article (title, slug, content, published).", func(ctx context.Context, _ *mcp.CallToolRequest, in articleUpdateIn) (*mcp.CallToolResult, error) {
+		// On a slug rename the old detail page must be busted too;
+		// capture the old slug before the update.
+		var oldSlug string
+		if d.Revalidator.Enabled() && in.Slug != nil {
+			if old, err := d.Store.GetArticle(ctx, in.ID); err == nil {
+				oldSlug = old.Slug
+			}
+		}
 		article, err := d.Store.UpdateArticle(ctx, in.ID, agent.UpdateArticleRequest{
 			Title: in.Title, Slug: in.Slug, Content: in.Content, IsPublished: in.IsPublished,
 		})
+		if err == nil && article != nil {
+			revalidate.Bust(ctx, d.Revalidator, logger, revalidate.TagArticles, revalidate.ArticleTag(article.Slug), revalidate.ArticleTag(oldSlug))
+		}
 		return jsonResult(article, err)
 	})
 
