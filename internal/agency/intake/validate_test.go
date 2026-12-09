@@ -17,6 +17,37 @@ func TestLeadValidation(t *testing.T) {
 	}
 }
 
+func TestLeadRequestBotFieldsJSON(t *testing.T) {
+	started := int64(1700000000000)
+	req := CreateLeadRequest{
+		Name: "Davin", Whatsapp: "+6281234567890",
+		Website: "", StartedAt: &started, TurnstileToken: "tok-1",
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back CreateLeadRequest
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Website != "" || back.StartedAt == nil || *back.StartedAt != started || back.TurnstileToken != "tok-1" {
+		t.Fatalf("round trip lost bot fields: %+v raw=%s", back, raw)
+	}
+	// The bot fields never affect core lead validation.
+	if fields := back.validate(); len(fields) != 0 {
+		t.Fatalf("expected valid with bot fields, got %v", fields)
+	}
+	// Legacy payloads without the new fields still decode and validate.
+	var legacy CreateLeadRequest
+	if err := json.Unmarshal([]byte(`{"name":"Davin","whatsapp":"+6281234567890"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if fields := legacy.validate(); len(fields) != 0 {
+		t.Fatalf("legacy payload should validate, got %v", fields)
+	}
+}
+
 func TestOrderValidation(t *testing.T) {
 	agreed := true
 	ok := CreateOrderRequest{
