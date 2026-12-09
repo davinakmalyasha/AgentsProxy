@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/agency/agent"
 	agencyauth "github.com/davinakmalyasha/agents-proxy/internal/agency/auth"
+	"github.com/davinakmalyasha/agents-proxy/internal/agency/emailledger"
 )
 
 // agencyToolScopes is an explicit capability policy, not an inference from
@@ -47,8 +49,10 @@ var agencyToolScopes = map[string][]string{
 
 // toolHints classifies every tool for MCP clients (agent hosts gate
 // writes on these). Reads are read-only; updates are idempotent writes;
-// creates are additive; email_send reaches the open world (real mail)
-// and is not idempotent (a retry sends a second copy).
+// creates are additive; email_send reaches the open world (real mail).
+// email_send is idempotent ONLY when the caller supplies idempotencyKey
+// (the ledger then dedupes retries); without a key a retry sends a
+// second copy, so its IdempotentHint stays unset.
 var toolHints = map[string]mcp.ToolAnnotations{
 	"lead_list":        {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
 	"lead_get":         {ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
@@ -116,12 +120,50 @@ type Deps struct {
 	// audit_logs: actor key id, tool name, outcome. Nil disables it
 	// (tests). Failures are logged, never fatal to the tool call.
 	Audit func(ctx context.Context, apiKeyID, tool string, ok bool, detail string)
+	// Pool is the agency_runtime pool backing the email ledger
+	// (mcp_email_sends, migration 122). Nil Pool with a nil ledger
+	// leaves email_send on the legacy direct-send path (no dedupe, no
+	// cap) — only acceptable for no-DB tests/dev; the router always
+	// wires the pool.
+	Pool *pgxpool.Pool
+	// EmailDailyCap bounds sent email per API key per UTC day:
+	// >0 caps, 0 disables. The config layer defaults
+	// MCP_EMAIL_DAILY_CAP to 100; wire it explicitly (the zero value
+	// of an unwired Deps disables the cap).
+	EmailDailyCap int
+	// ledger overrides the Pool-backed email ledger (tests inject a
+	// shared in-memory ledger; per-request Build() calls in prod are
+	// backed by the shared Pool instead).
+	ledger emailledger.Ledger
+}
+
+func (d Deps) emailLedger() emailledger.Ledger {
+	if d.ledger != nil {
+		return d.ledger
+	}
+	if d.Pool != nil {
+		return &emailledger.PG{Pool: d.Pool}
+	}
+	return nil
+}
+
+// auditDetailHolder lets a tool handler override the audit outcome
+// string for its call (e.g. email_cap) without double-auditing: addTool
+// creates the holder, the handler sets it via setAuditDetail.
+type auditDetailHolder struct{ detail string }
+
+type auditDetailKey struct{}
+
+func setAuditDetail(ctx context.Context, detail string) {
+	if h, ok := ctx.Value(auditDetailKey{}).(*auditDetailHolder); ok && h != nil {
+		h.detail = detail
+	}
 }
 
 // serverInstructions is sent at initialize: scope of the surface, the
 // non-money boundary, and discovery guidance a host/agent needs without
 // a second round-trip.
-const serverInstructions = `DFD Agency operations MCP (dfd-agency). Manage sales leads, client orders and production milestones, timeline notes/activities, client requests, portfolio projects/articles, and send client email (email_send, gated by the comms:send scope). All tools are non-money: payments, prices and invoices are intentionally NOT reachable here. Reads are idempotent; updates are idempotent; creates append new rows. Discover records with the *_list/*_get tools before mutating. Errors are returned as tool errors with actionable messages.`
+const serverInstructions = `DFD Agency operations MCP (dfd-agency). Manage sales leads, client orders and production milestones, timeline notes/activities, client requests, portfolio projects/articles, and send client email (email_send, gated by the comms:send scope). All tools are non-money: payments, prices and invoices are intentionally NOT reachable here. Reads are idempotent; updates are idempotent; creates append new rows. Discover records with the *_list/*_get tools before mutating. tools/list only shows tools your key's scopes allow. email_send accepts an optional idempotencyKey (8-128 chars): retrying with the same key and payload does not resend. Errors are returned as tool errors with actionable messages.`
 
 // Build creates the MCP server with every agency tool registered.
 func Build(d Deps) *mcp.Server {
@@ -134,12 +176,15 @@ func Build(d Deps) *mcp.Server {
 		Name:        "dfd-agency",
 		Title:       "DFD Agency",
 		Description: "DFD Agency operations: leads, orders, milestones, client requests, portfolio and client email.",
-		Version:     "1.1.0",
+		Version:     "1.2.0",
 		WebsiteURL:  "https://dfdagency.vercel.app",
 	}, &mcp.ServerOptions{
 		Instructions: serverInstructions,
 		Logger:       logger,
-		PageSize:     100,
+		// PageSize exceeds the tool count, so the post-pagination
+		// list filter below is exact; cursor paging past this size
+		// would still surface every allowed tool (short pages only).
+		PageSize: 100,
 		// Pin the protocol we actually serve and test against. The SDK
 		// also speaks 2026-07-28 (discover/multi-round-trip); adopting it
 		// is a deliberate, tested step — not a library accident. Legacy
@@ -152,6 +197,15 @@ func Build(d Deps) *mcp.Server {
 			Tools: &mcp.ToolCapabilities{ListChanged: false},
 		},
 	})
+	// tools/list must only advertise tools the caller's key scopes
+	// allow. go-sdk v1.9 has no ServerOptions list-tools handler hook
+	// (checked ServerOptions/AddReceivingCustomMethod in the module
+	// cache: listTools is a fixed method paginating the registry), so
+	// filtering uses the SDK's supported receiving middleware — the
+	// registry stays complete and addTool's call-time scope check
+	// remains the authoritative enforcement (a direct call to a hidden
+	// tool still returns the forbidden tool error and is audited).
+	server.AddReceivingMiddleware(filterListToolsMiddleware)
 
 	// -- Leads ------------------------------------------------------------
 	type leadListIn struct {
@@ -376,19 +430,13 @@ func Build(d Deps) *mcp.Server {
 		To      string `json:"to"`
 		Subject string `json:"subject"`
 		HTML    string `json:"html" jsonschema:"HTML email body"`
+		// IdempotencyKey dedupes retries: same key + same payload returns
+		// duplicate:true without resending. Optional (legacy callers
+		// send on every call); when present it must be 8-128 chars.
+		IdempotencyKey string `json:"idempotencyKey,omitempty" jsonschema:"optional idempotency key (8-128 chars); retries with the same key and payload do not resend"`
 	}
-	addTool(d, server, "email_send", "Send a client email (progress reports, decisions). Non-money only.", func(ctx context.Context, _ *mcp.CallToolRequest, in emailSendIn) (*mcp.CallToolResult, error) {
-		if msg := validateEmailSend(in.To, in.Subject, in.HTML); msg != "" {
-			return errResult(msg), nil
-		}
-		if d.Notifier == nil {
-			return errResult("email delivery is not configured"), nil
-		}
-		if err := d.Notifier.SendEmail(ctx, in.To, in.Subject, in.HTML); err != nil {
-			slog.WarnContext(ctx, "mcp email_send failed", "error", err)
-			return errResult("email delivery failed"), nil
-		}
-		return jsonResult(map[string]any{"to": in.To, "accepted": true}, nil)
+	addTool(d, server, "email_send", "Send a client email (progress reports, decisions). Non-money only. Optional idempotencyKey (8-128 chars) makes retries safe.", func(ctx context.Context, _ *mcp.CallToolRequest, in emailSendIn) (*mcp.CallToolResult, error) {
+		return sendEmail(ctx, d, in.To, in.Subject, in.HTML, in.IdempotencyKey), nil
 	})
 
 	return server
@@ -450,6 +498,54 @@ func outputSchemaFor(name string) any {
 	return json.RawMessage(schema)
 }
 
+// filterListToolsMiddleware restricts tools/list results to the tools
+// the caller's agent actor scopes allow (agencyToolScopes). The SDK
+// paginates the full registry first (see Build), so filtering happens
+// on the returned page; with PageSize above the tool count that is the
+// whole list, and cursor paging over later pages loses nothing.
+//
+// This is discovery filtering only. The registry is intentionally NOT
+// pruned per actor: call-time enforcement in addTool stays authoritative
+// (including its forbidden audit) for hosts that call a hidden tool
+// directly.
+func filterListToolsMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil || method != "tools/list" {
+			return res, err
+		}
+		list, ok := res.(*mcp.ListToolsResult)
+		if !ok || list == nil {
+			return res, nil
+		}
+		actor, hasActor := agencyauth.ActorFrom(ctx)
+		list.Tools = filterToolsForScopes(list.Tools, actor, hasActor)
+		return list, nil
+	}
+}
+
+// filterToolsForScopes fails closed: no agent actor (should not happen
+// post-auth) sees nothing, and a tool with no scope policy is dropped.
+func filterToolsForScopes(tools []*mcp.Tool, actor agencyauth.Actor, hasActor bool) []*mcp.Tool {
+	out := make([]*mcp.Tool, 0, len(tools))
+	if !hasActor || actor.Type != "agent" {
+		return out
+	}
+	for _, tl := range tools {
+		if tl == nil {
+			continue
+		}
+		required, ok := agencyToolScopes[tl.Name]
+		if !ok {
+			continue
+		}
+		if agencyauth.HasAgentToolScopes(actor.Scopes, required) {
+			out = append(out, tl)
+		}
+	}
+	return out
+}
+
 func addTool[In any](d Deps, server *mcp.Server, name, desc string, handler func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, error)) {
 	required := agencyToolScopes[name]
 	if len(required) == 0 {
@@ -485,13 +581,19 @@ func addTool[In any](d Deps, server *mcp.Server, name, desc string, handler func
 			timeout := toolTimeout(name)
 			tctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
+			holder := &auditDetailHolder{}
+			tctx = context.WithValue(tctx, auditDetailKey{}, holder)
 			start := time.Now()
 			res, herr := handler(tctx, req, in)
 			if d.Audit != nil {
 				// Detached write: a client disconnect right after a
 				// successful write must not lose the audit row.
 				actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				d.Audit(actx, actor.APIKeyID, name, herr == nil && res != nil && !res.IsError, auditDetail(res, herr))
+				detail := auditDetail(res, herr)
+				if holder.detail != "" {
+					detail = holder.detail
+				}
+				d.Audit(actx, actor.APIKeyID, name, herr == nil && res != nil && !res.IsError, detail)
 				acancel()
 				_ = start
 			}
@@ -541,6 +643,111 @@ func clampOffset(v int) int {
 // paginate; this is the backstop so a pathological row (a huge article
 // body, say) cannot blow a model's context or the response budget.
 const maxResultBytes = 256 << 10
+
+// sendEmail is the email_send handler body: validation, then (when a
+// ledger is wired) reserve -> deliver outside the reserving transaction
+// -> mark. Without a ledger (no-DB tests/dev) it is the legacy direct
+// send. The Notifier returns only an error, so the ledger's message_id
+// stays NULL — the interface is deliberately not widened for an id
+// nobody surfaces today.
+func sendEmail(ctx context.Context, d Deps, to, subject, html, idempotencyKey string) *mcp.CallToolResult {
+	if msg := validateEmailSend(to, subject, html); msg != "" {
+		return errResult(msg)
+	}
+	// Checked before reserving: a pending row must never be created for
+	// a sender that cannot send (it would block retries for 2 minutes
+	// and count nothing).
+	if d.Notifier == nil {
+		return errResult("email delivery is not configured")
+	}
+	idem := strings.TrimSpace(idempotencyKey)
+	if idem != "" && !emailledger.ValidIdempotencyKey(idem) {
+		return errResult("invalid argument: idempotencyKey must be 8-128 characters")
+	}
+
+	ledger := d.emailLedger()
+	if ledger == nil {
+		if err := d.Notifier.SendEmail(ctx, to, subject, html); err != nil {
+			slog.WarnContext(ctx, "mcp email_send failed", "error", err)
+			return errResult("email delivery failed")
+		}
+		return jsonResultValue(map[string]any{"to": to, "accepted": true})
+	}
+
+	actor, _ := agencyauth.ActorFrom(ctx)
+	keyHash := emailledger.KeyHash(idem)
+	if idem == "" {
+		// Legacy no-key send: still ledger-recorded under a random key
+		// hash so daily-cap counting works. Every call is a fresh row
+		// (no dedupe) — the pre-idempotency behavior.
+		randomHash, err := emailledger.RandomKeyHash()
+		if err != nil {
+			slog.WarnContext(ctx, "mcp email_send key hash failed", "error", err)
+			return errResult("operation failed")
+		}
+		keyHash = randomHash
+	}
+	reservation, err := ledger.Reserve(ctx, emailledger.Request{
+		APIKeyID:    actor.APIKeyID,
+		KeyHash:     keyHash,
+		PayloadHash: emailledger.PayloadHash(to, subject, html),
+		Recipient:   strings.TrimSpace(to),
+		DailyCap:    d.EmailDailyCap,
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "mcp email_send reservation failed", "error", err)
+		return errResult("operation failed")
+	}
+	switch reservation.Outcome {
+	case emailledger.OutcomeDuplicate:
+		dupTo := reservation.Recipient
+		if dupTo == "" {
+			dupTo = to
+		}
+		return jsonResultValue(map[string]any{"to": dupTo, "accepted": true, "duplicate": true})
+	case emailledger.OutcomeConflict:
+		setAuditDetail(ctx, "email_conflict")
+		return errResult("conflict: idempotency key already used with different payload")
+	case emailledger.OutcomeInProgress:
+		setAuditDetail(ctx, "email_in_progress")
+		return errResult("send in progress, retry shortly")
+	case emailledger.OutcomeCapExceeded:
+		setAuditDetail(ctx, "email_cap")
+		return errResult("daily email limit reached for this api key")
+	case emailledger.OutcomeReserved:
+		// fall through to the send below
+	default:
+		slog.WarnContext(ctx, "mcp email_send unknown reservation outcome", "outcome", reservation.Outcome.String())
+		return errResult("operation failed")
+	}
+
+	// Marking uses a detached context: losing the sent/failed stamp to a
+	// client disconnect would turn a delivered mail into a reclaimable
+	// pending row (duplicate on retry).
+	mark := func(status string) {
+		mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := ledger.Mark(mctx, reservation.ID, status); err != nil {
+			slog.Warn("mcp email ledger mark failed", "status", status, "error", err)
+		}
+	}
+	if err := d.Notifier.SendEmail(ctx, to, subject, html); err != nil {
+		mark(emailledger.StatusFailed)
+		slog.WarnContext(ctx, "mcp email_send failed", "error", err)
+		return errResult("email delivery failed")
+	}
+	// The mail is away: a failed Mark is logged (mark does that) but
+	// must not report failure — that would invite a resending retry.
+	mark(emailledger.StatusSent)
+	return jsonResultValue(map[string]any{"to": to, "accepted": true})
+}
+
+// jsonResultValue is jsonResult for values already known to be valid
+// (no store error path).
+func jsonResultValue(v any) *mcp.CallToolResult {
+	res, _ := jsonResult(v, nil)
+	return res
+}
 
 // validateEmailSend mirrors the REST /agent/email/send checks plus
 // length caps, so MCP cannot mail unbounded bodies through Resend.

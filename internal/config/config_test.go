@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -42,6 +43,60 @@ func TestLoad_Defaults(t *testing.T) {
 	if len(c.AllowOrigins) != 1 || c.AllowOrigins[0] != "*" {
 		t.Errorf("AllowOrigins default: %v", c.AllowOrigins)
 	}
+}
+
+func TestLoad_MCPEmailDailyCap(t *testing.T) {
+	load := func(t *testing.T) *Config {
+		t.Helper()
+		t.Setenv("DATABASE_URL", "postgres://u@localhost/d")
+		t.Setenv("LLM_API_KEY", "x")
+		t.Setenv("ADMIN_API_KEY", "x")
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	t.Run("explicit zero disables and is tracked", func(t *testing.T) {
+		t.Setenv("MCP_EMAIL_DAILY_CAP", "0")
+		c := load(t)
+		if c.MCPEmailDailyCap != 0 || !c.MCPEmailDailyCapExplicitZero || c.MCPEmailDailyCapInvalid {
+			t.Errorf("cap=%d explicitZero=%v invalid=%v want 0/true/false", c.MCPEmailDailyCap, c.MCPEmailDailyCapExplicitZero, c.MCPEmailDailyCapInvalid)
+		}
+	})
+	t.Run("positive value", func(t *testing.T) {
+		t.Setenv("MCP_EMAIL_DAILY_CAP", "7")
+		c := load(t)
+		if c.MCPEmailDailyCap != 7 || c.MCPEmailDailyCapExplicitZero || c.MCPEmailDailyCapInvalid {
+			t.Errorf("cap=%d explicitZero=%v invalid=%v want 7/false/false", c.MCPEmailDailyCap, c.MCPEmailDailyCapExplicitZero, c.MCPEmailDailyCapInvalid)
+		}
+	})
+	t.Run("invalid falls back to default 100", func(t *testing.T) {
+		t.Setenv("MCP_EMAIL_DAILY_CAP", "bogus")
+		c := load(t)
+		if c.MCPEmailDailyCap != 100 || !c.MCPEmailDailyCapInvalid || c.MCPEmailDailyCapExplicitZero {
+			t.Errorf("cap=%d explicitZero=%v invalid=%v want 100/false/true", c.MCPEmailDailyCap, c.MCPEmailDailyCapExplicitZero, c.MCPEmailDailyCapInvalid)
+		}
+	})
+	t.Run("negative falls back to default 100", func(t *testing.T) {
+		t.Setenv("MCP_EMAIL_DAILY_CAP", "-3")
+		c := load(t)
+		if c.MCPEmailDailyCap != 100 || !c.MCPEmailDailyCapInvalid {
+			t.Errorf("cap=%d invalid=%v want 100/true", c.MCPEmailDailyCap, c.MCPEmailDailyCapInvalid)
+		}
+	})
+	t.Run("unset defaults to 100 without warnings", func(t *testing.T) {
+		if orig, had := os.LookupEnv("MCP_EMAIL_DAILY_CAP"); had {
+			if err := os.Unsetenv("MCP_EMAIL_DAILY_CAP"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Setenv("MCP_EMAIL_DAILY_CAP", orig) })
+		}
+		c := load(t)
+		if c.MCPEmailDailyCap != 100 || c.MCPEmailDailyCapExplicitZero || c.MCPEmailDailyCapInvalid {
+			t.Errorf("cap=%d explicitZero=%v invalid=%v want 100/false/false", c.MCPEmailDailyCap, c.MCPEmailDailyCapExplicitZero, c.MCPEmailDailyCapInvalid)
+		}
+	})
 }
 
 func TestLoad_ParseOrigins(t *testing.T) {

@@ -65,6 +65,11 @@ type Deps struct {
 	ResendFrom string
 	// SignupEnabled gates self-service CLIENT registration.
 	SignupEnabled bool
+	// MCPEmailDailyCap bounds email_send per API key per UTC day on
+	// both the MCP tool and REST /agent/email/send (0 disables). The
+	// config layer defaults MCP_EMAIL_DAILY_CAP to 100 (0 = disabled);
+	// direct Deps constructors must set it explicitly.
+	MCPEmailDailyCap int
 
 	SupabaseURL        string
 	SupabaseServiceKey string
@@ -159,7 +164,7 @@ func NewRouter(d Deps) chi.Router {
 	// Machine agent API (bearer key, scope agent).
 	r.Route("/agent", func(r chi.Router) {
 		r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
-		agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
+		agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier).WithEmailDailyCap(d.MCPEmailDailyCap)
 		agentH.RegisterRoutes(r)
 		// comms:send checked against the already-authenticated actor —
 		// no second key lookup per email request.
@@ -186,7 +191,7 @@ func NewAgentRouter(d Deps) chi.Router {
 	r.Use(middleware.LimitJSONBody(1 << 20))
 	notifier := notify.New(logger).WithResend(d.ResendKey, d.ResendFrom)
 	r.Use(agencyauth.APIKeyAuth(d.Pool, "agent"))
-	agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier)
+	agentH := agent.NewHandler(agent.NewStore(d.Pool), d.Pool, logger, notifier).WithEmailDailyCap(d.MCPEmailDailyCap)
 	agentH.RegisterRoutes(r)
 	r.With(requireCommsScope).
 		Post("/email/send", http.HandlerFunc(agentH.EmailSend))
@@ -224,10 +229,12 @@ func NewMCPHandler(d Deps) http.Handler {
 	}
 	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		return mcpserver.Build(mcpserver.Deps{
-			Store:    agent.NewStore(d.Pool),
-			Logger:   logger,
-			Notifier: notifier,
-			Audit:    audit,
+			Store:         agent.NewStore(d.Pool),
+			Logger:        logger,
+			Notifier:      notifier,
+			Audit:         audit,
+			Pool:          d.Pool,
+			EmailDailyCap: d.MCPEmailDailyCap,
 		})
 	}, &mcp.StreamableHTTPOptions{
 		// Tools are request/response. Stateful sessions are retained in SDK

@@ -292,6 +292,7 @@ func NewRouter(d Deps) http.Handler {
 		ResendKey:          d.Cfg.ResendAPIKey,
 		ResendFrom:         d.Cfg.EmailFrom,
 		SignupEnabled:      d.Cfg.SignupEnabled,
+		MCPEmailDailyCap:   d.Cfg.MCPEmailDailyCap,
 		SupabaseURL:        d.Cfg.SupabaseURL,
 		SupabaseServiceKey: d.Cfg.SupabaseStorageKey,
 		SupabaseBucket:     d.Cfg.ReportBucket,
