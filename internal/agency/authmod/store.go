@@ -528,6 +528,11 @@ func (s *Store) CreatePasswordReset(ctx context.Context, email, tokenHash string
 		WHERE user_id = $1 AND used_at IS NULL`, userID); err != nil {
 		return false, err
 	}
+	// Opportunistic hygiene: used/expired reset rows are worthless.
+	// (The retention purge predates this table; keep the table small
+	// at its only write site.)
+	_, _ = tx.Exec(ctx, `DELETE FROM password_resets
+		WHERE user_id = $1 AND (used_at IS NOT NULL OR expires_at < now())`, userID)
 	if _, err := tx.Exec(ctx, `INSERT INTO password_resets (user_id, token_hash, expires_at)
 		VALUES ($1, $2, now() + ($3::text)::interval)`, userID, tokenHash, ttl.String()); err != nil {
 		return false, err

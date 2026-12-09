@@ -61,11 +61,13 @@ func (s *Store) ListOrders(ctx context.Context, limit, offset int) ([]AdminOrder
 			l.id, l.name, l.whatsapp, l.business_name,
 			p.id, p.name,
 			pr.id, pr.title, pr.slug,
-			(SELECT count(*) FROM order_notes n WHERE n.order_id = o.id AND n.is_deleted = FALSE)
+			COALESCE(nc.n, 0)
 		FROM orders o
 		JOIN leads l ON l.id = o.lead_id
 		JOIN packages p ON p.id = o.package_id
 		LEFT JOIN projects pr ON pr.order_id = o.id AND pr.deleted_at IS NULL
+		LEFT JOIN (SELECT order_id, count(*) AS n FROM order_notes
+			WHERE is_deleted = FALSE GROUP BY order_id) nc ON nc.order_id = o.id
 		WHERE o.deleted_at IS NULL
 		ORDER BY o.created_at DESC LIMIT $1 OFFSET $2`, limit, offset)
 	if err != nil {

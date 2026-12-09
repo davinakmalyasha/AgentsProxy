@@ -230,7 +230,7 @@ func scanMilestone(row pgx.Row) (*Milestone, error) {
 // ListMilestones returns milestones for an order.
 func (s *Store) ListMilestones(ctx context.Context, orderID string) ([]Milestone, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+milestoneColumns+` FROM order_milestones
-		WHERE order_id = $1 ORDER BY created_at ASC`, orderID)
+		WHERE order_id = $1 ORDER BY created_at ASC LIMIT 500`, orderID)
 	if err != nil {
 		return nil, err
 	}

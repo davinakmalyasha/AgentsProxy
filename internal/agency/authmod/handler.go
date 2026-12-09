@@ -650,7 +650,10 @@ func (h *Handler) freeUsername(ctx context.Context, name, email string) (string,
 		base = strings.TrimRight(base[:30], "_-")
 	}
 	candidate := base
-	for i := 2; ; i++ {
+	// Bounded: sequential probing could spin unbounded queries against
+	// a pathological username space. After 50 suffixes, fall back to a
+	// random suffix (same cap pattern as VerifySignup).
+	for i := 2; i <= 50; i++ {
 		taken, err := h.store.UsernameTaken(ctx, candidate)
 		if err != nil {
 			return "", err
@@ -660,6 +663,11 @@ func (h *Handler) freeUsername(ctx context.Context, name, email string) (string,
 		}
 		candidate = fmt.Sprintf("%s%d", base, i)
 	}
+	suffix, err := generateOpaqueToken()
+	if err != nil {
+		return "", err
+	}
+	return base + "-" + suffix[:8], nil
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {

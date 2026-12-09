@@ -23,6 +23,12 @@ type Envelope struct {
 func JSON(w http.ResponseWriter, status int, payload Envelope) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if w.Header().Get("Cache-Control") == "" {
+		// Agency responses routinely carry PII/session data: default to
+		// private/no-store. Public catalog handlers override explicitly
+		// for the anonymous variant only.
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }

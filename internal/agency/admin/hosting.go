@@ -270,12 +270,18 @@ func (s *Store) HostingStats(ctx context.Context) (map[string]int64, error) {
 	return map[string]int64{"active": active, "expiringSoon": soon, "expired": expired, "total": total}, nil
 }
 
-// RefreshHostingStatuses recomputes ACTIVE/EXPIRING_SOON/EXPIRED from end dates.
+// RefreshHostingStatuses recomputes ACTIVE/EXPIRING_SOON/EXPIRED from end
+// dates. The WHERE excludes rows whose computed status is unchanged, so
+// the frequent stats/worker calls don't rewrite (and re-trigger) every row.
 func (s *Store) RefreshHostingStatuses(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `UPDATE hosting SET status = CASE
-		WHEN hosting_end_date <= now() THEN 'EXPIRED'
-		WHEN hosting_end_date <= now() + (notify_before_days || ' days')::interval THEN 'EXPIRING_SOON'
-		ELSE 'ACTIVE' END
-		WHERE deleted_at IS NULL AND status IN ('ACTIVE','EXPIRING_SOON','EXPIRED')`)
+	_, err := s.pool.Exec(ctx, `UPDATE hosting h SET status = computed FROM (
+			SELECT id, CASE
+				WHEN hosting_end_date <= now() THEN 'EXPIRED'
+				WHEN hosting_end_date <= now() + (notify_before_days || ' days')::interval THEN 'EXPIRING_SOON'
+				ELSE 'ACTIVE' END AS computed
+			FROM hosting
+			WHERE deleted_at IS NULL AND status IN ('ACTIVE','EXPIRING_SOON','EXPIRED')
+		) c
+		WHERE h.id = c.id AND h.status <> c.computed`)
 	return err
 }

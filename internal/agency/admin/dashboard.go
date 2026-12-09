@@ -63,19 +63,23 @@ func (s *Store) GetAnalytics(ctx context.Context) (*Analytics, error) {
 		t := now.AddDate(0, -i, 0)
 		volume[monthKey{t.Year(), int(t.Month())}] = 0
 	}
-	volRows, err := s.pool.Query(ctx, `SELECT created_at FROM orders WHERE deleted_at IS NULL`)
+	// Bucket in SQL: one indexed range scan + GROUP BY, instead of
+	// streaming every order timestamp into Go.
+	volRows, err := s.pool.Query(ctx, `SELECT date_trunc('month', created_at), count(*)
+		FROM orders
+		WHERE deleted_at IS NULL AND created_at >= date_trunc('month', now()) - interval '5 months'
+		GROUP BY 1`)
 	if err != nil {
 		return nil, err
 	}
 	for volRows.Next() {
-		var created time.Time
-		if err := volRows.Scan(&created); err != nil {
+		var month time.Time
+		var n int64
+		if err := volRows.Scan(&month, &n); err != nil {
 			volRows.Close()
 			return nil, err
 		}
-		if _, ok := volume[monthKey{created.Year(), int(created.Month())}]; ok {
-			volume[monthKey{created.Year(), int(created.Month())}]++
-		}
+		volume[monthKey{month.Year(), int(month.Month())}] = volume[monthKey{month.Year(), int(month.Month())}] + n
 	}
 	volRows.Close()
 	if err := volRows.Err(); err != nil {

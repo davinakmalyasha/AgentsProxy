@@ -20,11 +20,19 @@ type CreateLeadRequest struct {
 
 func (r CreateLeadRequest) validate() map[string]string {
 	fields := map[string]string{}
-	if len(strings.TrimSpace(r.Name)) < 2 {
+	if name := strings.TrimSpace(r.Name); len(name) < 2 || len(name) > 120 {
 		fields["name"] = "Name is required"
 	}
 	if !whatsappRe.MatchString(strings.TrimSpace(r.Whatsapp)) {
 		fields["whatsapp"] = "Invalid WhatsApp number format (e.g., +628...)"
+	}
+	// Mirror the order caps: public lead fields are stored verbatim, so
+	// a ~1 MiB business/message must not ride the body-size limit alone.
+	if r.BusinessName != nil && len(*r.BusinessName) > 120 {
+		fields["businessName"] = "Business name too long"
+	}
+	if r.Message != nil && len(*r.Message) > 5000 {
+		fields["message"] = "Message too long"
 	}
 	return fields
 }

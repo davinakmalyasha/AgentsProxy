@@ -15,10 +15,13 @@ type Package struct {
 	Price         float64         `json:"price"`
 	DiscountPrice *float64        `json:"discountPrice"`
 	Features      json.RawMessage `json:"features"`
-	IsActive      bool            `json:"isActive"`
-	SortOrder     int             `json:"sortOrder"`
-	CreatedAt     time.Time       `json:"createdAt"`
-	UpdatedAt     time.Time       `json:"updatedAt"`
+	// IsActive is intentionally not serialized on the public Package:
+	// whether a tier is active is an operator fact, and the public list
+	// already filters to active rows. The field stays for store/tests.
+	IsActive  bool      `json:"-"`
+	SortOrder int       `json:"sortOrder"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // Project is a portfolio entry.
@@ -36,14 +39,15 @@ type Project struct {
 	TestimonialQuote  *string         `json:"testimonialQuote"`
 	TestimonialAuthor *string         `json:"testimonialAuthor"`
 	MaintenanceStatus string          `json:"maintenanceStatus"`
-	DomainExpiryDate  *time.Time      `json:"domainExpiryDate"`
-	CompletionDate    *time.Time      `json:"completionDate"`
-	SEOTitle          *string         `json:"seoTitle"`
-	SEODescription    *string         `json:"seoDescription"`
-	ViewsCount        int             `json:"viewsCount"`
-	IsFeatured        bool            `json:"isFeatured"`
-	CreatedAt         time.Time       `json:"createdAt"`
-	UpdatedAt         time.Time       `json:"updatedAt"`
+	// DomainExpiryDate is operational data, only exposed via admin/agent
+	// stores — the public store never selects it.
+	CompletionDate *time.Time `json:"completionDate"`
+	SEOTitle       *string    `json:"seoTitle"`
+	SEODescription *string    `json:"seoDescription"`
+	ViewsCount     int        `json:"viewsCount"`
+	IsFeatured     bool       `json:"isFeatured"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	UpdatedAt      time.Time  `json:"updatedAt"`
 }
 
 // Article is a blog post.

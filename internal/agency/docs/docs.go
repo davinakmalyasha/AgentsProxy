@@ -113,6 +113,8 @@ func Serve(w http.ResponseWriter, r *http.Request, store *Store, orderID string,
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", safefile.Attachment(filename))
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	// Documents carry client name/WhatsApp/business PII: never shared-cache.
+	w.Header().Set("Cache-Control", "private, no-store")
 	// Do not set Content-Length here: the global gzip middleware owns
 	// transfer encoding. A handler-set length after that middleware would
 	// describe the uncompressed bytes and truncate the wire response.

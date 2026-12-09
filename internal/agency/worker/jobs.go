@@ -9,16 +9,30 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+// maskWA keeps only the last 4 digits of a phone number for third-party
+// (Telegram) messages and logs.
+func maskWA(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= 4 {
+		return "***"
+	}
+	return "***" + s[len(s)-4:]
+}
+
 type pgtypeText = pgtype.Text
 
 // hostingExpiry mirrors the original 08:00 cron: refresh statuses, then remind
 // the agency on Telegram for entries within their notify window.
 func (w *Worker) hostingExpiry(ctx context.Context) {
-	if _, err := w.pool.Exec(ctx, `UPDATE hosting SET status = CASE
-		WHEN hosting_end_date <= now() THEN 'EXPIRED'
-		WHEN hosting_end_date <= now() + (notify_before_days || ' days')::interval THEN 'EXPIRING_SOON'
-		ELSE 'ACTIVE' END
-		WHERE deleted_at IS NULL AND status IN ('ACTIVE','EXPIRING_SOON','EXPIRED')`); err != nil {
+	if _, err := w.pool.Exec(ctx, `UPDATE hosting h SET status = computed FROM (
+			SELECT id, CASE
+				WHEN hosting_end_date <= now() THEN 'EXPIRED'
+				WHEN hosting_end_date <= now() + (notify_before_days || ' days')::interval THEN 'EXPIRING_SOON'
+				ELSE 'ACTIVE' END AS computed
+			FROM hosting
+			WHERE deleted_at IS NULL AND status IN ('ACTIVE','EXPIRING_SOON','EXPIRED')
+		) c
+		WHERE h.id = c.id AND h.status <> c.computed`); err != nil {
 		w.logger.ErrorContext(ctx, "hosting status refresh failed", "error", err)
 		return
 	}
@@ -95,17 +109,20 @@ func (w *Worker) testimonial(ctx context.Context) {
 		if err := rows.Scan(&id, &name, &whatsapp, &biz); err != nil {
 			continue
 		}
-		client := name
+		_ = name
 		if biz.Valid && biz.String != "" {
-			client = biz.String
+			_ = biz.String
 		}
-		msg := fmt.Sprintf("Testimonial follow-up: %s (%s) completed order %s 7 days ago — please request a testimonial.", client, whatsapp, id)
+		// Telegram is a third-party channel: never embed the client's
+		// full WhatsApp number or name — order id (traceable) + masked
+		// recipient only.
+		msg := fmt.Sprintf("Testimonial follow-up: order %s completed 7 days ago — please request a testimonial (client WA %s).", id, maskWA(whatsapp))
 		if w.telegram != nil {
 			if err := w.telegram.Post(ctx, msg); err != nil {
 				w.logger.WarnContext(ctx, "testimonial telegram failed", "error", err, "order", id)
 			}
 		}
-		w.logger.InfoContext(ctx, "testimonial follow-up", "order", id, "client", client)
+		w.logger.InfoContext(ctx, "testimonial follow-up", "order", id)
 	}
 }
 
