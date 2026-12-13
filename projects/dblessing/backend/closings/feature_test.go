@@ -21,7 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/auth"
-		"github.com/davinakmalyasha/agents-proxy/internal/cache"
+	"github.com/davinakmalyasha/agents-proxy/internal/cache"
 	"github.com/davinakmalyasha/agents-proxy/internal/db"
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
@@ -168,4 +168,3 @@ func doReq(t *testing.T, h http.Handler, method, path string, o reqOpts) (int, m
 	_ = json.Unmarshal(raw, &m)
 	return resp.StatusCode, m, string(raw)
 }
-
