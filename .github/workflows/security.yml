@@ -27,7 +27,7 @@ jobs:
     name: govulncheck
     runs-on: ubuntu-latest
     env:
-      GO_VERSION: "1.27.4"
+      GO_VERSION: "1.27.5"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
