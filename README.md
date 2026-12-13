@@ -44,7 +44,8 @@ projects/<slug>/       one client project: project.json, migrations/,
 internal/{config,db,cache,middleware,llm,auth,quota,notify,reminder,...}
 internal/db/migrations/  platform chain (proxy + agency + project schema support)
 projectembed.go         embeds every project.json, agent config, and migrations
-supabase/functions/    deliver-notification, deliver-reminders (serverless driver)
+supabase/functions/    deliver-reminders (serverless driver); deliver-notification
+                       exists in-tree but is NOT deployed (ops/RUNBOOK-delivery.md)
 ```
 
 ## Endpoints (all chi)
@@ -52,11 +53,12 @@ supabase/functions/    deliver-notification, deliver-reminders (serverless drive
 | Prefix | Who | Auth |
 |---|---|---|
 | `GET /healthz` | probes | none |
-| `/v1/chat`, `/v1/agent/*` | client sites, widgets | `X-Client-Token` / public (rate-limited) |
+| `/v1/chat`, `/v1/chat/stream` | client sites (raw chat, no tools) | `client_token` in JSON body (rate-limited, quota-metered) |
+| `/v1/agent/*` | landing widget (public) + staff dashboards | public for `client-chat`; session `X-Session-Token` for `chat`; `DELETE /history` needs the `agent_anon` cookie + known tenant (landing memory wipe, no token header) |
 | `/v1/auth/*` | staff login | email+password → `X-Session-Token` |
 | `/v1/reports/*` | xlsx downloads | one-time 256-bit capability, 10-min ticket TTL |
-| `/v1/{vertical}/*` | platform tenants only | `X-Client-Token` + `RequireFeature` gate |
-| `/v1/p/{slug}/*` | project-scoped runtime | `X-Client-Token` + project gate |
+| `/v1/{vertical}/*` | platform tenants only | `X-Client-Token` + `RequireFeature` gate (staff `X-Session-Token` also accepted) |
+| `/v1/p/{slug}/*` | project-scoped runtime | `X-Client-Token` + project gate (staff `X-Session-Token` also accepted) |
 | `/v1/admin/*` | operator | `Bearer ADMIN_API_KEY` |
 | `/api/v1/packages|projects|articles|promos|settings` | agency public site | none / IP rate-limit |
 | `POST /api/v1/leads` | WhatsApp/custom inquiry | IP rate-limit |
@@ -90,10 +92,13 @@ make test                                   # TEST_* from .env.test; never DATAB
 make bench                                  # fresh bench DB + pprof/EXPLAIN evidence
 ```
 
-`ENV=development` refuses any database host other than localhost. Staging is
-the only environment allowed to reach a remote database, and only with
-`ALLOW_REMOTE_DB=true`. The staging branch uses the staging Supabase project;
-other previews carry no production secrets.
+`ENV=development` refuses any database host other than localhost.
+Staging/preview environments reach a remote database only with
+`ALLOW_REMOTE_DB=true` (and production legitimately uses a remote
+database — see `internal/config` `validateDatabaseTargets`; what
+production forbids is the dev/test shortcuts, never a remote DSN
+itself). The staging branch uses the staging Supabase project; other
+previews carry no production secrets.
 
 DB-backed tests read `TEST_DATABASE_URL`, `TEST_DATABASE_ADMIN_URL`, and
 `TEST_REDIS_URL` only. `make test` requires all three to be loopback, and the
@@ -132,4 +137,4 @@ against the local test targets) + curl smoke.
 
 ## License
 
-Apache-2.0 � see [LICENSE](LICENSE). If you fork or reuse this code, keep the license file and copyright notice.
+Apache-2.0 — see [LICENSE](LICENSE). If you fork or reuse this code, keep the license file and copyright notice.

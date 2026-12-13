@@ -28,8 +28,8 @@ other's tables. A bug in invoice PDF gen can't break a court booking.
 `internal/api/router.go` builds one `chi.NewRouter()`:
 
 ```
-r.Use(Recovery, SecurityHeaders, RequestID, Logging,
-      StripTrailingSlash, CORSResolving, Gzip)
+r.Use(Recovery, SecurityHeaders, ForceHTTPSMode (production only), RequestID,
+      Logging, StripTrailingSlash, CORSResolving, Gzip)
 r.Get("/healthz", ...)
 r.Mount("/v1", proxyRouter)     # chat, agent, auth, reports, verticals, /p/<slug>, admin
 r.Mount("/api/v1", agencyRouter) # internal/agency/router.go (chi)
@@ -43,8 +43,10 @@ handles flat lists well (the agency CRUD was flat) but needs sub-muxes +
 `StripPrefix` shims for the rest; chi is `http.Handler`-compatible so flat
 groups mount as leaves. One router pattern, zero `NewServeMux` left.
 
-Rules: identity middleware before rate-limit (limiter buckets on identity);
-`r.PathValue` works under chi (chi sets path values); method + path exact.
+Rules: the `/v1` global limiter runs **before** identity (keyed by IP); the
+per-client limiter runs **after** identity inside the builders (buckets on
+identity there); `r.PathValue` works under chi (chi sets path values);
+method + path exact.
 
 ## 3. Data: one Postgres, platform + project schemas
 
@@ -92,15 +94,21 @@ Rules: identity middleware before rate-limit (limiter buckets on identity);
   Feature entitlement is tenant-level, not identity-level: client tokens,
   staff sessions, and public landing reads all check the live
   `clients.features` and `clients.vertical`. `PublicRead` means "safe without
-  a session", not "enabled without an entitlement".
+  a session", not "enabled without an entitlement" — and an anonymous
+  public identity is only minted when the feature *name* (the mount
+  segment) is literally `availability`, `facilities`, or `pricing`, the
+  route is GET + `PublicRead`, the feature is in the entitlement, and
+  the tenant resolves active (see `projects/README.md`).
   Staff sessions are platform auth state in `public.staff_sessions`; staff
   users remain project data in each schema. `internal/authapi` owns the session
   directory, token primitives, and the `/v1/auth` route shell, but knows no
   project table. A project registers an `authapi.Provider`; Centrum's lives in
   `projects/centrum/backend/auth` and reads `sports_users` inside
-  `tenantdb.WithActiveTx`, so RLS and the project schema apply exactly as they
-  do for every other feature. Adding staff auth to a project is a provider
-  package, not a platform function edit.
+  `tenantdb.WithActiveTx` for `Authenticate`/`Profile`/`Register`, with the
+  `ProfileInSchema` fast path (`WithTxSchema`, schema supplied by the session
+  resolver) for per-request profile loads — so RLS and the project schema
+  apply exactly as they do for every other feature. Adding staff auth to a
+  project is a provider package, not a platform function edit.
   Login is throttled per tenant/email in Redis (default 10 attempts/min, then
   5 failed password checks lock the account for 15 minutes); the key is a
   SHA-256 of tenant+email, unknown users still pay a bcrypt comparison, and a
@@ -172,9 +180,13 @@ The agency public-write limiter is Redis-backed; a per-process map would not
 survive Vercel's multiple instances. Public `/healthz` is a two-second-cached
 liveness response (`status`, `version`, `db`, `redis`) with no tenant or pool
 detail.
-Delivery is claim-based so both deploys work: Go tickers
-(`BACKGROUND_TICKERS=true`, Railway/VPS) or `pg_cron` + Edge Functions
-(`false`, Vercel) — atomic claim means exactly one driver sends each row.
+Delivery differs by queue. Staff reminders are claim-based on both
+deploys: Go tickers (`BACKGROUND_TICKERS=true`, Railway/VPS) or
+`pg_cron` + the deployed `deliver-reminders` Edge Function (`false`,
+Vercel). Customer `notify_jobs` are only drained by the Go ticker —
+on serverless no sender is wired (`deliver-notification` is never
+deployed, see `ops/RUNBOOK-delivery.md`), so pending rows accumulate
+there until a real Sender is installed.
 Pools: tenant `app_runtime`, platform `platform_admin`, agency
 `agency_runtime`, and auth `auth_runtime`. Runtime `Min 2/Max 20`
 (`Min 0/Max 2` on Vercel), admin `0/3` direct 5432, and

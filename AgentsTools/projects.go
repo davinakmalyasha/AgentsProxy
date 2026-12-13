@@ -22,9 +22,12 @@ import (
 // main just gets a map or an error.
 //
 // tools is the flat list from AllTools: every stamped tool from every
-// tenant. Each project is checked against its own tenant's tools, so a
-// tenant that registers nothing fails here -- an agent with no tools is a
-// configuration error, not a silent agent.
+// tenant. Each project is checked against its own tenant's tools; in
+// principle a tenant that registers nothing fails here. Caveat: global
+// empty-tenant
+// tools (e.g. tenant_info) are appended to every tenant below, so in the
+// production binary this check does NOT fire for a project that registers
+// zero custom tools of its own.
 func LoadProjects(all []Tool) (map[string]*agentconfig.Project, error) {
 	good, bad, err := LoadProjectsCollect(all)
 	if err != nil {

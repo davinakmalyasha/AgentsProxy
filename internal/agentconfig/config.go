@@ -12,16 +12,19 @@
 //	declaration -> data      persona, skills, MCP servers
 //	implementation -> code   project backend handlers and tools
 //
-// A project folder can therefore change what its agent knows without a
-// rebuild, but it can never introduce new behaviour or a new SQL statement.
+// A project folder can therefore change what its agent knows — but only
+// with a rebuild+redeploy (the loader reads the embedded FS exclusively),
+// and it can never introduce new behaviour or a new SQL statement.
 // That asymmetry is deliberate: the project guarantee lives in the
 // implementations (tenantID as the first argument, WHERE tenant_id, and RLS
 // beneath both), so making those pluggable from a file would be a security
 // downgrade.
 //
-// Nothing here is read at request time. The whole tree is embedded at build
-// time and parsed once at boot, so a typo fails at startup rather than
-// turning into an agent with no tools at 3am.
+// The tree is embedded at build time and parsed at boot (a typo fails
+// at startup rather than turning into an agent with no tools at 3am),
+// then re-read via LoadSingle on the tenant-reload and admin-catalog
+// paths. On-disk edits still need a rebuild+redeploy: the embedded
+// copy is the only thing the loader ever reads.
 package agentconfig
 
 import (

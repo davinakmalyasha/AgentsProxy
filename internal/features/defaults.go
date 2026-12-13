@@ -3,9 +3,9 @@ package features
 // DONE: PRD 6.5 (default feature set) / STANDARDS F
 
 // defaultFeatures is the feature set every new client gets unless
-// the admin explicitly overrides. Same for all 12 verticals in this
-// phase; the map exists so we can specialize per-vertical later
-// without touching the registration call sites.
+// the admin explicitly overrides. The sets differ per vertical (all
+// 13 keys of AllowedVerticals are present below); the map exists so
+// we can specialize per-vertical without touching registration sites.
 var defaultByVertical = map[string][]string{
 	"fnb":      {"records", "menu", "booking", "review", "article", "promo"},
 	"salon":    {"records", "booking", "review", "article", "promo"},

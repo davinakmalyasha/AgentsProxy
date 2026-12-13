@@ -34,7 +34,9 @@ else fails boot. The two safety invariants are enforced in
   enforces the namespace, and the partial unique index
   `clients_project_schema_key` allows exactly one client per project schema.
   Admin provisioning plus `migrate check` enforce the same invariant.
-  `public` is only for the legacy platform tenant row (dfd-agency).
+  `public` hosts platform tenants (there may be several; typically
+  just the legacy `dfd-agency` row today) — project tenants never
+  use it.
 * Integration tests must give every tenant its own cloned schema
   (`internal/dbtest` / `testutil.CloneTenantSchema`). Feature tests may not
   hardcode `project_centrum`; `scripts/lint-tests.sh` fails CI on a regression.
@@ -52,9 +54,14 @@ Add: `ADD COLUMN NULL/default`, `CREATE INDEX`, new `CHECK NOT VALID` +
 `VALIDATE`. Destructive changes (`DROP`, `ALTER TYPE`, `RENAME`) are a later
 contract migration after the stability window, never in the same release that
 deploys the code depending on them. Never edit an applied migration — add a
-new one. Naming: `sports_*` for vertical tables, agency tables keep their DFD
-names (migration 068). CI lints non-additive DDL; the fresh-DB job proves the
-chain runs clean, and the contract tests pin the final state.
+new one. Naming: legacy platform-chain tables created in `public` use
+`sports_*`. Centrum, the sole project, keeps that prefix inside its
+own `project_centrum` schema (`sports_users` etc.) — the schema, not
+the prefix, is the isolation boundary. New projects should use their
+own `<slug>_*` prefix in `projects/<slug>/migrations/` (no code
+enforces any prefix); agency tables keep their DFD names (migration
+068). CI lints non-additive DDL; the fresh-DB job proves
+the chain runs clean, and the contract tests pin the final state.
 
 ## Testing
 

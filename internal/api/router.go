@@ -137,7 +137,7 @@ func NewRouter(d Deps) http.Handler {
 		// PlatformPool already computed above (falls back to the app pool
 		// only for tests/local dev).
 
-		// WS2: chat-generated .xlsx downloads — token IS the auth (tenant-scoped, 30-min TTL)
+		// WS2: chat-generated .xlsx downloads — token IS the auth (tenant-scoped, 10-min TTL)
 		reportsH := &Reports{Pool: d.Pool}
 		// Deferred report builds (migration 064): the agent tool returns
 		// a job link; pg_cron claims one job per tick via the internal

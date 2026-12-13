@@ -3,7 +3,9 @@ package features
 // To add a platform (cross-vertical) feature:
 //  1. drop a package under internal/features/shared/<name>/
 //  2. in that package's init() call features.Register(...)
-//  3. blank-import it from cmd/server/main.go
+//  3. add its blank import to internal/platformfeatures — NOT
+//     cmd/server/main.go: cmd/migrate and cmd/provision import
+//     platformfeatures too, so a main-only import drifts their validation.
 //
 // To add a project-specific feature:
 //  1. create a package under projects/<slug>/backend/<name>/

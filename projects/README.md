@@ -48,20 +48,31 @@ Rules:
 - **Staff auth is split.** The platform owns `public.staff_sessions`, token
   generation, password hashing, and the `/v1/auth` route shell. A project
   that needs staff login adds `backend/auth/` and registers an
-  `authapi.Provider`; Centrum's provider reads `sports_users` inside
-  `tenantdb.WithActiveTx`, so RLS and the tenant schema apply. Platform
+  `authapi.Provider`; Centrum's provider reads `sports_users` with
+  `Authenticate`/`Profile`/`Register` inside `tenantdb.WithActiveTx`
+  and the `ProfileInSchema` fast path (`WithTxSchema`, schema from the
+  session resolver) for per-request loads, so RLS and the tenant
+  schema apply. Platform
   packages must not name a project user table.
-- **Every test tenant gets its own cloned schema.** Feature tests use
-  `testutil.CloneTenantSchema`, which clones tables, FKs, triggers, RLS,
-  policies, and grants from `project_centrum`. A test must not query
-  `project_centrum` directly. Staff sessions are the one platform fixture:
-  `SeedStaffSession` writes the user into the clone and the session into
+- **Every test tenant gets its own cloned schema.** Feature tests clone
+  tables, FKs, triggers, RLS, policies, and grants from the project's own
+  source schema via the generic `internal/dbtest` mechanism. Centrum's
+  `backend/testutil` wrapper is Centrum-specific — it hardcodes
+  `SourceSchema="project_centrum"` and seeds `sports_users` — so a new
+  project writes its own `backend/testutil` with its own source schema and
+  user table (do not import Centrum's). A test must not query the source
+  schema directly. Centrum's own testutil also provides
+  `SeedStaffSession` — that helper is Centrum-only (there is no
+  platform fixture of that name, `public.staff_sessions` is the only
+  platform table involved), so a new project reimplements it in its
+  own testutil: write the user into the clone and the session into
   `public.staff_sessions`.
 - **New project APIs are mounted at `/v1/p/<slug>/...`.** Two projects may
   both own a feature named `bookings` without colliding.
 - **Add a project folder, then run `go generate ./...`.** The generated
-  `cmd/server/projects_gen.go` carries the blank imports; do not edit it by
-  hand.
+  `internal/projectsgen/projects_gen.go` (written by `cmd/genprojects`, the
+  canonical command is `go run ./cmd/genprojects`) carries the blank
+  imports; do not edit it by hand.
 - **Agent work is configuration first.** A new project normally adds
   `agent.md`, skills, `mcp.json`, and a tool allow-list. Write a Go tool only
   when the project needs an action no platform tool or MCP server provides.
@@ -139,7 +150,17 @@ without a deliberate export/move procedure.
 3. Add `backend/<feature>/` packages. Register them with
    `features.RegisterProject("<slug>", "<vertical>", ...)`. Mark
    `PublicRead: true` only on GET routes that are safe for the landing page
-   (facilities, pricing, availability).
+   (facilities, pricing, availability). Note the trap — anonymous landing
+   reads need ALL of: (a) the feature's `Name` (which is also the mount
+   segment under `/v1/p/<slug>/`) is literally `availability`,
+   `facilities`, or `pricing`; (b) `PublicRead: true` on a GET route;
+   (c) the feature in the tenant entitlement; and (d) a resolvable,
+   active tenant. The identity middleware mints a public identity only
+   when (a) matches (no client token / stale session supplied), and the
+   gate then also requires (b)+(c). The reverse trap is real too: a
+   feature named `facilities` with `PublicRead: false` still gets a
+   public identity minted and then 403s at the gate. Name landing
+   features accordingly.
 4. Add `agent/agent.md`, `agent/skills/*.md`, `agent/mcp.json`, and optional
    `agent/tools/*.go`.
 5. Run `go generate ./...` and commit the generated imports.
@@ -147,14 +168,45 @@ without a deliberate export/move procedure.
    workflow; a local/staging database may use `go run ./cmd/migrate apply`.
    It creates the project schema and applies `migrations/` before any client
    row exists.
-7. Provision the client and first owner with
-   `go run ./cmd/provision --slug <slug> --name "<name>" --owner-email ...`.
+7. Provision the client and first owner. The **server must already be
+   running** (provision calls the admin HTTP API) and migrations must be
+   applied first (step 6) — for project tenants provisioning then
+   refuses with 409 if the schema/ledger is not ready (platform
+   tenants have no such check); `--dry-run` validates locally without
+   a running server, and `AGENTS_PROXY_URL`/`ADMIN_API_KEY` also have
+   `--url`/`--key` flag equivalents:
+   `AGENTS_PROXY_URL=http://localhost:8080 ADMIN_API_KEY=... go run ./cmd/provision --slug <slug> --name "<name>" --owner-email <email> --generate-owner-password`
+   (or `--owner-password-stdin`; exactly one of the two is required with
+   `--owner-email`, and plain-HTTP non-loopback admin URLs are refused).
    The command validates `project.json`, requires the schema/ledger to be
-   ready, prints the client token once, and pauses the client if owner seeding
-   fails. It does not apply DDL by default; `--migrate` is a local/staging
-   convenience only. `go run ./cmd/tenant create` is the lower-level path. A
-   platform tenant with no folder uses `--platform` and schema `public`.
+   ready, prints the client token once, and pauses the client if owner
+   seeding fails. It does not apply DDL by default; `--migrate` is a
+   local/staging convenience only and is refused in production.
+   `go run ./cmd/tenant create` is the lower-level path. A platform tenant
+   with no folder uses `--platform` and schema `public` (no `--owner-email`:
+   platform tenants have no project staff provider).
 8. Run `go run ./cmd/migrate check`. It reconciles the folder, schema, ledger,
    `clients.vertical`, `clients.features`, and the compiled feature registry.
 9. Deploy the frontend with its own `NEXT_PUBLIC_TENANT_ID` and the new
    `/v1/p/<slug>/...` base.
+
+### Known traps for the next project
+
+- **Historical comments in applied migrations are superseded — never edit
+  them.** Checksums are ledger-enforced; e.g. Centrum's `0001` comment about
+  a legacy `/v1/sports/*` surface describes the pre-consolidation era. Fix
+  knowledge here or in `RUNBOOK.md`, never in an applied `.sql` file.
+- **Adding a feature to a `strict_features` tenant touches every layer:**
+  register the feature, add it to `project.json`, add a *new* migration if
+  it needs tables, regenerate imports, apply migrations — **and** PATCH the
+  tenant's `clients.features` to include it. Forgetting the PATCH
+  fences the tenant at next boot (`entitlement.go` strict check →
+  quarantine): `RequireTenantHealthy` then 503s *everything* for that
+  tenant, records included — `migrate check` exists to catch this
+  before deploy. (The softer records-OK / gated-features-403 shape is
+  the *non-strict* mode, where records stay mounted unconditionally.)
+- **Declarative changes need a rebuild.** `project.json`, `agent.md`,
+  skills, and `mcp.json` are read from the embedded FS at build time.
+  A tenant reload re-reads the *embedded* copy (revalidating
+  entitlement/quarantine and hot-swapping ADK config), but it can
+  never see on-disk edits — rebuild + redeploy to change them.

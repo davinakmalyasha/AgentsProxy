@@ -1,23 +1,15 @@
-// Drain the durable notification queue.
+// NOT DEPLOYED — historical design only.
 //
-// Triggered two ways (ops/schedule-delivery.sql):
-//   1. A Database Webhook on INSERT into notify_jobs - instant, so a
-//      booking confirmation does not wait for a cron tick.
-//   2. A pg_cron backstop every 5 minutes - covers the case where the
-//      webhook's HTTP call never landed (pg_net is best-effort).
-//
-// pg_cron on its own would be up to 5 minutes late, which is why the
-// webhook exists. The cron is the safety net, not the primary path.
-//
-// Mutual exclusion with the Go driver's Drain() comes from the
-// visibility timeout on notify_jobs, not from a claim flag: whoever
-// reads a row first pushes its vt forward, and the other driver cannot
-// see it until vt expires. A driver that dies before delete/archive
-// makes the row reappear rather than losing it.
-//
-// Today the only sender is the zero-credential wa.me deep link, so
-// nothing user-visible happens. Swapping in Meta/Twilio means replacing
-// sendOne() - the queue and claim plumbing is unchanged.
+// This function was designed as the serverless drain for
+// notify_jobs (Database Webhook on INSERT + pg_cron backstop, see
+// ops/schedule-delivery.sql), but it was never deployed:
+// ops/RUNBOOK-delivery.md is explicit that on Vercel there is no
+// notify sender and pending notify_jobs accumulate. Do not rely on
+// this file for delivery. Deploying it (and replacing sendOne()'s
+// wa.me-only sender with a real provider) is the way to wire a
+// serverless sender; until then the Go ticker (BACKGROUND_TICKERS)
+// is the only drain. Claim plumbing (visibility timeout, archive
+// after maxAttempts) is unchanged from that design.
 //
 // DONE: Vercel/Supabase split / STANDARDS A, E
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
