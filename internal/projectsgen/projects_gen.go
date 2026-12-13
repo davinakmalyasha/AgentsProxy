@@ -18,4 +18,8 @@ import (
 	_ "github.com/davinakmalyasha/agents-proxy/projects/centrum/backend/pricing"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/centrum/backend/series"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/centrum/backend/users"
+	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/agent/tools"
+	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/auth"
+	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/settings"
+	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/users"
 )

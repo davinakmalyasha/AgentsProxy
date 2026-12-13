@@ -1,0 +1,20 @@
+{
+  "slug": "dblessing",
+  "display": "D'Blessing Kost",
+  "vertical": "property",
+  "contact": "",
+  "schema": "project_dblessing",
+  "auto_grant": false,
+  "strict_features": true,
+  "features": [
+    "records",
+    "settings",
+    "users"
+  ],
+  "agent": {
+    "enabled": true,
+    "persona": "agent/agent.md",
+    "skills": "agent/skills",
+    "mcp": "agent/mcp.json"
+  }
+}
