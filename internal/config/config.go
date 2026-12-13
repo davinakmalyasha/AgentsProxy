@@ -171,6 +171,9 @@ type Config struct {
 	// Google OAuth client ID (aud) for agency "Continue with Google".
 	// Empty disables POST /api/v1/auth/google (503).
 	GoogleClientID string
+	// FrontendURL is the public app base for email CTA links
+	// (project reminder emails). Empty omits links, never fakes them.
+	FrontendURL string
 	// D'Blessing Google OAuth client ID (aud), bound to the dblessing
 	// tenant specifically so agency and kos audiences never collapse
 	// into one shared credential. Optional; empty = default ID only.
@@ -259,6 +262,7 @@ func Load() (*Config, error) {
 		PublicAPIHost:           strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
 		GoogleClientID:          strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
 		DblessingGoogleClientID: strings.TrimSpace(os.Getenv("DBLESSING_GOOGLE_CLIENT_ID")),
+		FrontendURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("FRONTEND_URL")), "/"),
 		ResendAPIKey:            os.Getenv("RESEND_API_KEY"),
 		EmailFrom:               getenv("EMAIL_FROM", "DFD Agency <hello@dfdagency.com>"),
 		TelegramBotToken:        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),

@@ -1,0 +1,302 @@
+// Package closings is the pegawai daily cash reconciliation:
+// expected cash is computed server-side from confirmed cash
+// payments for the WIB day, counted cash is entered by staff, and
+// the difference is stored (never hand-waved). One closing per
+// tenant per day — a second submitter updates only their own row
+// while it is still theirs, owners may correct any.
+package closings
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/features"
+	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
+	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
+)
+
+const featureName = "closings"
+
+func init() { Register() }
+
+// Register registers the closings feature.
+func Register() {
+	features.RegisterProject("dblessing", "property", features.Feature{
+		Name:          featureName,
+		VerticalSlugs: []string{"property"},
+		Routes:        routes,
+	})
+}
+
+func routes(r chi.Router, deps features.BuilderDeps) {
+	h := &handler{pool: deps.Pool}
+	r.Post("/", h.create)
+	r.Get("/", h.list)
+	r.Patch("/{id}", records.WithValidID(h.patch))
+}
+
+type handler struct {
+	pool *pgxpool.Pool
+}
+
+type closingResp struct {
+	ID              string `json:"id"`
+	ClosingDate     string `json:"closing_date"`
+	ExpectedCashIDR int64  `json:"expected_cash_idr"`
+	CountedCashIDR  int64  `json:"counted_cash_idr"`
+	DifferenceIDR   int64  `json:"difference_idr"`
+	Note            string `json:"note"`
+	SubmittedBy     string `json:"submitted_by"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+const closingCols = `id::text, closing_date::text, expected_cash_idr, counted_cash_idr,
+	difference_idr, note, submitted_by, created_at, updated_at`
+
+func scanClosing(row interface{ Scan(dest ...any) error }) (closingResp, error) {
+	var c closingResp
+	var createdAt, updatedAt time.Time
+	err := row.Scan(&c.ID, &c.ClosingDate, &c.ExpectedCashIDR, &c.CountedCashIDR,
+		&c.DifferenceIDR, &c.Note, &c.SubmittedBy, &createdAt, &updatedAt)
+	if err != nil {
+		return c, err
+	}
+	c.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+	c.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+	return c, nil
+}
+
+type createReq struct {
+	ClosingDate    string `json:"closing_date"`
+	CountedCashIDR int64  `json:"counted_cash_idr"`
+	Note           string `json:"note"`
+}
+
+func (h *handler) create(w http.ResponseWriter, r *http.Request) {
+	idn := dblshared.RequireStaffSession(w, r)
+	if idn == nil {
+		return
+	}
+	var req createReq
+	if !dblshared.DecodeStrict(w, r, &req) {
+		return
+	}
+	date := strings.TrimSpace(req.ClosingDate)
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "closing_date must be YYYY-MM-DD")
+		return
+	}
+	if req.CountedCashIDR < 0 || len(req.Note) > 2000 {
+		records.WriteJSONError(w, http.StatusBadRequest, "counted_cash_idr/note invalid")
+		return
+	}
+	var out closingResp
+	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		var expected int64
+		if err := tx.QueryRow(r.Context(), `
+			SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
+			 WHERE tenant_id = $1 AND status = 'confirmed' AND method = 'cash'
+			   AND (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date = $2::date`,
+			idn.TenantID(), date).Scan(&expected); err != nil {
+			return err
+		}
+		c, err := scanClosing(tx.QueryRow(r.Context(), `
+			INSERT INTO dblessing_daily_closings
+			  (tenant_id, closing_date, expected_cash_idr, counted_cash_idr, difference_idr, note, submitted_by)
+			VALUES ($1,$2::date,$3,$4,$5,$6,$7) RETURNING `+closingCols,
+			idn.TenantID(), date, expected, req.CountedCashIDR,
+			req.CountedCashIDR-expected, strings.TrimSpace(req.Note), idn.UserID))
+		if err != nil {
+			return err
+		}
+		out = c
+		return dblshared.WriteAudit(r, tx, idn, "closing.create", "closing", out.ID, nil, out)
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			records.WriteJSONError(w, http.StatusConflict, "closing for this date already exists")
+			return
+		}
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusCreated, out)
+}
+
+func (h *handler) list(w http.ResponseWriter, r *http.Request) {
+	idn := dblshared.RequireStaffSession(w, r)
+	if idn == nil {
+		return
+	}
+	limit, err := records.ParseLimit(r)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		return
+	}
+	offset := 0
+	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
+		offset, err = strconv.Atoi(s)
+		if err != nil || offset < 0 || offset > 1_000_000 {
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+	}
+	where := "tenant_id = $1"
+	args := []any{idn.TenantID()}
+	idx := 2
+	if s := strings.TrimSpace(r.URL.Query().Get("from")); s != "" {
+		if _, err := time.Parse("2006-01-02", s); err != nil {
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid from date")
+			return
+		}
+		where += " AND closing_date >= $" + strconv.Itoa(idx) + "::date"
+		args = append(args, s)
+		idx++
+	}
+	if s := strings.TrimSpace(r.URL.Query().Get("to")); s != "" {
+		if _, err := time.Parse("2006-01-02", s); err != nil {
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid to date")
+			return
+		}
+		where += " AND closing_date <= $" + strconv.Itoa(idx) + "::date"
+		args = append(args, s)
+		idx++
+	}
+	countArgs := append([]any{}, args...)
+	listSQL := "SELECT " + closingCols + " FROM dblessing_daily_closings WHERE " + where +
+		" ORDER BY closing_date DESC LIMIT $" + strconv.Itoa(idx) + " OFFSET $" + strconv.Itoa(idx+1)
+	args = append(args, limit, offset)
+
+	items := []closingResp{}
+	var total int
+	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		if err := tx.QueryRow(r.Context(),
+			"SELECT COUNT(*) FROM dblessing_daily_closings WHERE "+where, countArgs...).Scan(&total); err != nil {
+			return err
+		}
+		rows, err := tx.Query(r.Context(), listSQL, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			c, err := scanClosing(rows)
+			if err != nil {
+				return err
+			}
+			items = append(items, c)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{
+		"items": items, "total": total, "limit": limit, "offset": offset,
+	})
+}
+
+type patchReq struct {
+	CountedCashIDR *int64  `json:"counted_cash_idr"`
+	Note           *string `json:"note"`
+}
+
+// patch updates counted cash/note. The submitter or an owner may
+// edit; expected is recomputed server-side (payments may have been
+// voided/recorded after the original closing).
+func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
+	idn := dblshared.RequireStaffSession(w, r)
+	if idn == nil {
+		return
+	}
+	id := chi.URLParam(r, "id")
+	var req patchReq
+	if !dblshared.DecodeStrict(w, r, &req) {
+		return
+	}
+	if req.CountedCashIDR != nil && *req.CountedCashIDR < 0 {
+		records.WriteJSONError(w, http.StatusBadRequest, "counted_cash_idr must be >= 0")
+		return
+	}
+	if req.Note != nil && len(*req.Note) > 2000 {
+		records.WriteJSONError(w, http.StatusBadRequest, "note too long")
+		return
+	}
+	var out closingResp
+	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		before, err := scanClosing(tx.QueryRow(r.Context(),
+			"SELECT "+closingCols+" FROM dblessing_daily_closings WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE",
+			id, idn.TenantID()))
+		if err != nil {
+			return err
+		}
+		if before.SubmittedBy != idn.UserID && idn.Role != clientctx.RoleOwner {
+			return errNotSubmitter
+		}
+		var expected int64
+		if err := tx.QueryRow(r.Context(), `
+			SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
+			 WHERE tenant_id = $1 AND status = 'confirmed' AND method = 'cash'
+			   AND (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date = $2::date`,
+			idn.TenantID(), before.ClosingDate).Scan(&expected); err != nil {
+			return err
+		}
+		counted := before.CountedCashIDR
+		if req.CountedCashIDR != nil {
+			counted = *req.CountedCashIDR
+		}
+		note := before.Note
+		if req.Note != nil {
+			note = strings.TrimSpace(*req.Note)
+		}
+		if req.CountedCashIDR == nil && req.Note == nil {
+			return errNoFields
+		}
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE dblessing_daily_closings
+			   SET expected_cash_idr = $3, counted_cash_idr = $4, difference_idr = $5, note = $6, updated_at = now()
+			 WHERE id = $1::uuid AND tenant_id = $2`,
+			id, idn.TenantID(), expected, counted, counted-expected, note); err != nil {
+			return err
+		}
+		after, err := scanClosing(tx.QueryRow(r.Context(),
+			"SELECT "+closingCols+" FROM dblessing_daily_closings WHERE id = $1::uuid AND tenant_id = $2",
+			id, idn.TenantID()))
+		if err != nil {
+			return err
+		}
+		out = after
+		return dblshared.WriteAudit(r, tx, idn, "closing.update", "closing", id, before, after)
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, errNotSubmitter):
+			records.WriteJSONError(w, http.StatusForbidden, "only the submitter or an owner may edit this closing")
+		case errors.Is(err, errNoFields):
+			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+		case errors.Is(err, pgx.ErrNoRows):
+			records.WriteJSONError(w, http.StatusNotFound, "not found")
+		default:
+			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		}
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, out)
+}
+
+var (
+	errNoFields     = errors.New("closings: no fields to update")
+	errNotSubmitter = errors.New("not the submitter")
+)

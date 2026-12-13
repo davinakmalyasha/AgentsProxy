@@ -374,13 +374,17 @@ func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
 	}
 	priceChangedField := req.BasePriceIDR != nil
 	_ = priceChangedField
-	effectiveFrom := time.Now().UTC().Format("2006-01-02")
+	// Default effective date is the DB's CURRENT_DATE (same source as
+	// createType's history row) — mixing Go UTC here made same-day
+	// patches land on different rows depending on server timezone.
+	var effectiveFrom *string
 	if req.EffectiveFrom != nil && strings.TrimSpace(*req.EffectiveFrom) != "" {
 		if _, err := time.Parse("2006-01-02", strings.TrimSpace(*req.EffectiveFrom)); err != nil {
 			records.WriteJSONError(w, http.StatusBadRequest, "effective_from must be YYYY-MM-DD")
 			return
 		}
-		effectiveFrom = strings.TrimSpace(*req.EffectiveFrom)
+		v := strings.TrimSpace(*req.EffectiveFrom)
+		effectiveFrom = &v
 	}
 
 	var out roomTypeResp
@@ -454,7 +458,7 @@ func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
 		if req.BasePriceIDR != nil && *req.BasePriceIDR != before.BasePriceIDR {
 			if _, err := tx.Exec(r.Context(), `
 				INSERT INTO dblessing_room_price_history (tenant_id, room_type_id, price_idr, effective_from, created_by)
-				VALUES ($1,$2::uuid,$3,$4::date,$5)
+				VALUES ($1,$2::uuid,$3,COALESCE($4::date, CURRENT_DATE),$5)
 				ON CONFLICT (tenant_id, room_type_id, effective_from) DO UPDATE SET price_idr = EXCLUDED.price_idr, created_by = EXCLUDED.created_by`,
 				idn.TenantID(), id, *req.BasePriceIDR, effectiveFrom, idn.UserID); err != nil {
 				return err

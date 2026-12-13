@@ -511,8 +511,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Project-feature mailer (reminder emails). Unconfigured
+	// (no Resend key/from) = features record skipped_not_configured.
+	projectMailer := notify.NewResendMailer(cfg.ResendAPIKey, cfg.EmailFrom)
+
 	router := api.NewRouter(api.Deps{
 		Cfg:            cfg,
+		Mailer:         projectMailer,
+		FrontendURL:    cfg.FrontendURL,
 		Pool:           pool,
 		Redis:          rdb,
 		Cache:          cli,

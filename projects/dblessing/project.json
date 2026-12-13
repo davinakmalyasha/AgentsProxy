@@ -18,7 +18,13 @@
     "tenants",
     "invoices",
     "payments",
-    "moves"
+    "moves",
+    "complaints",
+    "announcements",
+    "cameras",
+    "notifications",
+    "closings",
+    "reminders"
   ],
   "agent": {
     "enabled": true,

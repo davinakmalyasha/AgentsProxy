@@ -217,8 +217,23 @@ func TestRooms_TypesLifecycle(t *testing.T) {
 		testutil.Table(h.schemaA, "dblessing_room_price_history")), typeID).Scan(&hist); err != nil {
 		t.Fatal(err)
 	}
+	// Same-day patch updates today's history row in place (one row
+	// per effective date); a future-dated patch appends a new row.
+	if hist != 1 {
+		t.Fatalf("price history after same-day patch=%d want 1", hist)
+	}
+	code, _, raw = doReq(t, h.router, "PATCH", "/rooms/types/"+typeID, reqOpts{session: h.tokOwnerA,
+		body: `{"base_price_idr":2000000,"effective_from":"2027-01-01"}`})
+	if code != http.StatusOK {
+		t.Fatalf("future-dated patch code=%d body=%s", code, raw)
+	}
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT COUNT(*) FROM %s WHERE room_type_id=$1::uuid`,
+		testutil.Table(h.schemaA, "dblessing_room_price_history")), typeID).Scan(&hist); err != nil {
+		t.Fatal(err)
+	}
 	if hist != 2 {
-		t.Fatalf("price history after patch=%d want 2", hist)
+		t.Fatalf("price history after future patch=%d want 2", hist)
 	}
 	// Delete blocked once a unit references the type.
 	code, _, raw = doReq(t, h.router, "POST", "/rooms/units", reqOpts{session: h.tokStaffA,

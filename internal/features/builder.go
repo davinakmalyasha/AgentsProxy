@@ -1,6 +1,7 @@
 package features
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 
@@ -18,10 +19,24 @@ import (
 // DONE: PRD 6.5 (vertical builder) / STANDARDS A, D, F
 
 // BuilderDeps is the minimal dependency set the builder needs.
+// Mailer delivers transactional email for project features
+// (reminder emails). Nil or unconfigured means "no mailer": features
+// must record that honestly, never fake a send.
+type Mailer interface {
+	Configured() bool
+	SendEmail(ctx context.Context, to, subject, textBody, htmlBody string) (messageID string, err error)
+}
+
 type BuilderDeps struct {
 	Pool  *pgxpool.Pool
 	Cache *cache.Client
 	Auth  *authapi.Auth // staff session resolver (may be nil in tests)
+	// Mailer is the project-feature email sender (may be nil or
+	// unconfigured in tests / pilot without a sending domain).
+	Mailer Mailer
+	// FrontendURL is the public app base used for CTA links in
+	// emails ("https://kos.example"). Empty omits links.
+	FrontendURL string
 	// Redis + RateLimitPerMinute drive the per-account limiter, which
 	// can only run AFTER the identity middleware resolves a client.
 	// Both may be zero: a nil Redis leaves the limiter unmounted, which

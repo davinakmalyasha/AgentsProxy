@@ -1,0 +1,98 @@
+package announcements
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"testing"
+
+	"github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/testutil"
+)
+
+// seedPenyewaLeaseFloor gives the seeded penyewa an active lease on floor 1.
+func seedPenyewaLeaseFloor(t *testing.T, h *harness, schema, tenant string, floor int) {
+	t.Helper()
+	ctx := context.Background()
+	var userID, typeID, roomID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT id::text FROM %s WHERE email='tenant@a.test'`,
+		testutil.Table(schema, "dblessing_users"))).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, name, base_price_idr) VALUES ($1,'Tipe A',1000000) RETURNING id::text`,
+		testutil.Table(schema, "dblessing_room_types")), tenant).Scan(&typeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, room_type_id, floor, room_number, status)
+		 VALUES ($1,$2::uuid,$3,'101','occupied') RETURNING id::text`,
+		testutil.Table(schema, "dblessing_rooms")), tenant, typeID, floor).Scan(&roomID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.admin.Exec(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, user_id, room_id, start_date, monthly_rent_idr, status)
+		 VALUES ($1,$2::uuid,$3::uuid,'2026-12-01'::date,1000000,'active')`,
+		testutil.Table(schema, "dblessing_leases")), tenant, userID, roomID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnnouncements_VisibilityRules(t *testing.T) {
+	h := setup(t)
+	seedPenyewaLeaseFloor(t, h, h.schemaA, tenantA, 1)
+
+	create := func(body string) (int, map[string]any) {
+		code, m, _ := doReq(t, h.router, "POST", "/announcements/", reqOpts{session: h.tokStaffA, body: body})
+		return code, m
+	}
+	code, all := create(`{"title":"Umum","body":"semua penghuni"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create all code=%d", code)
+	}
+	code, floor1 := create(`{"title":"Lt1 saja","body":"lantai satu","audience":"floor","floor":1}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create floor1 code=%d", code)
+	}
+	code, floor2 := create(`{"title":"Lt2 saja","body":"lantai dua","audience":"floor","floor":2}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create floor2 code=%d", code)
+	}
+	code, _ = create(`{"title":"Kedaluwarsa","body":"lama","expires_at":"2020-01-01T00:00:00Z"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create expired code=%d", code)
+	}
+
+	// Penyewa (floor 1 lease) sees Umum + Lt1 only (2), pinned order irrelevant.
+	code, m, raw := doReq(t, h.router, "GET", "/announcements/", reqOpts{session: h.tokTenantA})
+	if code != http.StatusOK || m["total"] != float64(2) {
+		t.Fatalf("penyewa list code=%d total=%v body=%s", code, m["total"], raw)
+	}
+	// Staff sees all 4.
+	code, m, _ = doReq(t, h.router, "GET", "/announcements/", reqOpts{session: h.tokStaffA})
+	if code != http.StatusOK || m["total"] != float64(4) {
+		t.Fatalf("staff list code=%d total=%v want 4", code, m["total"])
+	}
+	// Penyewa direct GET of floor-2 post -> 404.
+	code, _, _ = doReq(t, h.router, "GET", "/announcements/"+floor2["id"].(string), reqOpts{session: h.tokTenantA})
+	if code != http.StatusNotFound {
+		t.Fatalf("penyewa floor2 get code=%d want 404", code)
+	}
+	code, _, _ = doReq(t, h.router, "GET", "/announcements/"+all["id"].(string), reqOpts{session: h.tokTenantA})
+	if code != http.StatusOK {
+		t.Fatalf("penyewa all get code=%d want 200", code)
+	}
+	_ = floor1
+	// Penyewa cannot create.
+	code, _, _ = doReq(t, h.router, "POST", "/announcements/", reqOpts{session: h.tokTenantA,
+		body: `{"title":"x"}`})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa create code=%d want 403", code)
+	}
+	// Floor audience without floor -> 400.
+	code, _, _ = doReq(t, h.router, "POST", "/announcements/", reqOpts{session: h.tokStaffA,
+		body: `{"title":"x","audience":"floor"}`})
+	if code != http.StatusBadRequest {
+		t.Fatalf("floor without number code=%d want 400", code)
+	}
+}
