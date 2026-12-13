@@ -41,6 +41,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 	h := &handler{pool: deps.Pool}
 	r.Post("/", h.create)
 	r.Get("/", h.list)
+	r.Get("/vacant-units", h.vacantUnits)
 	r.Post("/{id}/approve", records.WithValidID(h.approve))
 	r.Post("/{id}/reject", records.WithValidID(h.reject))
 	r.Post("/{id}/cancel", records.WithValidID(h.cancel))
@@ -558,4 +559,51 @@ func writeMoveErr(w http.ResponseWriter, err error) {
 	default:
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 	}
+}
+
+// vacantUnits lists move targets for a penyewa session: vacant
+// units with type + current price. Deliberately a minimal
+// projection (no staff fields); the rooms feature itself stays
+// staff/client-only.
+func (h *handler) vacantUnits(w http.ResponseWriter, r *http.Request) {
+	idn := records.RequireIdentity(w, r)
+	if idn == nil {
+		return
+	}
+	if idn.Role != dblauth.RolePenyewa {
+		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		return
+	}
+	type vacantUnit struct {
+		ID           string `json:"id"`
+		RoomLabel    string `json:"room_label"`
+		TypeName     string `json:"type_name"`
+		BasePriceIDR int64  `json:"base_price_idr"`
+		Floor        int    `json:"floor"`
+	}
+	items := []vacantUnit{}
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), `
+		SELECT r.id::text, ('Lt.' || r.floor::text || ' · ' || r.room_number),
+		       rt.name, rt.base_price_idr, r.floor
+		  FROM dblessing_rooms r
+		  JOIN dblessing_room_types rt ON rt.id = r.room_type_id AND rt.tenant_id = r.tenant_id
+		 WHERE r.tenant_id = $1 AND r.status = 'vacant' AND r.deleted_at IS NULL
+		   AND rt.status = 'active' AND rt.deleted_at IS NULL
+		 ORDER BY r.floor, r.room_number`,
+		[]any{idn.TenantID()},
+		func(rows pgx.Rows) error {
+			for rows.Next() {
+				var u vacantUnit
+				if err := rows.Scan(&u.ID, &u.RoomLabel, &u.TypeName, &u.BasePriceIDR, &u.Floor); err != nil {
+					return err
+				}
+				items = append(items, u)
+			}
+			return rows.Err()
+		})
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }

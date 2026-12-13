@@ -51,6 +51,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 	r.Get("/leases/{id}", records.WithValidID(h.getLease))
 	r.Patch("/leases/{id}", records.WithValidID(h.patchLease))
 	r.Get("/directory", h.directory)
+	r.Get("/leases/mine", h.myLease)
 	r.Get("/profiles/{userId}", h.getProfile)
 	r.Patch("/profiles/{userId}", h.patchProfile)
 }
@@ -826,4 +827,41 @@ func validationMsg(err error) string {
 		return ve.msg
 	}
 	return ""
+}
+
+// myLease returns the caller's active lease (penyewa portal).
+// A 200 with lease=null is a normal state (no active lease), not
+// an error — the portal renders the empty state honestly.
+func (h *handler) myLease(w http.ResponseWriter, r *http.Request) {
+	idn := records.RequireIdentity(w, r)
+	if idn == nil {
+		return
+	}
+	if idn.Role != "penyewa" {
+		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		return
+	}
+	var out *leaseResp
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
+		"SELECT "+leaseCols+" "+leaseJoin+" WHERE l.tenant_id = $1 AND l.user_id = $2::uuid AND l.status = 'active'",
+		[]any{idn.TenantID(), idn.UserID},
+		func(rows pgx.Rows) error {
+			if !rows.Next() {
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				return pgx.ErrNoRows
+			}
+			l, err := scanLease(rows)
+			if err != nil {
+				return err
+			}
+			out = &l
+			return nil
+		})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{"lease": out})
 }

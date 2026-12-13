@@ -177,3 +177,25 @@ func TestMoves_RejectCancelAndGuards(t *testing.T) {
 		t.Fatalf("penyewa moves total=%v want 2", m["total"])
 	}
 }
+
+func TestMoves_VacantUnitsForPenyewa(t *testing.T) {
+	h := setup(t)
+	seedMoveWorld(t, h)
+	code, m, raw := doReq(t, h.router, "GET", "/moves/vacant-units", reqOpts{session: h.tokTenantA})
+	if code != http.StatusOK {
+		t.Fatalf("vacant units code=%d body=%s", code, raw)
+	}
+	items, _ := m["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("items=%d want 1 (only room 201 vacant)", len(items))
+	}
+	first, _ := items[0].(map[string]any)
+	if first["room_label"] != "Lt.2 · 201" || first["base_price_idr"] != float64(1800000) {
+		t.Fatalf("vacant unit=%v", first)
+	}
+	// Staff cannot use the penyewa projection endpoint.
+	code, _, _ = doReq(t, h.router, "GET", "/moves/vacant-units", reqOpts{session: h.tokStaffA})
+	if code != http.StatusForbidden {
+		t.Fatalf("staff vacant units code=%d want 403", code)
+	}
+}

@@ -193,3 +193,33 @@ func TestTenants_DirectoryAndProfileMasking(t *testing.T) {
 		t.Fatalf("B directory code=%d total=%v want 0", code, m["total"])
 	}
 }
+
+func TestTenants_MyLeaseEndpoint(t *testing.T) {
+	h := setup(t)
+	roomID := seedTypeAndRoom(t, h, h.schemaA, tenantA, 1, "101", 1500000)
+	penyewaID := userIDByEmail(t, h, h.schemaA, "tenant@a.test")
+
+	// No lease yet: 200 with lease=null (honest empty state).
+	code, m, raw := doReq(t, h.router, "GET", "/tenants/leases/mine", reqOpts{session: h.tokTenantA})
+	if code != http.StatusOK || m["lease"] != nil {
+		t.Fatalf("empty mine code=%d body=%s", code, raw)
+	}
+	code, _, raw = doReq(t, h.router, "POST", "/tenants/leases", reqOpts{session: h.tokStaffA,
+		body: fmt.Sprintf(`{"user_id":%q,"room_id":%q,"start_date":"2026-12-01"}`, penyewaID, roomID)})
+	if code != http.StatusCreated {
+		t.Fatalf("create lease code=%d body=%s", code, raw)
+	}
+	code, m, raw = doReq(t, h.router, "GET", "/tenants/leases/mine", reqOpts{session: h.tokTenantA})
+	if code != http.StatusOK {
+		t.Fatalf("mine code=%d body=%s", code, raw)
+	}
+	lease, _ := m["lease"].(map[string]any)
+	if lease == nil || lease["room_label"] != "Lt.1 · 101" {
+		t.Fatalf("mine lease=%v", m["lease"])
+	}
+	// Staff role cannot use the penyewa projection.
+	code, _, _ = doReq(t, h.router, "GET", "/tenants/leases/mine", reqOpts{session: h.tokStaffA})
+	if code != http.StatusForbidden {
+		t.Fatalf("staff mine code=%d want 403", code)
+	}
+}

@@ -168,4 +168,3 @@ func doReq(t *testing.T, h http.Handler, method, path string, o reqOpts) (int, m
 	_ = json.Unmarshal(raw, &m)
 	return resp.StatusCode, m, string(raw)
 }
-
