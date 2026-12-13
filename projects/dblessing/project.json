@@ -15,7 +15,10 @@
     "facilities",
     "leads",
     "rooms",
-    "tenants"
+    "tenants",
+    "invoices",
+    "payments",
+    "moves"
   ],
   "agent": {
     "enabled": true,
