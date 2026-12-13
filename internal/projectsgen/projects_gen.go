@@ -21,5 +21,6 @@ import (
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/agent/tools"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/auth"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/settings"
+	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/users"
 )

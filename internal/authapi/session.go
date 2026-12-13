@@ -149,6 +149,14 @@ func (a *Auth) SessionRecent(ctx context.Context, token string) (bool, error) {
 	return a.sessionRecent(ctx, token)
 }
 
+// RevokeUserSessions terminates every live session for one user.
+// Exported for step-up-sensitive admin actions (password reset,
+// password-login disable, deactivation) where killing outstanding
+// tokens is part of the remediation, not an optional cleanup.
+func (a *Auth) RevokeUserSessions(ctx context.Context, tenantID, userID string) error {
+	return a.revokeUserSessions(ctx, tenantID, userID)
+}
+
 func (a *Auth) sessionRecent(ctx context.Context, token string) (bool, error) {
 	if a == nil || a.authDB() == nil || strings.TrimSpace(token) == "" {
 		return false, nil

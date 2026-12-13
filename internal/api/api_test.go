@@ -1365,3 +1365,49 @@ func TestAdmin_UnknownVertical(t *testing.T) {
 		t.Errorf("status=%d want 400", resp.StatusCode)
 	}
 }
+
+// penyewaRoleProvider issues sessions whose live role is outside the
+// staff vocabulary (dblessing's tenant role). The platform must fail
+// closed in /v1/agent/chat, never coerce to pegawai.
+type penyewaRoleProvider struct{ id string }
+
+func (p penyewaRoleProvider) Authenticate(context.Context, string, string) (authapi.Credentials, error) {
+	return authapi.Credentials{}, authapi.ErrInvalidCredentials
+}
+
+func (p penyewaRoleProvider) Profile(_ context.Context, tenantID, userID string) (authapi.User, error) {
+	if userID != p.id {
+		return authapi.User{}, authapi.ErrInvalidCredentials
+	}
+	return authapi.User{ID: userID, TenantID: tenantID, Email: "tenant@test.dev", Role: "penyewa"}, nil
+}
+
+func (p penyewaRoleProvider) Register(context.Context, string, authapi.RegisterInput) (authapi.User, error) {
+	return authapi.User{}, authapi.ErrInvalidRole
+}
+
+func TestAgentChat_PenyewaSessionRejected(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	const uid = "00000000-0000-0000-0000-000000000123"
+	raw, hash, err := authapi.GenerateSessionToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(ctx,
+		`INSERT INTO public.staff_sessions (tenant_id, user_id, token_hash, expires_at)
+		 VALUES ('alpha', $1, $2, now() + interval '1 hour')`, uid, hash); err != nil {
+		t.Fatal(err)
+	}
+	a := authapi.New(h.pool, nil, h.pool)
+	a.RegisterProvider("alpha", penyewaRoleProvider{id: uid})
+	chat := &AgentChat{Auth: a}
+	req := httptest.NewRequest(http.MethodPost, "/v1/agent/chat",
+		strings.NewReader(`{"message":"berapa kamar occupied?"}`))
+	req.Header.Set("X-Session-Token", raw)
+	rec := httptest.NewRecorder()
+	chat.Chat(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("penyewa chat status=%d want 403 body=%s", rec.Code, rec.Body.String())
+	}
+}

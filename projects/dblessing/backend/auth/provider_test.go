@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -215,17 +216,18 @@ func TestProviderPenyewaAndGoogleOnlyAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Provider-level Register accepts penyewa (the platform HTTP endpoint
-	// restricts itself to owner|pegawai; the users feature is the
-	// penyewa caller — see backend/auth provider doc).
-	u, err := f.provider.Register(f.ctx, f.tenant, authapi.RegisterInput{
+	// Provider-level Register is a backstop: owner|pegawai ONLY
+	// (centrum parity). Penyewa rows are minted solely by the users
+	// feature's hardcoded-role INSERT.
+	if _, err := f.provider.Register(f.ctx, f.tenant, authapi.RegisterInput{
 		Email: "Tenant@Test.Dev", PasswordHash: hash, Role: "penyewa", FullName: "Tenant",
-	})
-	if err != nil {
-		t.Fatal(err)
+	}); !errors.Is(err, authapi.ErrInvalidRole) {
+		t.Fatalf("penyewa register err=%v want ErrInvalidRole", err)
 	}
-	if u.Role != "penyewa" {
-		t.Fatalf("role=%q want penyewa", u.Role)
+	// Direct insert (the users-feature path) creates a working penyewa.
+	penyewaID := f.addUser(t, "tenant@test.dev", "sekret123", "penyewa", "Tenant", true)
+	if penyewaID == "" {
+		t.Fatal("penyewa insert returned empty id")
 	}
 
 	// Google-only account: NULL password_hash. Password Authenticate must
@@ -247,8 +249,12 @@ func TestProviderPenyewaAndGoogleOnlyAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cred.Active || cred.PasswordHash != "" {
-		t.Fatalf("google-only creds active=%v hash=%q, want inactive+empty", cred.Active, cred.PasswordHash)
+	// Inactive, with a dummy bcrypt substituted (timing uniformity):
+	// the platform comparison must burn the same CPU as a real
+	// wrong-password attempt, so hash must be a valid $2x$ bcrypt
+	// that simply never verifies.
+	if cred.Active || !strings.HasPrefix(cred.PasswordHash, "$2") {
+		t.Fatalf("google-only creds active=%v hash=%q, want inactive+dummy-bcrypt", cred.Active, cred.PasswordHash)
 	}
 	if _, err := f.provider.Profile(f.ctx, f.tenant, gid); err != nil {
 		t.Fatalf("google-only profile should resolve: %v", err)

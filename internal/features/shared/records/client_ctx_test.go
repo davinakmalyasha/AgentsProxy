@@ -78,3 +78,37 @@ func TestCallerFromCtx(t *testing.T) {
 		}
 	})
 }
+
+// TestRequireActorRejectsUnknownSessionRoles pins the fail-closed role
+// allowlist: a project-specific session role the shared records surface
+// does not know (e.g. dblessing "penyewa") must get 403 on every
+// records operation instead of inheriting staff-tier CRUD.
+func TestRequireActorRejectsUnknownSessionRoles(t *testing.T) {
+	cases := []struct {
+		role string
+		want int // 0 = allowed (caller returned)
+	}{
+		{clientctx.RoleOwner, 0},
+		{clientctx.RoleStaff, 0},
+		{clientctx.RoleClient, 0},
+		{"penyewa", http.StatusForbidden},
+		{"tenant-admin", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		ctx := clientctx.With(context.Background(), &clientctx.Identity{
+			UserID: "user-1", Role: tc.role, Tenant: "tenant-a", ClientID: "client-a",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/records", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		c := requireActor(rec, req)
+		if tc.want == 0 {
+			if c == nil {
+				t.Errorf("role %q: caller=nil want pass (status %d)", tc.role, rec.Code)
+			}
+			continue
+		}
+		if c != nil || rec.Code != tc.want {
+			t.Errorf("role %q: caller=%v status=%d want nil/%d", tc.role, c != nil, rec.Code, tc.want)
+		}
+	}
+}

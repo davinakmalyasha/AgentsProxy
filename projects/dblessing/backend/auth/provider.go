@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -47,11 +48,32 @@ func New(pool *pgxpool.Pool) authapi.Provider {
 	return &Provider{Pool: pool}
 }
 
+// dummyBcryptHash keeps password-login timing uniform for accounts
+// that have no usable bcrypt hash (Google-only rows store NULL). An
+// empty hash would fail the platform comparison instantly, letting an
+// unauthenticated caller enumerate which emails are Google-only by
+// sampling login latency. Generated once; never a real credential.
+var (
+	dummyHashOnce sync.Once
+	dummyHash     string
+)
+
+func dummyBcryptHash() string {
+	dummyHashOnce.Do(func() {
+		h, err := authapi.HashPassword("dblessing-login-timing-dummy")
+		if err == nil {
+			dummyHash = h
+		}
+	})
+	return dummyHash
+}
+
 // Authenticate reads the credential row for one tenant/email. The platform
 // compares the password; this method only owns the lookup. Google-only
 // accounts (NULL password_hash) and password-disabled accounts come back
-// with an empty hash / Active=false, so the platform still runs its
-// timing-equalizing comparison and answers with the uniform error.
+// Active=false; accounts without a valid bcrypt hash get the dummy hash
+// substituted so the platform comparison burns the same CPU as a real
+// wrong-password attempt and answers with the uniform error.
 func (p *Provider) Authenticate(ctx context.Context, tenantID, email string) (authapi.Credentials, error) {
 	var c authapi.Credentials
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -69,6 +91,9 @@ func (p *Provider) Authenticate(ctx context.Context, tenantID, email string) (au
 			return err
 		}
 		c.Active = c.Active && canPassword
+		if !strings.HasPrefix(c.PasswordHash, "$2") {
+			c.PasswordHash = dummyBcryptHash()
+		}
 		return tx.QueryRow(ctx,
 			`SELECT id::text, db_schema, vertical, features
 			   FROM private.tenant_lookup($1)`, tenantID).
@@ -145,13 +170,14 @@ func (p *Provider) ProfileInSchema(ctx context.Context, tenantID, userID, schema
 
 // Register creates a user row for the tenant. The platform has already
 // checked the caller's owner session, normalized the email, and hashed the
-// password. The provider accepts the full D'Blessing role vocabulary
-// (owner|pegawai|penyewa); the platform HTTP endpoint restricts itself to
-// owner|pegawai before calling, and the project's users feature is the
-// only caller that may request penyewa.
+// password. Role backstop mirrors centrum: owner|pegawai ONLY. Penyewa
+// rows are created solely by the project's users feature (its own
+// INSERT with role hardcoded), never through this generic path — a
+// future caller forwarding request input can therefore never mint a
+// penyewa (or escalate roles) unchecked.
 func (p *Provider) Register(ctx context.Context, tenantID string, in authapi.RegisterInput) (authapi.User, error) {
 	role := strings.ToLower(strings.TrimSpace(in.Role))
-	if role != clientctx.RoleOwner && role != clientctx.RoleStaff && role != RolePenyewa {
+	if role != clientctx.RoleOwner && role != clientctx.RoleStaff {
 		return authapi.User{}, authapi.ErrInvalidRole
 	}
 	var u authapi.User

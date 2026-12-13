@@ -309,7 +309,12 @@ func (h *AgentChat) Chat(w http.ResponseWriter, r *http.Request) {
 	}
 	role := u.Role
 	if role != clientctx.RoleOwner && role != clientctx.RoleStaff {
-		role = clientctx.RoleStaff
+		// Fail closed: a session role outside the staff vocabulary
+		// (e.g. a project tenant role like dblessing's "penyewa") must
+		// never be coerced into the pegawai toolset. Coercion here
+		// silently handed every future pegawai tool to tenants.
+		writeJSONError(w, http.StatusForbidden, "staff session required")
+		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatBody)
 	var req agentChatRequest

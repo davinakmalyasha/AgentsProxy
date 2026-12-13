@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
@@ -29,12 +30,16 @@ func getRoomCountsTool(pool *pgxpool.Pool) agentstools.Tool {
 			"cleaning/reserved). Gunakan untuk pertanyaan okupansi dan ketersediaan; " +
 			"jangan jawab dari ingatan.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{"floor":{"type":"integer","minimum":1,"description":"Filter satu lantai (opsional)"}}}`),
-		Roles:      map[string]bool{"pegawai": true, "client": true, "anon": false},
+		Roles:      map[string]bool{"pegawai": true, "client": true, "anon": false, "penyewa": false},
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
 			var p struct {
 				Floor *int `json:"floor"`
 			}
-			_ = json.Unmarshal(args, &p)
+			if len(args) > 0 {
+				if err := json.Unmarshal(args, &p); err != nil {
+					return "error: invalid arguments"
+				}
+			}
 			if p.Floor != nil && *p.Floor < 1 {
 				return "error: floor must be >= 1"
 			}
@@ -65,7 +70,10 @@ func getRoomCountsTool(pool *pgxpool.Pool) agentstools.Tool {
 				return rows.Err()
 			})
 			if err != nil {
-				return "error: " + err.Error()
+				// Log the real error server-side; the model/user
+				// gets a generic failure, never raw DB errors.
+				slog.Error("get_room_counts failed", "tenant", tenantID, "err", err)
+				return "error: gagal mengambil data kamar"
 			}
 			if len(lines) == 0 {
 				return "tidak ada kamar terdaftar"

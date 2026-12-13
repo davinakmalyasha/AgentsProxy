@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/auth"
+	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/cache"
 	"github.com/davinakmalyasha/agents-proxy/internal/db"
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
@@ -181,6 +182,9 @@ func TestUsers_CreatePenyewaByOwner(t *testing.T) {
 	if m["role"] != "penyewa" || m["email"] != "new@a.test" {
 		t.Fatalf("created=%v", m)
 	}
+	if m["must_change_password"] != true {
+		t.Fatalf("owner-created penyewa must_change_password=%v want true", m["must_change_password"])
+	}
 	if _, leaked := m["password_hash"]; leaked {
 		t.Fatalf("password_hash leaked in response: %v", m)
 	}
@@ -240,10 +244,18 @@ func TestUsers_ListAndIsolation(t *testing.T) {
 	if m["total"] != float64(3) {
 		t.Fatalf("total=%v want 3 (%s)", m["total"], raw)
 	}
-	// Pegawai session may list (ops need the directory) ...
-	code, _, _ = doReq(t, h.router, "GET", "/users", reqOpts{session: h.tokStaffA})
-	if code != http.StatusOK {
-		t.Fatalf("staff list status=%d want 200", code)
+	// Pegawai session lists only ITSELF (centrum precedent): ops do
+	// not get a full email/phone directory from a staff session.
+	code, m, _ = doReq(t, h.router, "GET", "/users", reqOpts{session: h.tokStaffA})
+	if code != http.StatusOK || m["total"] != float64(1) {
+		t.Fatalf("staff self-list code=%d total=%v want 200/1", code, m["total"])
+	}
+	items, _ := m["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("staff self-list items=%d want 1", len(items))
+	}
+	if first, _ := items[0].(map[string]any); first["email"] != "staff@a.test" {
+		t.Fatalf("staff self-list email=%v want staff@a.test", first["email"])
 	}
 	// ... but penyewa and client-token identities may not enumerate it.
 	code, _, _ = doReq(t, h.router, "GET", "/users", reqOpts{session: h.tokTenantA})
@@ -340,5 +352,162 @@ func TestUsers_PatchGuards(t *testing.T) {
 	})
 	if code != http.StatusNotFound {
 		t.Fatalf("cross-tenant patch code=%d want 404", code)
+	}
+}
+
+// backdateSession ages a seeded session past the 15-minute recent-auth
+// window (staff_session_recent keys on created_at).
+func backdateSession(t *testing.T, h *harness, rawToken string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := h.admin.Exec(ctx,
+		`UPDATE public.staff_sessions SET created_at = now() - interval '1 hour'
+		  WHERE token_hash = $1`, auth.HashToken(rawToken)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUsers_StepUpRequiredForOwnerMutations(t *testing.T) {
+	h := setup(t)
+	backdateSession(t, h, h.tokOwnerA)
+	code, _, raw := doReq(t, h.router, "POST", "/users", reqOpts{
+		session: h.tokOwnerA,
+		body:    `{"email":"stale@a.test","password":"sekret123","full_name":"Stale"}`,
+	})
+	if code != http.StatusUnauthorized {
+		t.Fatalf("stale-session create code=%d want 401 body=%s", code, raw)
+	}
+}
+
+func TestUsers_SelfServiceTiers(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	var staffID, tenantID, ownerID string
+	for email, dst := range map[string]*string{
+		"staff@a.test": &staffID, "tenant@a.test": &tenantID, "owner@a.test": &ownerID,
+	} {
+		if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+			`SELECT id::text FROM %s WHERE email=$1`,
+			testutil.Table(h.schemaA, "dblessing_users")), email).Scan(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pegawai patches own phone: allowed.
+	code, m, raw := doReq(t, h.router, "PATCH", "/users/"+staffID, reqOpts{
+		session: h.tokStaffA, body: `{"phone":"0813999888"}`,
+	})
+	if code != http.StatusOK || m["phone"] != "0813999888" {
+		t.Fatalf("staff self phone code=%d body=%s", code, raw)
+	}
+	// Pegawai patching someone else: 403.
+	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokStaffA, body: `{"phone":"0800"}`,
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("staff patch other code=%d want 403", code)
+	}
+	// Pegawai setting is_active (even on self): field not in tier.
+	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+staffID, reqOpts{
+		session: h.tokStaffA, body: `{"is_active":false}`,
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("staff is_active code=%d want 403", code)
+	}
+	// Penyewa patches own phone + reminder opt-in: allowed.
+	code, m, raw = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokTenantA, body: `{"phone":"0812000111","email_reminders_enabled":false}`,
+	})
+	if code != http.StatusOK || m["email_reminders_enabled"] != false {
+		t.Fatalf("penyewa self patch code=%d body=%s", code, raw)
+	}
+	// Penyewa patching own full_name: not in tier.
+	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokTenantA, body: `{"full_name":"Baru"}`,
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa full_name code=%d want 403", code)
+	}
+	// Penyewa rotating own password via this endpoint: not in tier
+	// (owner-mediated reset only) — 403, and no step-up bypass.
+	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokTenantA, body: `{"password":"newsecret99"}`,
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa password code=%d want 403", code)
+	}
+	_ = ownerID
+}
+
+func TestUsers_OwnerEmailChangeAndPasswordReset(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	var tenantID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT id::text FROM %s WHERE email='tenant@a.test'`,
+		testutil.Table(h.schemaA, "dblessing_users"))).Scan(&tenantID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Owner corrects a mistyped email (frees the wrong address).
+	code, m, raw := doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokOwnerA, body: `{"email":"Fixed@A.Test"}`,
+	})
+	if code != http.StatusOK || m["email"] != "fixed@a.test" {
+		t.Fatalf("email fix code=%d body=%s", code, raw)
+	}
+	// Colliding with the staff email -> 409.
+	code, _, raw = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokOwnerA, body: `{"email":"staff@a.test"}`,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("email collide code=%d want 409 body=%s", code, raw)
+	}
+	// Owner resets the penyewa password: must_change_password=true and
+	// the stored hash verifies the new password.
+	code, m, raw = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokOwnerA, body: `{"password":"resetsecret1"}`,
+	})
+	if code != http.StatusOK || m["must_change_password"] != true {
+		t.Fatalf("password reset code=%d body=%s", code, raw)
+	}
+	var storedHash string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT password_hash FROM %s WHERE id=$1::uuid`,
+		testutil.Table(h.schemaA, "dblessing_users")), tenantID).Scan(&storedHash); err != nil {
+		t.Fatal(err)
+	}
+	if !authapi.VerifyPassword(storedHash, "resetsecret1") {
+		t.Fatal("stored hash does not verify the reset password")
+	}
+}
+
+func TestUsers_PenyewaCannotUseRecordsSurface(t *testing.T) {
+	h := setup(t)
+	// Owner can write a record (records surface stays functional).
+	code, _, raw := doReq(t, h.router, "POST", "/records", reqOpts{
+		client: "tok-dbusr-a",
+		body:   `{"kind":"note","title":"owner note","payload":{"x":1}}`,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("owner-tier records create code=%d body=%s", code, raw)
+	}
+	// Penyewa session: every records operation is 403 (fail-closed
+	// role allowlist in the shared records handler).
+	for _, tc := range []struct{ method, path, body string }{
+		{"POST", "/records", `{"kind":"note","title":"pwn","payload":{}}`},
+		{"GET", "/records", ""},
+	} {
+		code, _, raw = doReq(t, h.router, tc.method, tc.path, reqOpts{
+			session: h.tokTenantA, body: tc.body,
+		})
+		if code != http.StatusForbidden {
+			t.Fatalf("penyewa %s %s code=%d want 403 body=%s", tc.method, tc.path, code, raw)
+		}
+	}
+	// Pegawai/staff-tier session still works.
+	code, _, _ = doReq(t, h.router, "GET", "/records", reqOpts{session: h.tokStaffA})
+	if code != http.StatusOK {
+		t.Fatalf("staff records list code=%d want 200", code)
 	}
 }

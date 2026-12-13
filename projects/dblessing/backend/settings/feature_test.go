@@ -239,3 +239,75 @@ func TestSettings_TenantIsolation(t *testing.T) {
 		t.Fatalf("B read A's settings: code=%d body=%s", code, raw)
 	}
 }
+
+func TestSettings_PegawaiCosmeticTierAndAuditContent(t *testing.T) {
+	h := setup(t)
+	// Pegawai may patch cosmetic fields...
+	code, m, raw := doReq(t, h.router, "PATCH", "/settings", h.tokStaffA, "", `{"kos_name":"Kos Baru"}`)
+	if code != http.StatusOK || m["kos_name"] != "Kos Baru" {
+		t.Fatalf("staff cosmetic patch code=%d body=%s", code, raw)
+	}
+	// ...but never payment instructions or fee policy (403, and the
+	// stored QRIS must be untouched).
+	code, _, _ = doReq(t, h.router, "PATCH", "/settings", h.tokStaffA, "", `{"bank_instructions":"BCA 999 a.n. evil"}`)
+	if code != http.StatusForbidden {
+		t.Fatalf("staff bank patch code=%d want 403", code)
+	}
+	code, _, _ = doReq(t, h.router, "PATCH", "/settings", h.tokStaffA, "", `{"late_fee_amount_idr":50000}`)
+	if code != http.StatusForbidden {
+		t.Fatalf("staff late-fee patch code=%d want 403", code)
+	}
+	// Owner QRIS change: audit row must carry real before/after.
+	code, m, raw = doReq(t, h.router, "PATCH", "/settings", h.tokOwnerA, "", `{"qris_image_url":"https://cdn.example/qris-a.png"}`)
+	if code != http.StatusOK {
+		t.Fatalf("owner qris patch code=%d body=%s", code, raw)
+	}
+	ctx := context.Background()
+	var beforeRaw, afterRaw []byte
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT before_data, after_data FROM %s WHERE action='settings.update' ORDER BY created_at DESC LIMIT 1`,
+		testutil.Table(h.schemaA, "dblessing_audit_log"))).Scan(&beforeRaw, &afterRaw); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterRaw), "qris-a.png") {
+		t.Fatalf("audit after_data missing new QRIS: %s", afterRaw)
+	}
+	var beforeMap map[string]any
+	if err := json.Unmarshal(beforeRaw, &beforeMap); err != nil {
+		t.Fatal(err)
+	}
+	if beforeMap["kos_name"] != "Kos Baru" {
+		t.Fatalf("audit before_data kos_name=%v want Kos Baru (full before-state)", beforeMap["kos_name"])
+	}
+}
+
+func TestSettings_StepUpAndStrictDecoding(t *testing.T) {
+	h := setup(t)
+	// Empty patch -> 400 (no fields).
+	code, _, raw := doReq(t, h.router, "PATCH", "/settings", h.tokOwnerA, "", `{}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("empty patch code=%d want 400 body=%s", code, raw)
+	}
+	// Typo'd unknown field -> 400 (strict decode), not silent 200.
+	code, _, _ = doReq(t, h.router, "PATCH", "/settings", h.tokOwnerA, "", `{"kos_nme":"Typo"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("typo field code=%d want 400", code)
+	}
+	// Backdate the owner session past the recent-auth window: even a
+	// cosmetic owner patch now requires re-authentication.
+	ctx := context.Background()
+	if _, err := h.admin.Exec(ctx,
+		`UPDATE public.staff_sessions SET created_at = now() - interval '1 hour'
+		  WHERE token_hash = $1`, auth.HashToken(h.tokOwnerA)); err != nil {
+		t.Fatal(err)
+	}
+	code, _, raw = doReq(t, h.router, "PATCH", "/settings", h.tokOwnerA, "", `{"kos_name":"Stale"}`)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("stale owner patch code=%d want 401 body=%s", code, raw)
+	}
+	// Non-https image URL schemes are refused.
+	code, _, _ = doReq(t, h.router, "PATCH", "/settings", h.tokStaffA, "", `{"hero_image_url":"javascript:alert(1)"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("javascript URL code=%d want 400", code)
+	}
+}

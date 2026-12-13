@@ -2,25 +2,38 @@
 //
 // The platform /v1/auth/register endpoint mints owner|pegawai accounts
 // (MFA step-up when the owner has MFA). This feature owns the third
-// role: penyewa (tenant-of-the-kos) accounts, which only an owner
-// session may create or deactivate. Pegawai creation deliberately
-// stays on the platform endpoint — asking for role=pegawai here is a
-// 400, not a silent downgrade to penyewa.
+// role — penyewa (kos tenants) — plus the ongoing administration
+// lifecycle the platform endpoint does not cover:
 //
-// Every mutation writes a row to dblessing_audit_log in the same
-// transaction, so "who created/deactivated this account" is never a
-// matter of memory.
+//   - Create penyewa: owner session + step-up only. Pegawai creation
+//     deliberately stays on /v1/auth/register (asking for it here is a
+//     400). Owner-chosen initial passwords set must_change_password.
+//   - Directory: owners see everyone; pegawai see only themselves
+//     (centrum precedent — no email/phone enumeration by staff
+//     sessions); penyewa cannot list at all but may read their own
+//     projection.
+//   - Patch tiers: owner may change profile/email/password/activity
+//     (step-up required, audited, sessions revoked where the change
+//     is a security remediation); pegawai may patch their own
+//     name/phone/password; penyewa may patch their own phone and
+//     email-reminder opt-in. Role is immutable through this API.
+//
+// Every mutation writes a dblessing_audit_log row in the SAME
+// transaction; an audit failure rolls the mutation back.
 package users
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
+	"log/slog"
 	"net/http"
+	"net/mail"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -30,6 +43,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	dblauth "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/auth"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 )
 
 const featureName = "users"
@@ -47,7 +61,7 @@ func Register() {
 }
 
 func routes(r chi.Router, deps features.BuilderDeps) {
-	h := &handler{pool: deps.Pool}
+	h := &handler{pool: deps.Pool, auth: deps.Auth}
 	r.Get("/", h.list)
 	r.Post("/", h.create)
 	r.Get("/{id}", records.WithValidID(h.getOne))
@@ -56,39 +70,59 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 
 type handler struct {
 	pool *pgxpool.Pool
+	auth *authapi.Auth
 }
 
 type userResp struct {
-	ID       string `json:"id"`
-	Email    string `json:"email"`
-	Role     string `json:"role"`
-	FullName string `json:"full_name"`
-	Phone    string `json:"phone"`
-	IsActive bool   `json:"is_active"`
-	// Password login can be disabled per account (Google-only penyewa);
-	// surfaced so the dashboard can explain "login pakai Google".
+	ID                    string `json:"id"`
+	Email                 string `json:"email"`
+	Role                  string `json:"role"`
+	FullName              string `json:"full_name"`
+	Phone                 string `json:"phone"`
+	IsActive              bool   `json:"is_active"`
 	PasswordLoginEnabled  bool   `json:"password_login_enabled"`
 	EmailRemindersEnabled bool   `json:"email_reminders_enabled"`
+	MustChangePassword    bool   `json:"must_change_password"`
 	HasGoogle             bool   `json:"has_google"`
 	CreatedAt             string `json:"created_at"`
 	UpdatedAt             string `json:"updated_at"`
 }
 
-// requireStaffSession admits a real owner or pegawai SESSION. Unlike
-// centrum's business-data handlers, a client token is NOT admitted:
-// this list is every account's email/phone, and an integration secret
-// must not be able to enumerate or mutate identities. Penyewa sessions
-// are rejected too — they never see other accounts.
-func requireStaffSession(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
-	idn := records.RequireIdentity(w, r)
-	if idn == nil {
-		return nil
+const userCols = `id::text, email, role, full_name, COALESCE(phone, ''), is_active,
+	password_login_enabled, email_reminders_enabled, must_change_password,
+	(google_sub IS NOT NULL), created_at, updated_at`
+
+func scanUser(row interface{ Scan(dest ...any) error }) (userResp, error) {
+	var u userResp
+	var createdAt, updatedAt time.Time
+	err := row.Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone, &u.IsActive,
+		&u.PasswordLoginEnabled, &u.EmailRemindersEnabled, &u.MustChangePassword,
+		&u.HasGoogle, &createdAt, &updatedAt)
+	if err != nil {
+		return u, err
 	}
-	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff {
-		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
-		return nil
+	u.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+	u.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+	return u, nil
+}
+
+// normalizeEmail lowercases and shape-validates an address. The
+// parsed address must equal the trimmed input (bare addr-spec only;
+// display-name forms are rejected).
+func normalizeEmail(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if len(s) > 254 {
+		return "", false
 	}
-	return idn
+	addr, err := mail.ParseAddress(s)
+	if err != nil || addr.Address != s {
+		return "", false
+	}
+	return strings.ToLower(s), true
+}
+
+func validPassword(pw string) bool {
+	return len(pw) >= 8 && len(pw) <= 72
 }
 
 type createReq struct {
@@ -97,40 +131,52 @@ type createReq struct {
 	Role     *string `json:"role"`
 	FullName string  `json:"full_name"`
 	Phone    string  `json:"phone"`
+	MFACode  *string `json:"mfa_code"`
 }
 
-// create makes a penyewa account. Owner session only.
+// create makes a penyewa account. Owner session + step-up only.
 func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	idn := records.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
 	var req createReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid json")
+	if !dblshared.DecodeStrict(w, r, &req) {
 		return
 	}
-	if req.Role != nil && strings.TrimSpace(*req.Role) != dblauth.RolePenyewa {
+	if req.Role != nil && strings.ToLower(strings.TrimSpace(*req.Role)) != dblauth.RolePenyewa {
 		records.WriteJSONError(w, http.StatusBadRequest,
-			"hanya role penyewa yang bisa dibuat di sini; pegawai dibuat lewat /v1/auth/register")
+			"only penyewa accounts can be created here; pegawai goes through /v1/auth/register")
 		return
 	}
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if !strings.Contains(email, "@") || len(email) > 254 {
+	email, ok := normalizeEmail(req.Email)
+	if !ok {
 		records.WriteJSONError(w, http.StatusBadRequest, "email invalid")
 		return
 	}
-	if len(req.Password) < 8 {
-		records.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
-		return
-	}
-	if len(req.Password) > 72 {
-		records.WriteJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
+	if !validPassword(req.Password) {
+		if len(req.Password) < 8 {
+			records.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
+		} else {
+			records.WriteJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
+		}
 		return
 	}
 	fullName := strings.TrimSpace(req.FullName)
-	if fullName == "" {
+	if fullName == "" || len(fullName) > 200 {
 		records.WriteJSONError(w, http.StatusBadRequest, "full_name required")
+		return
+	}
+	phone := strings.TrimSpace(req.Phone)
+	if len(phone) > 32 {
+		records.WriteJSONError(w, http.StatusBadRequest, "phone too long")
+		return
+	}
+	code := ""
+	if req.MFACode != nil {
+		code = *req.MFACode
+	}
+	if !dblshared.RequireStepUp(h.auth, w, r, idn, code) {
 		return
 	}
 	hash, err := authapi.HashPassword(req.Password)
@@ -139,26 +185,26 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var created userResp
-	var createdAt, updatedAt time.Time
 	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		var createdAt, updatedAt time.Time
 		if err := tx.QueryRow(r.Context(), `
-			INSERT INTO dblessing_users (tenant_id, email, password_hash, role, full_name, phone)
-			VALUES ($1, $2, $3, $4, $5, $6)
+			INSERT INTO dblessing_users
+			  (tenant_id, email, password_hash, role, full_name, phone, must_change_password)
+			VALUES ($1, $2, $3, $4, $5, $6, true)
 			RETURNING id::text, email, role, full_name, COALESCE(phone, ''),
 			          password_login_enabled, email_reminders_enabled,
-			          (google_sub IS NOT NULL), created_at, updated_at`,
-			idn.TenantID(), email, hash, dblauth.RolePenyewa, fullName,
-			strings.TrimSpace(req.Phone),
+			          must_change_password, false, created_at, updated_at`,
+			idn.TenantID(), email, hash, dblauth.RolePenyewa, fullName, phone,
 		).Scan(&created.ID, &created.Email, &created.Role, &created.FullName,
 			&created.Phone, &created.PasswordLoginEnabled,
-			&created.EmailRemindersEnabled, &created.HasGoogle,
-			&createdAt, &updatedAt); err != nil {
+			&created.EmailRemindersEnabled, &created.MustChangePassword,
+			&created.HasGoogle, &createdAt, &updatedAt); err != nil {
 			return err
 		}
 		created.IsActive = true
 		created.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 		created.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
-		return nil
+		return dblshared.WriteAudit(r, tx, idn, "user.create", "user", created.ID, nil, created)
 	})
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -169,63 +215,23 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	// Best-effort audit in its own transaction: the account exists even
-	// if this write fails, and failing the request after commit would
-	// mislead the owner into retrying (and hitting email-taken).
-	_ = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		auditTx(r, tx, idn, "user.create", created.ID, nil, created)
-		return nil
-	})
 	records.WriteJSON(w, http.StatusCreated, created)
 }
 
-// auditTx writes one audit row. Callers inside a mutation transaction
-// ignore the error only when the mutation is already committed
-// (post-commit best-effort); in-transaction callers rely on Exec
-// errors surfacing through the surrounding tx error handling.
-func auditTx(r *http.Request, tx pgx.Tx, idn *clientctx.Identity, action, entityID string, before, after any) {
-	beforeJSON, _ := json.Marshal(before)
-	if before == nil {
-		beforeJSON = []byte("{}")
-	}
-	afterJSON, _ := json.Marshal(after)
-	if after == nil {
-		afterJSON = []byte("{}")
-	}
-	ip := r.Header.Get("X-Forwarded-For")
-	if i := strings.Index(ip, ","); i >= 0 {
-		ip = strings.TrimSpace(ip[:i])
-	}
-	_, _ = tx.Exec(r.Context(), `
-		INSERT INTO dblessing_audit_log
-		  (tenant_id, actor_user_id, actor_role, action, entity_type, entity_id,
-		   before_data, after_data, request_id, ip)
-		VALUES ($1, $2, $3, $4, 'user', $5, $6::jsonb, $7::jsonb, $8, $9)`,
-		idn.TenantID(), idn.UserID, idn.Role, action, entityID,
-		beforeJSON, afterJSON, r.Header.Get("X-Request-Id"), ip)
-}
-
-const userCols = `id::text, email, role, full_name, COALESCE(phone, ''), is_active,
-	password_login_enabled, email_reminders_enabled,
-	(google_sub IS NOT NULL), created_at, updated_at`
-
-func scanUser(row interface{ Scan(dest ...any) error }) (userResp, error) {
-	var u userResp
-	var createdAt, updatedAt time.Time
-	err := row.Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone, &u.IsActive,
-		&u.PasswordLoginEnabled, &u.EmailRemindersEnabled, &u.HasGoogle,
-		&createdAt, &updatedAt)
-	if err != nil {
-		return u, err
-	}
-	u.CreatedAt = createdAt.UTC().Format(time.RFC3339)
-	u.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
-	return u, nil
+// escapeLike escapes ILIKE wildcards in a user search term.
+func escapeLike(s string) string {
+	r := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_")
+	return "%" + r.Replace(s) + "%"
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	idn := requireStaffSession(w, r)
+	idn := records.RequireIdentity(w, r)
 	if idn == nil {
+		return
+	}
+	isOwner := idn.Role == clientctx.RoleOwner
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff {
+		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
 		return
 	}
 	limit, err := records.ParseLimit(r)
@@ -236,41 +242,53 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
-		if err != nil || offset < 0 {
+		if err != nil || offset < 0 || offset > 1_000_000 {
 			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
-	role := strings.TrimSpace(r.URL.Query().Get("role"))
+	role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
 	if role != "" && role != clientctx.RoleOwner && role != clientctx.RoleStaff && role != dblauth.RolePenyewa {
 		records.WriteJSONError(w, http.StatusBadRequest, "invalid role filter")
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if len(q) > 200 {
+		records.WriteJSONError(w, http.StatusBadRequest, "q too long")
+		return
+	}
 
+	// Pegawai see only themselves (centrum precedent): the directory
+	// is an owner tool, staff sessions must not enumerate emails.
 	where := "tenant_id = $1"
 	args := []any{idn.TenantID()}
 	idx := 2
+	if !isOwner {
+		where += " AND id = $" + strconv.Itoa(idx) + "::uuid"
+		args = append(args, idn.UserID)
+		idx++
+	}
 	if role != "" {
 		where += " AND role = $" + strconv.Itoa(idx)
 		args = append(args, role)
 		idx++
 	}
 	if q != "" {
-		where += " AND (email ILIKE $" + strconv.Itoa(idx) + " OR full_name ILIKE $" + strconv.Itoa(idx) + ")"
-		args = append(args, "%"+q+"%")
+		where += " AND (email ILIKE $" + strconv.Itoa(idx) + " ESCAPE '\\' OR full_name ILIKE $" + strconv.Itoa(idx) + " ESCAPE '\\')"
+		args = append(args, escapeLike(q))
 		idx++
 	}
 	listSQL := "SELECT " + userCols + " FROM dblessing_users WHERE " + where +
 		" ORDER BY created_at DESC, id DESC LIMIT $" + strconv.Itoa(idx) +
 		" OFFSET $" + strconv.Itoa(idx+1)
+	countArgs := append([]any{}, args...)
 	args = append(args, limit, offset)
 	countSQL := "SELECT COUNT(*) FROM dblessing_users WHERE " + where
 
 	items := []userResp{}
 	var total int
 	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		if err := tx.QueryRow(r.Context(), countSQL, args[:idx-1]...).Scan(&total); err != nil {
+		if err := tx.QueryRow(r.Context(), countSQL, countArgs...).Scan(&total); err != nil {
 			return err
 		}
 		rows, err := tx.Query(r.Context(), listSQL, args...)
@@ -297,11 +315,23 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
-	idn := requireStaffSession(w, r)
+	idn := records.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
+		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		return
+	}
 	id := chi.URLParam(r, "id")
+	// Non-owners may read only themselves; anything else is a uniform
+	// 404 so existence of other accounts is not leaked.
+	if idn.Role != clientctx.RoleOwner {
+		if !sameUUID(id, idn.UserID) {
+			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+	}
 	var out userResp
 	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
 		"SELECT "+userCols+" FROM dblessing_users WHERE id = $1::uuid AND tenant_id = $2",
@@ -321,89 +351,158 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 			return nil
 		})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		if errors.Is(err, pgx.ErrNoRows) {
+			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
 
+func sameUUID(a, b string) bool {
+	ua, err1 := uuid.Parse(strings.TrimSpace(a))
+	ub, err2 := uuid.Parse(strings.TrimSpace(b))
+	return err1 == nil && err2 == nil && ua == ub
+}
+
 type patchReq struct {
 	FullName              *string `json:"full_name"`
 	Phone                 *string `json:"phone"`
+	Email                 *string `json:"email"`
+	Password              *string `json:"password"`
 	IsActive              *bool   `json:"is_active"`
 	PasswordLoginEnabled  *bool   `json:"password_login_enabled"`
 	EmailRemindersEnabled *bool   `json:"email_reminders_enabled"`
 	Role                  *string `json:"role"`
+	MFACode               *string `json:"mfa_code"`
 }
 
-// patch updates profile/activity fields. Owner session only. Role is
-// immutable here, an owner cannot deactivate themselves, and the last
-// active owner cannot be deactivated.
+var (
+	errLastOwner         = errors.New("last active owner")
+	errLastPasswordOwner = errors.New("last password-capable owner")
+)
+
+// patch applies the tiered field allowlists from the package doc.
+// Owner: step-up always. Pegawai self-service (name/phone/password):
+// step-up when the password changes. Penyewa self-service
+// (phone/reminders): no step-up (nothing security-critical changes).
 func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := records.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
+		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		return
+	}
 	id := chi.URLParam(r, "id")
+	isOwner := idn.Role == clientctx.RoleOwner
+	isSelf := sameUUID(id, idn.UserID)
+	if !isOwner && !isSelf {
+		records.WriteJSONError(w, http.StatusForbidden, "can only modify your own account")
+		return
+	}
+
 	var req patchReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid json")
+	if !dblshared.DecodeStrict(w, r, &req) {
 		return
 	}
 	if req.Role != nil {
 		records.WriteJSONError(w, http.StatusBadRequest, "role changes are not supported here")
 		return
 	}
-	if req.IsActive != nil && !*req.IsActive {
-		if id == idn.UserID {
-			records.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate your own account")
+	// Tier allowlists (presence-based: sending a forbidden field at
+	// all is refused, even with its current value).
+	if !isOwner {
+		if req.Email != nil || req.IsActive != nil || req.PasswordLoginEnabled != nil {
+			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
+			return
+		}
+		if idn.Role == dblauth.RolePenyewa && (req.FullName != nil || req.Password != nil) {
+			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
 			return
 		}
 	}
-	sets := []string{"updated_at = now()"}
-	args := []any{}
-	idx := 1
-	add := func(expr string, v any) {
-		sets = append(sets, expr+" = $"+strconv.Itoa(idx))
-		args = append(args, v)
-		idx++
-	}
-	if req.FullName != nil {
-		if strings.TrimSpace(*req.FullName) == "" {
-			records.WriteJSONError(w, http.StatusBadRequest, "full_name must not be empty")
-			return
-		}
-		add("full_name", strings.TrimSpace(*req.FullName))
-	}
-	if req.Phone != nil {
-		add("phone", strings.TrimSpace(*req.Phone))
-	}
-	if req.IsActive != nil {
-		add("is_active", *req.IsActive)
-	}
-	if req.PasswordLoginEnabled != nil {
-		add("password_login_enabled", *req.PasswordLoginEnabled)
-	}
-	if req.EmailRemindersEnabled != nil {
-		add("email_reminders_enabled", *req.EmailRemindersEnabled)
-	}
-	if len(sets) == 1 {
-		records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+	if req.FullName != nil && (strings.TrimSpace(*req.FullName) == "" || len(*req.FullName) > 200) {
+		records.WriteJSONError(w, http.StatusBadRequest, "full_name invalid")
 		return
+	}
+	if req.Phone != nil && len(*req.Phone) > 32 {
+		records.WriteJSONError(w, http.StatusBadRequest, "phone too long")
+		return
+	}
+	var newEmail string
+	if req.Email != nil {
+		e, ok := normalizeEmail(*req.Email)
+		if !ok {
+			records.WriteJSONError(w, http.StatusBadRequest, "email invalid")
+			return
+		}
+		newEmail = e
+	}
+	if req.Password != nil && !validPassword(*req.Password) {
+		if len(*req.Password) < 8 {
+			records.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
+		} else {
+			records.WriteJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
+		}
+		return
+	}
+	if req.IsActive != nil && !*req.IsActive && isSelf {
+		records.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate your own account")
+		return
+	}
+	if req.PasswordLoginEnabled != nil && !*req.PasswordLoginEnabled && isSelf {
+		records.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on your own account")
+		return
+	}
+	// Step-up: owner always; non-owner only when rotating a password.
+	if isOwner || req.Password != nil {
+		code := ""
+		if req.MFACode != nil {
+			code = *req.MFACode
+		}
+		if !dblshared.RequireStepUp(h.auth, w, r, idn, code) {
+			return
+		}
+	}
+
+	var newHash string
+	if req.Password != nil {
+		var err error
+		newHash, err = authapi.HashPassword(*req.Password)
+		if err != nil {
+			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			return
+		}
 	}
 
 	var before userResp
 	var after userResp
+	revokeSessions := false
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		var u userResp
+		var hasPasswordHash bool
 		row := tx.QueryRow(r.Context(),
-			"SELECT "+userCols+" FROM dblessing_users WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE",
+			"SELECT "+userCols+", (password_hash IS NOT NULL) FROM dblessing_users WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE",
 			id, idn.TenantID())
-		u, err := scanUser(row)
+		// scanUser reads 12 cols; the 13th (hasPasswordHash) is read
+		// by the wrapper below via a second scan into the same row
+		// is not possible — fold it into userResp through a shim.
+		u, hasPasswordHash, err := scanUserPlus(row)
 		if err != nil {
 			return err
 		}
 		before = u
+
 		if req.IsActive != nil && !*req.IsActive && u.Role == clientctx.RoleOwner {
+			// Lock active owner rows, then count — parallel
+			// deactivations of two owners cannot both pass.
+			if err := lockActiveOwners(r.Context(), tx, idn.TenantID()); err != nil {
+				return err
+			}
 			var owners int
 			if err := tx.QueryRow(r.Context(), `
 				SELECT COUNT(*) FROM dblessing_users
@@ -413,6 +512,59 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 			if owners <= 1 {
 				return errLastOwner
 			}
+		}
+		if req.PasswordLoginEnabled != nil && !*req.PasswordLoginEnabled &&
+			u.Role == clientctx.RoleOwner && u.IsActive && hasPasswordHash && u.PasswordLoginEnabled {
+			if err := lockActiveOwners(r.Context(), tx, idn.TenantID()); err != nil {
+				return err
+			}
+			var capable int
+			if err := tx.QueryRow(r.Context(), `
+				SELECT COUNT(*) FROM dblessing_users
+				 WHERE tenant_id = $1 AND role = 'owner' AND is_active
+				   AND password_hash IS NOT NULL AND password_login_enabled`, idn.TenantID()).Scan(&capable); err != nil {
+				return err
+			}
+			if capable <= 1 {
+				return errLastPasswordOwner
+			}
+		}
+
+		sets := []string{"updated_at = now()"}
+		args := []any{}
+		idx := 1
+		add := func(col string, v any) {
+			sets = append(sets, col+" = $"+strconv.Itoa(idx))
+			args = append(args, v)
+			idx++
+		}
+		if req.FullName != nil {
+			add("full_name", strings.TrimSpace(*req.FullName))
+		}
+		if req.Phone != nil {
+			add("phone", strings.TrimSpace(*req.Phone))
+		}
+		if req.Email != nil {
+			add("email", newEmail)
+		}
+		if req.Password != nil {
+			add("password_hash", newHash)
+			add("password_login_enabled", true)
+			// Owner-chosen passwords must be rotated by the account
+			// holder; self-chosen ones need not.
+			add("must_change_password", !isSelf)
+		}
+		if req.IsActive != nil {
+			add("is_active", *req.IsActive)
+		}
+		if req.PasswordLoginEnabled != nil {
+			add("password_login_enabled", *req.PasswordLoginEnabled)
+		}
+		if req.EmailRemindersEnabled != nil {
+			add("email_reminders_enabled", *req.EmailRemindersEnabled)
+		}
+		if len(sets) == 1 {
+			return errNoFields
 		}
 		args = append(args, id, idn.TenantID())
 		sql := "UPDATE dblessing_users SET " + strings.Join(sets, ", ") +
@@ -427,21 +579,76 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		after = u2
-		auditTx(r, tx, idn, "user.update", id, before, after)
-		return nil
+		// Security remediations revoke live sessions post-commit:
+		// password rotation by someone else, deactivation, or
+		// password-login disable.
+		if (req.Password != nil && !isSelf) ||
+			(req.IsActive != nil && !*req.IsActive && before.IsActive) ||
+			(req.PasswordLoginEnabled != nil && !*req.PasswordLoginEnabled && before.PasswordLoginEnabled) {
+			revokeSessions = true
+		}
+		return dblshared.WriteAudit(r, tx, idn, "user.update", "user", id, before, after)
 	})
 	if err != nil {
+		var pgErr *pgconn.PgError
 		switch {
 		case errors.Is(err, errLastOwner):
 			records.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate the last active owner")
+		case errors.Is(err, errLastPasswordOwner):
+			records.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on the last password-capable owner")
+		case errors.Is(err, errNoFields):
+			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
 			records.WriteJSONError(w, http.StatusNotFound, "not found")
+		case errors.As(err, &pgErr) && pgErr.Code == "23505":
+			records.WriteJSONError(w, http.StatusConflict, "email already registered")
 		default:
 			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
+	if revokeSessions && h.auth != nil {
+		if err := h.auth.RevokeUserSessions(r.Context(), idn.TenantID(), id); err != nil {
+			slog.Error("users: revoke sessions failed", "tenant", idn.TenantID(), "user", id, "err", err)
+		}
+	}
 	records.WriteJSON(w, http.StatusOK, after)
 }
 
-var errLastOwner = errors.New("last active owner")
+var errNoFields = errors.New("users: no fields to update")
+
+// scanUserPlus scans userCols plus one trailing boolean
+// (password_hash IS NOT NULL) used by the password-login guard.
+func scanUserPlus(row interface{ Scan(dest ...any) error }) (userResp, bool, error) {
+	var u userResp
+	var hasPwHash bool
+	var createdAt, updatedAt time.Time
+	err := row.Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone, &u.IsActive,
+		&u.PasswordLoginEnabled, &u.EmailRemindersEnabled, &u.MustChangePassword,
+		&u.HasGoogle, &createdAt, &updatedAt, &hasPwHash)
+	if err != nil {
+		return u, false, err
+	}
+	u.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+	u.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+	return u, hasPwHash, nil
+}
+
+// lockActiveOwners serializes owner-count guards within the tx.
+func lockActiveOwners(ctx context.Context, tx pgx.Tx, tenantID string) error {
+	rows, err := tx.Query(ctx, `
+		SELECT id FROM dblessing_users
+		 WHERE tenant_id = $1 AND role = 'owner' AND is_active
+		 ORDER BY id FOR UPDATE`, tenantID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}

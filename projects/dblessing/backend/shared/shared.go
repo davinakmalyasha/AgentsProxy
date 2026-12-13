@@ -1,0 +1,128 @@
+// Package shared holds the small cross-feature helpers every
+// D'Blessing feature needs identically: strict JSON decoding,
+// recent-auth/MFA step-up for sensitive mutations, staff-session
+// gating, and audit-log writes with platform-sourced IP/request-id.
+//
+// This package registers no feature of its own; genprojects
+// blank-imports it like any backend package, harmlessly.
+package shared
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
+	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
+	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
+)
+
+// RequireStaffSession admits a real owner or pegawai SESSION. Client
+// tokens and penyewa/public identities are rejected: dblessing
+// identity-bearing surfaces never answer to an integration secret.
+func RequireStaffSession(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
+	idn := records.RequireIdentity(w, r)
+	if idn == nil {
+		return nil
+	}
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff {
+		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		return nil
+	}
+	return idn
+}
+
+// RequireStepUp proves recent authentication for a sensitive
+// mutation: the session must stem from a password/MFA authentication
+// inside the platform recent-auth window, and — when the caller has
+// MFA enabled — a fresh MFA/recovery code must verify. Fails closed
+// when platform auth is not wired (nil).
+func RequireStepUp(auth *authapi.Auth, w http.ResponseWriter, r *http.Request, idn *clientctx.Identity, code string) bool {
+	if auth == nil {
+		records.WriteJSONError(w, http.StatusServiceUnavailable, "auth unavailable")
+		return false
+	}
+	tok := strings.TrimSpace(r.Header.Get("X-Session-Token"))
+	recent, err := auth.SessionRecent(r.Context(), tok)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return false
+	}
+	if !recent {
+		records.WriteJSONError(w, http.StatusUnauthorized, "recent authentication required")
+		return false
+	}
+	enabled, err := auth.MFAEnabled(r.Context(), idn.TenantID(), idn.UserID)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return false
+	}
+	if enabled {
+		ok, err := auth.VerifyMFACode(r.Context(), idn.TenantID(), idn.UserID, code)
+		if err != nil {
+			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			return false
+		}
+		if !ok {
+			records.WriteJSONError(w, http.StatusUnauthorized, "MFA code invalid or required")
+			return false
+		}
+	}
+	return true
+}
+
+// DecodeStrict decodes exactly one JSON value, rejecting unknown
+// fields so a typo'd field name can never silently no-op behind a
+// 200, and rejecting trailing data after the first value.
+func DecodeStrict(w http.ResponseWriter, r *http.Request, dst any) bool {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "invalid json")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		records.WriteJSONError(w, http.StatusBadRequest, "invalid json")
+		return false
+	}
+	return true
+}
+
+// WriteAudit appends one audit row inside the caller's transaction.
+// before/after may be nil (stored as {}). IP comes from the platform
+// trust-boundary resolver and the request id from middleware
+// context — never raw attacker-controlled headers. The caller must
+// propagate the returned error so a failed audit rolls the mutation
+// back (fail-closed forensics).
+func WriteAudit(r *http.Request, tx pgx.Tx, idn *clientctx.Identity, action, entityType, entityID string, before, after any) error {
+	beforeJSON, err := marshalOrEmpty(before)
+	if err != nil {
+		return err
+	}
+	afterJSON, err := marshalOrEmpty(after)
+	if err != nil {
+		return err
+	}
+	rid, _ := r.Context().Value(middleware.CtxRequestID).(string)
+	_, err = tx.Exec(r.Context(), `
+		INSERT INTO dblessing_audit_log
+		  (tenant_id, actor_user_id, actor_role, action, entity_type, entity_id,
+		   before_data, after_data, request_id, ip)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)`,
+		idn.TenantID(), idn.UserID, idn.Role, action, entityType, entityID,
+		beforeJSON, afterJSON, rid, requestip.ClientIP(r))
+	return err
+}
+
+func marshalOrEmpty(v any) ([]byte, error) {
+	if v == nil {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(v)
+}

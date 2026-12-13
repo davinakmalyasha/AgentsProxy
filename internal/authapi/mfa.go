@@ -280,6 +280,25 @@ func (a *Auth) storeMFA(ctx context.Context, tenantID, userID string, secret []b
 	return err
 }
 
+// VerifyMFACode is the exported step-up check for project endpoints
+// that gate sensitive mutations (payment-instruction changes, account
+// administration) behind a verified MFA code or recovery code. It
+// returns (false, nil) when MFA is not enabled for the user — callers
+// that require a code must check MFAEnabled first and treat
+// enabled-but-unverifiable as a denial.
+func (a *Auth) VerifyMFACode(ctx context.Context, tenantID, userID, code string) (bool, error) {
+	return a.verifyMFACode(ctx, tenantID, userID, code)
+}
+
+// MFAEnabled reports whether the user currently has MFA enabled.
+func (a *Auth) MFAEnabled(ctx context.Context, tenantID, userID string) (bool, error) {
+	rec, found, err := a.loadMFA(ctx, tenantID, userID)
+	if err != nil {
+		return false, err
+	}
+	return found && rec.Enabled, nil
+}
+
 func (a *Auth) verifyMFACode(ctx context.Context, tenantID, userID, code string) (bool, error) {
 	rec, found, err := a.loadMFA(ctx, tenantID, userID)
 	if err != nil || !found || !rec.Enabled {
