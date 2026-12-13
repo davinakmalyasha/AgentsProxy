@@ -48,6 +48,10 @@ func RequireStepUp(auth *authapi.Auth, w http.ResponseWriter, r *http.Request, i
 		records.WriteJSONError(w, http.StatusServiceUnavailable, "auth unavailable")
 		return false
 	}
+	if idn == nil || idn.UserID == "" {
+		records.WriteJSONError(w, http.StatusUnauthorized, "identity not resolved")
+		return false
+	}
 	tok := strings.TrimSpace(r.Header.Get("X-Session-Token"))
 	recent, err := auth.SessionRecent(r.Context(), tok)
 	if err != nil {
@@ -65,11 +69,16 @@ func RequireStepUp(auth *authapi.Auth, w http.ResponseWriter, r *http.Request, i
 	}
 	if enabled {
 		ok, err := auth.VerifyMFACode(r.Context(), idn.TenantID(), idn.UserID, code)
+		if errors.Is(err, authapi.ErrMFATooManyAttempts) {
+			records.WriteJSONError(w, http.StatusTooManyRequests, "too many MFA attempts; try again later")
+			return false
+		}
 		if err != nil {
 			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 			return false
 		}
 		if !ok {
+			auth.RecordStepUpFailure(r, idn.TenantID(), idn.Email)
 			records.WriteJSONError(w, http.StatusUnauthorized, "MFA code invalid or required")
 			return false
 		}

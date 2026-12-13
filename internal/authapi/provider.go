@@ -26,6 +26,10 @@ type User struct {
 	// on the next request.
 	Vertical string   `json:"vertical,omitempty"`
 	Features []string `json:"features,omitempty"`
+	// MustChangePassword is set when the current password was chosen
+	// by someone else (owner-created account, admin reset). Omitempty:
+	// providers without the concept simply omit it.
+	MustChangePassword bool `json:"must_change_password,omitempty"`
 	// ClientID is the tenant's clients.id, used to attribute staff
 	// business writes to the same client the tenant's token belongs to.
 	// It is internal and not part of /auth/me.

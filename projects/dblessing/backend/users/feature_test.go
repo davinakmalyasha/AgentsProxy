@@ -535,3 +535,96 @@ func TestUsers_CreateGoogleOnlyPenyewa(t *testing.T) {
 		t.Fatal("google-only account must store NULL password_hash")
 	}
 }
+
+func TestUsers_EmailChangeUnlinksGoogleAndRotation(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	var tenantID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT id::text FROM %s WHERE email='tenant@a.test'`,
+		testutil.Table(h.schemaA, "dblessing_users"))).Scan(&tenantID); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a linked Google identity.
+	if _, err := h.admin.Exec(ctx, fmt.Sprintf(
+		`UPDATE %s SET google_sub='g-linked-1', must_change_password=true WHERE id=$1::uuid`,
+		testutil.Table(h.schemaA, "dblessing_users")), tenantID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Penyewa must-change rotation: seeded hash is 'x' (SeedStaffSession
+	// placeholder) so current-password verification uses it directly.
+	// Wrong current password -> 400.
+	code, _, raw := doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokTenantA,
+		body:    `{"password":"brandnew123","current_password":"salah"}`,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("rotation wrong-current code=%d want 400 body=%s", code, raw)
+	}
+	// Correct current ('x' seed hash won't verify via bcrypt — the
+	// seeded placeholder is not a bcrypt hash, so rotation correctly
+	// refuses). Use an owner-created penyewa with a real password:
+	code, m, raw := doReq(t, h.router, "POST", "/users", reqOpts{
+		session: h.tokOwnerA,
+		body:    `{"email":"rot@a.test","password":"initial123","full_name":"Rotator"}`,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create rotator code=%d body=%s", code, raw)
+	}
+	rotID, _ := m["id"].(string)
+	testutil.SeedStaffSession(t, ctx, h.admin, h.schemaA, tenantA, "rot@a.test", "penyewa", "sess-rot-tenant")
+	code, m, raw = doReq(t, h.router, "PATCH", "/users/"+rotID, reqOpts{
+		session: "sess-rot-tenant",
+		body:    `{"password":"myownsecret9","current_password":"initial123"}`,
+	})
+	if code != http.StatusOK || m["must_change_password"] != false {
+		t.Fatalf("rotation code=%d body=%s", code, raw)
+	}
+	// Second rotation attempt now that must_change is false -> 403.
+	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+rotID, reqOpts{
+		session: "sess-rot-tenant",
+		body:    `{"password":"another12345","current_password":"myownsecret9"}`,
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("second rotation code=%d want 403", code)
+	}
+
+	// Owner email correction clears google_sub (unlink-on-move).
+	code, _, raw = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokOwnerA, body: `{"email":"moved@a.test"}`,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("email move code=%d body=%s", code, raw)
+	}
+	var sub *string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT google_sub FROM %s WHERE id=$1::uuid`,
+		testutil.Table(h.schemaA, "dblessing_users")), tenantID).Scan(&sub); err != nil {
+		t.Fatal(err)
+	}
+	if sub != nil {
+		t.Fatalf("google_sub=%q want NULL after email change", *sub)
+	}
+
+	// Owner unlink action: link again, then unlink explicitly.
+	if _, err := h.admin.Exec(ctx, fmt.Sprintf(
+		`UPDATE %s SET google_sub='g-linked-2' WHERE id=$1::uuid`,
+		testutil.Table(h.schemaA, "dblessing_users")), tenantID); err != nil {
+		t.Fatal(err)
+	}
+	code, _, raw = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
+		session: h.tokOwnerA, body: `{"unlink_google":true}`,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("unlink code=%d body=%s", code, raw)
+	}
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT google_sub FROM %s WHERE id=$1::uuid`,
+		testutil.Table(h.schemaA, "dblessing_users")), tenantID).Scan(&sub); err != nil {
+		t.Fatal(err)
+	}
+	if sub != nil {
+		t.Fatalf("google_sub=%q want NULL after unlink", *sub)
+	}
+}

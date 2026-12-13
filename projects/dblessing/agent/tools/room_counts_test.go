@@ -19,20 +19,37 @@ import (
 // Roles matrix: the occupancy tool is staff-only. Anon (public widget,
 // caller-supplied tenant) and penyewa (tenant sessions) must never
 // receive it — including via the platform fallback defaults.
-func TestGetRoomCountsRoles(t *testing.T) {
-	for role, want := range map[string]bool{
-		"owner": true, "pegawai": true, "client": true,
-		"anon": false, "penyewa": false, "public": false,
-	} {
-		ts := agentstools.NewToolSetFor(nil, "dblessing", role)
+func TestAgentToolRolesMatrix(t *testing.T) {
+	// tool -> roles that must / must not receive it. Owner always
+	// receives every tool (platform rule).
+	matrix := map[string]map[string]bool{
+		"get_room_counts":  {"pegawai": true, "client": true, "anon": false, "penyewa": false, "public": false},
+		"get_room_pricing": {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
+		"get_vacant_rooms": {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
+	}
+	for tool, roles := range matrix {
+		for role, want := range roles {
+			ts := agentstools.NewToolSetFor(nil, "dblessing", role)
+			found := false
+			for _, n := range ts.Names() {
+				if n == tool {
+					found = true
+				}
+			}
+			if found != want {
+				t.Errorf("tool %s role %s: present=%v want %v", tool, role, found, want)
+			}
+		}
+		// Owner sees everything.
+		ts := agentstools.NewToolSetFor(nil, "dblessing", "owner")
 		found := false
 		for _, n := range ts.Names() {
-			if n == "get_room_counts" {
+			if n == tool {
 				found = true
 			}
 		}
-		if found != want {
-			t.Errorf("role %s: get_room_counts present=%v want %v", role, found, want)
+		if !found {
+			t.Errorf("tool %s role owner: present=false want true", tool)
 		}
 	}
 }

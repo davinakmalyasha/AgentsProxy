@@ -183,9 +183,14 @@ func TestInspectMigrationsCleanAfterApply(t *testing.T) {
 	// This test asserts a globally clean report, so remove leftover demo
 	// tenants/ledgers from other integration packages. It is local-only
 	// (requireLocalDB) and runs with `-p 1` in CI.
+	// Preserve every REAL project tenant/ledger (centrum + dblessing):
+	// deleting dblessing's ledger rows here made its migrations
+	// "pending" again and broke later MigrateAll calls in this package
+	// ("relation already exists"). Test-only tenants from other
+	// packages still get cleaned.
 	if _, err := pool.Exec(ctx,
-		`DELETE FROM public.clients WHERE tenant_id NOT IN ('centrum','dfd-agency');
-		 DELETE FROM public.project_migrations WHERE project_slug <> 'centrum'`); err != nil {
+		`DELETE FROM public.clients WHERE tenant_id NOT IN ('centrum','dblessing','dfd-agency');
+		 DELETE FROM public.project_migrations WHERE project_slug NOT IN ('centrum','dblessing')`); err != nil {
 		t.Fatalf("cleanup test tenants: %v", err)
 	}
 	status, err := InspectMigrations(ctx, pool)

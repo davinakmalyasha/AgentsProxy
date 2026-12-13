@@ -2,24 +2,38 @@ package authapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"google.golang.org/api/idtoken"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
 // GoogleClaims is the verified subset of a Google ID token this
 // platform consumes. EmailVerified must be true for any login or
 // linking decision — an unverified email claim is attacker-controlled.
+// IssuedAt/ExpiresAt/JTI/Nonce drive replay hardening: freshness
+// window, single-use JTI consumption, and browser-session binding.
 type GoogleClaims struct {
 	Subject       string
 	Email         string
 	EmailVerified bool
+	IssuedAt      int64
+	ExpiresAt     int64
+	JTI           string
+	Nonce         string
 }
 
 // GoogleVerifier validates an ID token against the configured OAuth
@@ -45,18 +59,48 @@ func (googleIDTokenVerifier) Verify(ctx context.Context, idToken, clientID strin
 	if sub == "" || email == "" {
 		return GoogleClaims{}, fmt.Errorf("google: id token missing sub/email")
 	}
-	return GoogleClaims{Subject: sub, Email: email, EmailVerified: verified}, nil
+	claims := GoogleClaims{Subject: sub, Email: email, EmailVerified: verified}
+	if v, ok := payload.Claims["iat"].(float64); ok {
+		claims.IssuedAt = int64(v)
+	}
+	if v, ok := payload.Claims["exp"].(float64); ok {
+		claims.ExpiresAt = int64(v)
+	}
+	claims.JTI, _ = payload.Claims["jti"].(string)
+	claims.Nonce, _ = payload.Claims["nonce"].(string)
+	return claims, nil
 }
 
-// ConfigureGoogle enables POST /v1/auth/google. An empty clientID
-// leaves Google login disabled (the route answers 503). A nil
-// verifier selects the production Google JWKS verifier.
+// ConfigureGoogle enables POST /v1/auth/google with a default OAuth
+// client ID for every tenant. An empty clientID leaves Google login
+// disabled (the route answers 503). A nil verifier selects the
+// production Google JWKS verifier.
 func (a *Auth) ConfigureGoogle(clientID string, v GoogleVerifier) {
 	a.googleClientID = strings.TrimSpace(clientID)
 	if v == nil {
 		v = googleIDTokenVerifier{}
 	}
 	a.googleVerifier = v
+}
+
+// ConfigureGoogleClients additionally binds specific tenants to
+// their own OAuth client IDs (audience). A token minted for one
+// tenant's client is then invalid for another tenant even when both
+// planes share infrastructure. Tenants absent from the map fall back
+// to the default client ID from ConfigureGoogle.
+func (a *Auth) ConfigureGoogleClients(perTenant map[string]string, def string, v GoogleVerifier) {
+	a.googleClientIDs = make(map[string]string, len(perTenant))
+	for tenant, id := range perTenant {
+		a.googleClientIDs[strings.ToLower(strings.TrimSpace(tenant))] = strings.TrimSpace(id)
+	}
+	a.ConfigureGoogle(def, v)
+}
+
+func (a *Auth) googleClientIDFor(tenantID string) string {
+	if id, ok := a.googleClientIDs[tenantID]; ok && id != "" {
+		return id
+	}
+	return a.googleClientID
 }
 
 // auditGoogle records a Google-login outcome. Event "google" with
@@ -69,7 +113,18 @@ func (a *Auth) auditGoogle(r *http.Request, tenant, email, result string) {
 type googleLoginReq struct {
 	TenantID string `json:"tenant_id"`
 	IDToken  string `json:"id_token"`
+	// Nonce, when present, must equal the token's nonce claim: it
+	// binds the credential to the browser session that initiated
+	// sign-in (login-CSRF / token-injection defense).
+	Nonce string `json:"nonce"`
 }
+
+const (
+	// googleMaxTokenAge bounds accepted iat age. GIS tokens are
+	// minted seconds before use; 5 minutes is generous slack.
+	googleMaxTokenAgeSeconds = 300
+	googleClockSkewSeconds   = 60
+)
 
 // googleLogin is the Google counterpart of password login. The
 // credential proof is the verified ID token; everything after it —
@@ -79,12 +134,19 @@ type googleLoginReq struct {
 // creation here or in the interface contract.
 func (a *Auth) googleLogin(w http.ResponseWriter, r *http.Request) {
 	var req googleLoginReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	req.TenantID = strings.ToLower(strings.TrimSpace(req.TenantID))
 	req.IDToken = strings.TrimSpace(req.IDToken)
+	req.Nonce = strings.TrimSpace(req.Nonce)
 	if req.TenantID == "" || req.IDToken == "" {
 		writeErr(w, http.StatusBadRequest, "tenant_id and id_token required")
 		return
@@ -97,24 +159,78 @@ func (a *Auth) googleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "id token invalid")
 		return
 	}
-	if a.googleClientID == "" || a.googleVerifier == nil {
+	clientID := a.googleClientIDFor(req.TenantID)
+	if clientID == "" || a.googleVerifier == nil {
 		writeErr(w, http.StatusServiceUnavailable, "google login not configured")
 		return
 	}
 
-	claims, err := a.googleVerifier.Verify(r.Context(), req.IDToken, a.googleClientID)
-	if err != nil || claims.Subject == "" || claims.Email == "" {
-		// One shared failure bucket for unverifiable tokens: legit
-		// users use their email subject below and are unaffected by
-		// an attacker spraying garbage tokens.
-		subject := loginSubject(req.TenantID, "\x00google-invalid-token")
-		a.recordLoginFailure(r.Context(), subject)
+	sharedInvalidSubject := loginSubject(req.TenantID, "\x00google-invalid-token")
+	failShared := func() {
+		a.recordLoginFailure(r.Context(), sharedInvalidSubject)
 		a.auditGoogle(r, req.TenantID, "", "invalid")
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
+	}
+
+	// Pre-verification limiters, mirroring password login's
+	// limiter-before-provider order: garbage tokens must be refused
+	// cheaply (429) instead of forcing a Validate + audit insert
+	// per attempt.
+	ipSubject := loginSubject(req.TenantID, "\x00ip:"+requestip.ClientIP(r))
+	if retry, limited := a.loginRateLimited(r.Context(), ipSubject); limited {
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
-	email := strings.ToLower(strings.TrimSpace(claims.Email))
+	if retry, locked := a.loginLocked(r.Context(), sharedInvalidSubject); locked {
+		if retry < 1 {
+			retry = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		writeErr(w, http.StatusTooManyRequests, "too many login attempts")
+		return
+	}
 
+	claims, err := a.googleVerifier.Verify(r.Context(), req.IDToken, clientID)
+	if err != nil || claims.Subject == "" || claims.Email == "" || len(claims.Email) > 254 {
+		failShared()
+		return
+	}
+	// Replay hardening on the verified claims, before any per-email
+	// bucket is touched (a replayed victim token must not lock the
+	// victim out): freshness window, single-use JTI, nonce binding.
+	now := time.Now().Unix()
+	if claims.ExpiresAt > 0 && now >= claims.ExpiresAt {
+		failShared()
+		return
+	}
+	if claims.IssuedAt > 0 && (now-claims.IssuedAt > googleMaxTokenAgeSeconds || claims.IssuedAt > now+googleClockSkewSeconds) {
+		failShared()
+		return
+	}
+	if claims.JTI != "" && a.RDB != nil {
+		ttl := time.Duration(claims.ExpiresAt-now) * time.Second
+		if ttl <= 0 || ttl > 2*time.Hour {
+			ttl = time.Hour
+		}
+		sum := sha256.Sum256([]byte(claims.JTI))
+		key := "auth:google:jti:" + hex.EncodeToString(sum[:])
+		set, err := a.RDB.SetNX(r.Context(), key, "1", ttl).Result()
+		if err != nil || !set {
+			// Redis configured but unreachable: fail closed.
+			// Already consumed: replay.
+			failShared()
+			return
+		}
+	}
+	if req.Nonce != "" {
+		if claims.Nonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(req.Nonce)) != 1 {
+			failShared()
+			return
+		}
+	}
+
+	email := strings.ToLower(strings.TrimSpace(claims.Email))
 	subject := loginSubject(req.TenantID, email)
 	lockRetry, locked := a.loginLocked(r.Context(), subject)
 	lockedFailure := func() bool {
@@ -190,7 +306,7 @@ func (a *Auth) googleLogin(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if a.requireOwnerMFA && u.Role == "owner" {
+	if a.requireOwnerMFA && u.Role == clientctx.RoleOwner {
 		capability, err := a.issueMFAEnrollmentCapability(r.Context(), req.TenantID, u.ID, mfaPurposeEnroll)
 		if err != nil {
 			slog.Error("mfa enrollment capability create", "tenant", req.TenantID, "err", err)
@@ -205,7 +321,7 @@ func (a *Auth) googleLogin(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	raw, active, err := a.createStaffSession(r.Context(), req.TenantID, u.ID)
+	raw, active, err := a.createStaffSessionWithMethod(r.Context(), req.TenantID, u.ID, "google")
 	if err != nil {
 		slog.Error("google login session insert", "tenant", req.TenantID, "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal")

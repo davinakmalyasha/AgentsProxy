@@ -386,11 +386,19 @@ type patchReq struct {
 	EmailRemindersEnabled *bool   `json:"email_reminders_enabled"`
 	Role                  *string `json:"role"`
 	MFACode               *string `json:"mfa_code"`
+	// CurrentPassword is required only for the penyewa
+	// must-change-password rotation path (see patch doc).
+	CurrentPassword *string `json:"current_password"`
+	// UnlinkGoogle (owner only) clears google_sub and revokes
+	// sessions — the remediation for a wrongly linked identity.
+	UnlinkGoogle *bool `json:"unlink_google"`
 }
 
 var (
-	errLastOwner         = errors.New("last active owner")
-	errLastPasswordOwner = errors.New("last password-capable owner")
+	errLastOwner               = errors.New("last active owner")
+	errLastPasswordOwner       = errors.New("last password-capable owner")
+	errFieldNotAllowed         = errors.New("field not allowed for role")
+	errCurrentPasswordRequired = errors.New("current password required or invalid")
 )
 
 // patch applies the tiered field allowlists from the package doc.
@@ -425,14 +433,17 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 	// Tier allowlists (presence-based: sending a forbidden field at
 	// all is refused, even with its current value).
 	if !isOwner {
-		if req.Email != nil || req.IsActive != nil || req.PasswordLoginEnabled != nil {
+		if req.Email != nil || req.IsActive != nil || req.PasswordLoginEnabled != nil || req.UnlinkGoogle != nil {
 			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
 			return
 		}
-		if idn.Role == dblauth.RolePenyewa && (req.FullName != nil || req.Password != nil) {
+		if idn.Role == dblauth.RolePenyewa && req.FullName != nil {
 			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
 			return
 		}
+		// Penyewa password rotation is handled inside the tx: it is
+		// allowed ONLY as the must-change-password path with the
+		// current password verified. Anything else is refused there.
 	}
 	if req.FullName != nil && (strings.TrimSpace(*req.FullName) == "" || len(*req.FullName) > 200) {
 		records.WriteJSONError(w, http.StatusBadRequest, "full_name invalid")
@@ -506,6 +517,28 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		}
 		before = u
 
+		if idn.Role == dblauth.RolePenyewa && req.Password != nil {
+			// Must-change rotation only: the account was flagged at
+			// creation/reset, and the caller must prove the current
+			// (owner-chosen) password. This is the one path where a
+			// penyewa may set their own password.
+			if !u.MustChangePassword {
+				return errFieldNotAllowed
+			}
+			if req.CurrentPassword == nil || *req.CurrentPassword == "" {
+				return errCurrentPasswordRequired
+			}
+			var storedHash *string
+			if err := tx.QueryRow(r.Context(),
+				`SELECT password_hash FROM dblessing_users WHERE id = $1::uuid AND tenant_id = $2`,
+				id, idn.TenantID()).Scan(&storedHash); err != nil {
+				return err
+			}
+			if storedHash == nil || !authapi.VerifyPassword(*storedHash, *req.CurrentPassword) {
+				return errCurrentPasswordRequired
+			}
+		}
+
 		if req.IsActive != nil && !*req.IsActive && u.Role == clientctx.RoleOwner {
 			// Lock active owner rows, then count — parallel
 			// deactivations of two owners cannot both pass.
@@ -553,8 +586,19 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		if req.Phone != nil {
 			add("phone", strings.TrimSpace(*req.Phone))
 		}
+		emailChanged := req.Email != nil && newEmail != before.Email
 		if req.Email != nil {
 			add("email", newEmail)
+			if emailChanged {
+				// A corrected email must not keep following the old
+				// Google identity: unlink + revoke (below). Without
+				// this, sub-first resolution would keep honoring the
+				// previous mailbox holder forever.
+				add("google_sub", nil)
+			}
+		}
+		if req.UnlinkGoogle != nil && *req.UnlinkGoogle {
+			add("google_sub", nil)
 		}
 		if req.Password != nil {
 			add("password_hash", newHash)
@@ -593,7 +637,9 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		// password-login disable.
 		if (req.Password != nil && !isSelf) ||
 			(req.IsActive != nil && !*req.IsActive && before.IsActive) ||
-			(req.PasswordLoginEnabled != nil && !*req.PasswordLoginEnabled && before.PasswordLoginEnabled) {
+			(req.PasswordLoginEnabled != nil && !*req.PasswordLoginEnabled && before.PasswordLoginEnabled) ||
+			emailChanged ||
+			(req.UnlinkGoogle != nil && *req.UnlinkGoogle) {
 			revokeSessions = true
 		}
 		return dblshared.WriteAudit(r, tx, idn, "user.update", "user", id, before, after)
@@ -605,6 +651,10 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 			records.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate the last active owner")
 		case errors.Is(err, errLastPasswordOwner):
 			records.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on the last password-capable owner")
+		case errors.Is(err, errFieldNotAllowed):
+			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
+		case errors.Is(err, errCurrentPasswordRequired):
+			records.WriteJSONError(w, http.StatusBadRequest, "current password required or invalid")
 		case errors.Is(err, errNoFields):
 			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
@@ -616,9 +666,19 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if revokeSessions && h.auth != nil {
-		if err := h.auth.RevokeUserSessions(r.Context(), idn.TenantID(), id); err != nil {
-			slog.Error("users: revoke sessions failed", "tenant", idn.TenantID(), "user", id, "err", err)
+	if revokeSessions {
+		// Fail LOUD on revocation failure: the mutation committed,
+		// but reporting success while possibly-live stolen sessions
+		// survive would silently defeat the remediation. The audit
+		// row exists either way; the owner retries the toggle.
+		revokeErr := errors.New("auth service unavailable")
+		if h.auth != nil {
+			revokeErr = h.auth.RevokeUserSessions(r.Context(), idn.TenantID(), id)
+		}
+		if revokeErr != nil {
+			slog.Error("users: revoke sessions failed", "tenant", idn.TenantID(), "user", id, "err", revokeErr)
+			records.WriteJSONError(w, http.StatusInternalServerError, "updated but session revocation failed; retry the change")
+			return
 		}
 	}
 	records.WriteJSON(w, http.StatusOK, after)

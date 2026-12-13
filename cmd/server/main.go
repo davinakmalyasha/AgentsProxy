@@ -494,9 +494,15 @@ func main() {
 	}
 
 	authH := authapi.New(pool, rdb, authPool)
-	// Google sign-in shares GOOGLE_CLIENT_ID with the agency plane.
+	// Google sign-in: GOOGLE_CLIENT_ID is the default audience;
+	// DBLESSING_GOOGLE_CLIENT_ID binds the dblessing tenant to its
+	// own audience so agency and kos tokens can never cross planes.
 	// Empty = disabled (password-only), never an error state.
-	authH.ConfigureGoogle(cfg.GoogleClientID, nil)
+	googleClients := map[string]string{}
+	if cfg.DblessingGoogleClientID != "" {
+		googleClients["dblessing"] = cfg.DblessingGoogleClientID
+	}
+	authH.ConfigureGoogleClients(googleClients, cfg.GoogleClientID, nil)
 	authH.LoginRatePerMinute = cfg.LoginRateLimitPerMinute
 	authH.LoginLockoutFailures = cfg.LoginLockoutFailures
 	authH.LoginLockout = time.Duration(cfg.LoginLockoutMinutes) * time.Minute

@@ -9,7 +9,11 @@
   "features": [
     "records",
     "settings",
-    "users"
+    "users",
+    "pricing",
+    "availability",
+    "facilities",
+    "leads"
   ],
   "agent": {
     "enabled": true,

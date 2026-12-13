@@ -17,6 +17,9 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -24,9 +27,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
+	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/tenantdb"
 )
 
@@ -58,11 +63,21 @@ var (
 	dummyHash     string
 )
 
+// fallbackDummyHash is a precomputed cost-10 bcrypt of a throwaway
+// string, used only if runtime generation ever fails. It must never
+// become a real credential — it is not stored on any account.
+const fallbackDummyHash = "$2a$10$bJJgnubweEl/.knmuDGNvORxaff0SgKUsMuAt1fmCBVCRrTDIwMTW"
+
 func dummyBcryptHash() string {
 	dummyHashOnce.Do(func() {
 		h, err := authapi.HashPassword("dblessing-login-timing-dummy")
 		if err == nil {
-			dummyHash = h
+			if _, cerr := bcrypt.Cost([]byte(h)); cerr == nil {
+				dummyHash = h
+			}
+		}
+		if dummyHash == "" {
+			dummyHash = fallbackDummyHash
 		}
 	})
 	return dummyHash
@@ -81,17 +96,18 @@ func (p *Provider) Authenticate(ctx context.Context, tenantID, email string) (au
 		var canPassword bool
 		if err := tx.QueryRow(ctx, `
 			SELECT id::text, email, COALESCE(password_hash, ''), role, full_name,
-			       COALESCE(phone, ''), is_active,
+			       COALESCE(phone, ''), is_active, must_change_password,
 			       (password_hash IS NOT NULL AND password_login_enabled)
 			  FROM dblessing_users
 			 WHERE tenant_id = $1 AND email = $2`,
 			tenantID, email,
 		).Scan(&c.User.ID, &c.User.Email, &c.PasswordHash,
-			&c.User.Role, &c.User.FullName, &c.User.Phone, &c.Active, &canPassword); err != nil {
+			&c.User.Role, &c.User.FullName, &c.User.Phone, &c.Active,
+			&c.User.MustChangePassword, &canPassword); err != nil {
 			return err
 		}
 		c.Active = c.Active && canPassword
-		if !strings.HasPrefix(c.PasswordHash, "$2") {
+		if _, cerr := bcrypt.Cost([]byte(c.PasswordHash)); cerr != nil {
 			c.PasswordHash = dummyBcryptHash()
 		}
 		return tx.QueryRow(ctx,
@@ -118,11 +134,11 @@ func (p *Provider) Profile(ctx context.Context, tenantID, userID string) (authap
 	var u authapi.User
 	err := tenantdb.WithActiveTx(ctx, p.Pool, tenantID, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `
-			SELECT id::text, email, role, full_name, COALESCE(phone, '')
+			SELECT id::text, email, role, full_name, COALESCE(phone, ''), must_change_password
 			  FROM dblessing_users
 			 WHERE id = $1::uuid AND tenant_id = $2 AND is_active`,
 			userID, tenantID,
-		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone); err != nil {
+		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone, &u.MustChangePassword); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx,
@@ -150,11 +166,11 @@ func (p *Provider) ProfileInSchema(ctx context.Context, tenantID, userID, schema
 	var u authapi.User
 	err := tenantdb.WithTxSchema(ctx, p.Pool, tenantID, schema, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			SELECT id::text, email, role, full_name, COALESCE(phone, '')
+			SELECT id::text, email, role, full_name, COALESCE(phone, ''), must_change_password
 			  FROM dblessing_users
 			 WHERE id = $1::uuid AND tenant_id = $2 AND is_active`,
 			userID, tenantID,
-		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone)
+		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone, &u.MustChangePassword)
 	})
 	if errors.Is(err, pgx.ErrNoRows) ||
 		errors.Is(err, tenantdb.ErrUnknownTenant) ||
@@ -184,11 +200,11 @@ func (p *Provider) Register(ctx context.Context, tenantID string, in authapi.Reg
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 	err := tenantdb.WithActiveTx(ctx, p.Pool, tenantID, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `
-			INSERT INTO dblessing_users (tenant_id, email, password_hash, role, full_name, phone)
-			VALUES ($1, $2, $3, $4, $5, $6)
+			INSERT INTO dblessing_users (tenant_id, email, password_hash, role, full_name, phone, must_change_password)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			RETURNING id::text, email, role, full_name, COALESCE(phone, '')`,
 			tenantID, email, in.PasswordHash, role,
-			strings.TrimSpace(in.FullName), strings.TrimSpace(in.Phone),
+			strings.TrimSpace(in.FullName), strings.TrimSpace(in.Phone), role == clientctx.RoleStaff,
 		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone); err != nil {
 			return err
 		}
@@ -220,79 +236,90 @@ func isUniqueViolation(err error) bool {
 // order (NO just-in-time creation — accounts are pre-created by the
 // owner through the users feature or invitations):
 //
-//  1. By google_sub: a linked, active account returns its profile.
-//  2. By verified email: an active account with no sub yet gets the
-//     sub linked in the same transaction (audited), then returns.
-//  3. Anything else — unknown email, inactive account, sub conflict,
-//     cross-tenant — is ErrInvalidCredentials (uniform).
+//  1. By google_sub, additionally requiring the token's verified
+//     email to equal the row email. A sub whose email claim drifted
+//     (reassigned mailbox, email corrected without unlinking) fails
+//     closed instead of silently following the sub.
+//  2. By verified email — auto-link ONLY when the row was explicitly
+//     created Google-only (penyewa role, NULL password, password
+//     login disabled). Password-capable accounts and staff accounts
+//     are NEVER auto-linked: control of an email inbox alone must
+//     not silently mint a persistent credential on someone else's
+//     pre-created account (account-takeover primitive). Those users
+//     link later through an authenticated, step-up-gated flow.
+//  3. Everything else is ErrInvalidCredentials (uniform), including
+//     concurrent-link unique violations.
 func (p *Provider) ResolveGoogleUser(ctx context.Context, tenantID, googleSub, email string) (authapi.User, error) {
 	var u authapi.User
 	email = strings.ToLower(strings.TrimSpace(email))
 	err := tenantdb.WithActiveTx(ctx, p.Pool, tenantID, func(tx pgx.Tx) error {
-		// 1) By subject.
+		// 1) By subject, email must match the linked row.
 		err := tx.QueryRow(ctx, `
-			SELECT id::text, email, role, full_name, COALESCE(phone, '')
+			SELECT id::text, email, role, full_name, COALESCE(phone, ''), must_change_password
 			  FROM dblessing_users
 			 WHERE tenant_id = $1 AND google_sub = $2 AND is_active`,
 			tenantID, googleSub,
-		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone)
+		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone, &u.MustChangePassword)
 		if err == nil {
+			if u.Email != email {
+				return authapi.ErrInvalidCredentials
+			}
 			return p.fillTenantProjection(ctx, tx, tenantID, &u)
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		// 2) By verified email, link if unlinked.
-		var id, existingSub string
-		var active bool
+		// 2) By verified email, link only pristine Google-only rows.
+		var id, existingSub, role string
+		var active, pwDisabled, hasPassword bool
 		err = tx.QueryRow(ctx, `
-			SELECT id::text, COALESCE(google_sub, ''), is_active
+			SELECT id::text, COALESCE(google_sub, ''), role, is_active,
+			       (password_hash IS NOT NULL), password_login_enabled
 			  FROM dblessing_users
-			 WHERE tenant_id = $1 AND email = $2`,
+			 WHERE tenant_id = $1 AND email = $2 FOR UPDATE`,
 			tenantID, email,
-		).Scan(&id, &existingSub, &active)
+		).Scan(&id, &existingSub, &role, &active, &hasPassword, &pwDisabled)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return authapi.ErrInvalidCredentials
 		}
 		if err != nil {
 			return err
 		}
-		if !active || (existingSub != "" && existingSub != googleSub) {
+		googleOnlyPenyewa := role == RolePenyewa && !hasPassword && !pwDisabled
+		if !active || existingSub != "" || !googleOnlyPenyewa {
 			return authapi.ErrInvalidCredentials
 		}
-		if existingSub == "" {
-			tag, err := tx.Exec(ctx, `
-				UPDATE dblessing_users
-				   SET google_sub = $3, updated_at = now()
-				 WHERE tenant_id = $1 AND id = $2::uuid AND google_sub IS NULL`,
-				tenantID, id, googleSub)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() == 0 {
-				// Lost a concurrent link race — fail closed.
-				return authapi.ErrInvalidCredentials
-			}
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO dblessing_audit_log
-				  (tenant_id, actor_user_id, actor_role, action, entity_type, entity_id,
-				   before_data, after_data)
-				VALUES ($1, $2::uuid, 'system', 'auth.google_link', 'user', $2,
-				        '{"has_google":false}'::jsonb, '{"has_google":true}'::jsonb)`,
-				tenantID, id); err != nil {
-				return err
-			}
+		tag, err := tx.Exec(ctx, `
+			UPDATE dblessing_users
+			   SET google_sub = $3, updated_at = now()
+			 WHERE tenant_id = $1 AND id = $2::uuid AND google_sub IS NULL
+			   AND email = $4 AND is_active`,
+			tenantID, id, googleSub, email)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return authapi.ErrInvalidCredentials
+		}
+		if err := writeGoogleLinkAudit(ctx, tx, tenantID, id, googleSub, email); err != nil {
+			return err
 		}
 		if err := tx.QueryRow(ctx, `
-			SELECT id::text, email, role, full_name, COALESCE(phone, '')
+			SELECT id::text, email, role, full_name, COALESCE(phone, ''), must_change_password
 			  FROM dblessing_users
 			 WHERE id = $1::uuid AND tenant_id = $2 AND is_active`,
 			id, tenantID,
-		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone); err != nil {
+		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone, &u.MustChangePassword); err != nil {
 			return err
 		}
 		return p.fillTenantProjection(ctx, tx, tenantID, &u)
 	})
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		// Concurrent link race lost on the partial unique index:
+		// uniform deny, never a 500 oracle.
+		return authapi.User{}, authapi.ErrInvalidCredentials
+	}
 	if errors.Is(err, authapi.ErrInvalidCredentials) ||
 		errors.Is(err, pgx.ErrNoRows) ||
 		errors.Is(err, tenantdb.ErrUnknownTenant) ||
@@ -304,6 +331,33 @@ func (p *Provider) ResolveGoogleUser(ctx context.Context, tenantID, googleSub, e
 	}
 	u.TenantID = tenantID
 	return u, nil
+}
+
+// writeGoogleLinkAudit records a first link with hashed fingerprints
+// (never the raw sub) and the platform request id when present, so
+// the row correlates with the platform google audit event.
+func writeGoogleLinkAudit(ctx context.Context, tx pgx.Tx, tenantID, userID, sub, email string) error {
+	subHash := sha256.Sum256([]byte(sub))
+	emailHash := sha256.Sum256([]byte(email))
+	rid, _ := ctx.Value(middleware.CtxRequestID).(string)
+	before := map[string]any{"has_google": false, "email_hash": hex.EncodeToString(emailHash[:])}
+	after := map[string]any{"has_google": true, "sub_hash": hex.EncodeToString(subHash[:]), "email_hash": hex.EncodeToString(emailHash[:])}
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		return err
+	}
+	afterJSON, err := json.Marshal(after)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO dblessing_audit_log
+		  (tenant_id, actor_user_id, actor_role, action, entity_type, entity_id,
+		   before_data, after_data, request_id)
+		VALUES ($1, $2::uuid, 'google', 'auth.google_link', 'user', $2,
+		        $3::jsonb, $4::jsonb, $5)`,
+		tenantID, userID, beforeJSON, afterJSON, rid)
+	return err
 }
 
 // fillTenantProjection loads the live tenant entitlement fields the

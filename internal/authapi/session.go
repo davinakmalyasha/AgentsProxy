@@ -154,6 +154,9 @@ func (a *Auth) SessionRecent(ctx context.Context, token string) (bool, error) {
 // password-login disable, deactivation) where killing outstanding
 // tokens is part of the remediation, not an optional cleanup.
 func (a *Auth) RevokeUserSessions(ctx context.Context, tenantID, userID string) error {
+	if a == nil || a.authDB() == nil {
+		return errors.New("authapi: auth service unavailable")
+	}
 	return a.revokeUserSessions(ctx, tenantID, userID)
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 )
 
 type stubGoogleVerifier struct {
@@ -108,5 +109,81 @@ func TestGoogleLogin_ProviderWithoutGoogleSupport401(t *testing.T) {
 		`{"tenant_id":"auth-t","id_token":"tok"}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d want 401 body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGoogleLogin_ReplayHardening(t *testing.T) {
+	a, _, fake, _ := setup(t)
+	fake.add("auth-t", "staff@test.dev", "sekret123", "pegawai", "Staff", true)
+	now := time.Now().Unix()
+
+	// Stale iat (>5min) is refused even with a valid signature shape.
+	a.ConfigureGoogle("test-client", stubGoogleVerifier{claims: GoogleClaims{
+		Subject: "g-stale", Email: "staff@test.dev", EmailVerified: true,
+		IssuedAt: now - 3600, ExpiresAt: now + 3600, JTI: "jti-stale",
+	}})
+	rec := do(t, a, http.MethodPost, "/google", "", `{"tenant_id":"auth-t","id_token":"tok"}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale iat status=%d want 401 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Fresh token: first use succeeds, JTI replay is refused.
+	a.ConfigureGoogle("test-client", stubGoogleVerifier{claims: GoogleClaims{
+		Subject: "g-fresh", Email: "staff@test.dev", EmailVerified: true,
+		IssuedAt: now, ExpiresAt: now + 3600, JTI: "jti-once", Nonce: "n-123",
+	}})
+	body := `{"tenant_id":"auth-t","id_token":"tok","nonce":"n-123"}`
+	rec = do(t, a, http.MethodPost, "/google", "", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fresh status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, a, http.MethodPost, "/google", "", body)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("jti replay status=%d want 401 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Nonce mismatch is refused (login-CSRF binding).
+	a.ConfigureGoogle("test-client", stubGoogleVerifier{claims: GoogleClaims{
+		Subject: "g-fresh2", Email: "staff@test.dev", EmailVerified: true,
+		IssuedAt: now, ExpiresAt: now + 3600, JTI: "jti-two", Nonce: "expected",
+	}})
+	rec = do(t, a, http.MethodPost, "/google", "",
+		`{"tenant_id":"auth-t","id_token":"tok","nonce":"wrong"}`)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("nonce mismatch status=%d want 401 body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGoogleSessionNotStepUpEligible(t *testing.T) {
+	a, _, fake, ctx := setup(t)
+	fake.add("auth-t", "staff@test.dev", "sekret123", "pegawai", "Staff", true)
+	now := time.Now().Unix()
+	a.ConfigureGoogle("test-client", stubGoogleVerifier{claims: GoogleClaims{
+		Subject: "g-1", Email: "staff@test.dev", EmailVerified: true,
+		IssuedAt: now, ExpiresAt: now + 3600, JTI: "jti-stepup",
+	}})
+	rec := do(t, a, http.MethodPost, "/google", "", `{"tenant_id":"auth-t","id_token":"tok"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("google status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var gout struct {
+		Token string `json:"token"`
+	}
+	decode(t, rec, &gout)
+	recent, err := a.SessionRecent(ctx, gout.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recent {
+		t.Fatal("google-direct session must NOT satisfy recent-auth step-up")
+	}
+	// Password login session IS step-up eligible.
+	ptok := login(t, a, "auth-t", "staff@test.dev", "sekret123")
+	recent, err = a.SessionRecent(ctx, ptok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recent {
+		t.Fatal("password session should satisfy recent-auth step-up")
 	}
 }
