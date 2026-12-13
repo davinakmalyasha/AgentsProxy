@@ -511,3 +511,27 @@ func TestUsers_PenyewaCannotUseRecordsSurface(t *testing.T) {
 		t.Fatalf("staff records list code=%d want 200", code)
 	}
 }
+
+func TestUsers_CreateGoogleOnlyPenyewa(t *testing.T) {
+	h := setup(t)
+	code, m, raw := doReq(t, h.router, "POST", "/users", reqOpts{
+		session: h.tokOwnerA,
+		body:    `{"email":"gonly@a.test","full_name":"Google Only"}`,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("google-only create code=%d body=%s", code, raw)
+	}
+	if m["password_login_enabled"] != false || m["must_change_password"] != false {
+		t.Fatalf("google-only flags=%v", m)
+	}
+	ctx := context.Background()
+	var hashNull bool
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT password_hash IS NULL FROM %s WHERE email='gonly@a.test'`,
+		testutil.Table(h.schemaA, "dblessing_users"))).Scan(&hashNull); err != nil {
+		t.Fatal(err)
+	}
+	if !hashNull {
+		t.Fatal("google-only account must store NULL password_hash")
+	}
+}

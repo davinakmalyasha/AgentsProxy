@@ -50,6 +50,11 @@ type Auth struct {
 	RDB       *redis.Client
 	Providers map[string]Provider
 
+	// Google sign-in (optional; see google.go). Empty client ID =
+	// disabled (the /google route answers 503).
+	googleClientID string
+	googleVerifier GoogleVerifier
+
 	// LoginRatePerMinute bounds attempts per tenant/email per minute.
 	// It is a per-account limit on purpose: the pre-auth IP limiter
 	// cannot see the account, and on Vercel every request shares the
@@ -110,6 +115,7 @@ func (a *Auth) authDB() *pgxpool.Pool {
 func (a *Auth) Routes() http.Handler {
 	r := chi.NewRouter()
 	r.Post("/login", a.login)
+	r.Post("/google", a.googleLogin)
 	r.Post("/login/mfa", a.loginMFA)
 	r.Post("/logout", a.logout)
 	r.Get("/me", a.me)

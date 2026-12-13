@@ -32,9 +32,10 @@ type fakeProvider struct {
 }
 
 type fakeUser struct {
-	User   User
-	Hash   string
-	Active bool
+	User      User
+	Hash      string
+	Active    bool
+	googleSub string
 }
 
 func newFakeProvider() *fakeProvider {
@@ -472,4 +473,23 @@ func TestLoginRateLimitedPerAccount(t *testing.T) {
 	if rec.Header().Get("Retry-After") == "" {
 		t.Error("429 response missing Retry-After")
 	}
+}
+
+// ResolveGoogleUser mirrors the contract: by sub, else link by
+// verified email, else ErrInvalidCredentials. No JIT creation.
+func (f *fakeProvider) ResolveGoogleUser(_ context.Context, tenantID, sub, email string) (User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, row := range f.users {
+		if row.User.TenantID == tenantID && row.googleSub == sub && row.Active {
+			return row.User, nil
+		}
+	}
+	row, ok := f.users[key(tenantID, email)]
+	if !ok || !row.Active || (row.googleSub != "" && row.googleSub != sub) {
+		return User{}, ErrInvalidCredentials
+	}
+	row.googleSub = sub
+	f.users[key(tenantID, email)] = row
+	return row.User, nil
 }

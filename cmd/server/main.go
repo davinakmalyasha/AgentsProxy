@@ -494,6 +494,9 @@ func main() {
 	}
 
 	authH := authapi.New(pool, rdb, authPool)
+	// Google sign-in shares GOOGLE_CLIENT_ID with the agency plane.
+	// Empty = disabled (password-only), never an error state.
+	authH.ConfigureGoogle(cfg.GoogleClientID, nil)
 	authH.LoginRatePerMinute = cfg.LoginRateLimitPerMinute
 	authH.LoginLockoutFailures = cfg.LoginLockoutFailures
 	authH.LoginLockout = time.Duration(cfg.LoginLockoutMinutes) * time.Minute

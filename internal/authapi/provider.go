@@ -88,6 +88,25 @@ type Provider interface {
 	Register(ctx context.Context, tenantID string, in RegisterInput) (User, error)
 }
 
+// GoogleProvider is an optional Provider extension for Google
+// sign-in. ResolveGoogleUser receives only tokens the platform has
+// already verified (signature, audience, expiry, verified email).
+//
+// Contract — NO just-in-time registration:
+//   - Resolve by google_sub first. A linked, active user returns
+//     their normal profile projection (same shape as Profile).
+//   - Otherwise resolve by the verified email: if that account
+//     exists, is active, and has no google_sub yet, LINK the sub to
+//     it (and record the link in the project's own audit log);
+//     return the profile.
+//   - Every other case (unknown email, inactive account, sub
+//     conflict, cross-tenant) returns ErrInvalidCredentials.
+//     Accounts are pre-created by the project owner; Google never
+//     mints a new identity.
+type GoogleProvider interface {
+	ResolveGoogleUser(ctx context.Context, tenantID, googleSub, email string) (User, error)
+}
+
 // SchemaAwareProvider is an optional Provider extension. The session
 // directory already resolves and validates the tenant's db_schema, so a
 // provider that implements this can read its user row without a second

@@ -215,3 +215,102 @@ func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
+
+// ResolveGoogleUser implements authapi.GoogleProvider. Resolution
+// order (NO just-in-time creation — accounts are pre-created by the
+// owner through the users feature or invitations):
+//
+//  1. By google_sub: a linked, active account returns its profile.
+//  2. By verified email: an active account with no sub yet gets the
+//     sub linked in the same transaction (audited), then returns.
+//  3. Anything else — unknown email, inactive account, sub conflict,
+//     cross-tenant — is ErrInvalidCredentials (uniform).
+func (p *Provider) ResolveGoogleUser(ctx context.Context, tenantID, googleSub, email string) (authapi.User, error) {
+	var u authapi.User
+	email = strings.ToLower(strings.TrimSpace(email))
+	err := tenantdb.WithActiveTx(ctx, p.Pool, tenantID, func(tx pgx.Tx) error {
+		// 1) By subject.
+		err := tx.QueryRow(ctx, `
+			SELECT id::text, email, role, full_name, COALESCE(phone, '')
+			  FROM dblessing_users
+			 WHERE tenant_id = $1 AND google_sub = $2 AND is_active`,
+			tenantID, googleSub,
+		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone)
+		if err == nil {
+			return p.fillTenantProjection(ctx, tx, tenantID, &u)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		// 2) By verified email, link if unlinked.
+		var id, existingSub string
+		var active bool
+		err = tx.QueryRow(ctx, `
+			SELECT id::text, COALESCE(google_sub, ''), is_active
+			  FROM dblessing_users
+			 WHERE tenant_id = $1 AND email = $2`,
+			tenantID, email,
+		).Scan(&id, &existingSub, &active)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return authapi.ErrInvalidCredentials
+		}
+		if err != nil {
+			return err
+		}
+		if !active || (existingSub != "" && existingSub != googleSub) {
+			return authapi.ErrInvalidCredentials
+		}
+		if existingSub == "" {
+			tag, err := tx.Exec(ctx, `
+				UPDATE dblessing_users
+				   SET google_sub = $3, updated_at = now()
+				 WHERE tenant_id = $1 AND id = $2::uuid AND google_sub IS NULL`,
+				tenantID, id, googleSub)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				// Lost a concurrent link race — fail closed.
+				return authapi.ErrInvalidCredentials
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO dblessing_audit_log
+				  (tenant_id, actor_user_id, actor_role, action, entity_type, entity_id,
+				   before_data, after_data)
+				VALUES ($1, $2::uuid, 'system', 'auth.google_link', 'user', $2,
+				        '{"has_google":false}'::jsonb, '{"has_google":true}'::jsonb)`,
+				tenantID, id); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRow(ctx, `
+			SELECT id::text, email, role, full_name, COALESCE(phone, '')
+			  FROM dblessing_users
+			 WHERE id = $1::uuid AND tenant_id = $2 AND is_active`,
+			id, tenantID,
+		).Scan(&u.ID, &u.Email, &u.Role, &u.FullName, &u.Phone); err != nil {
+			return err
+		}
+		return p.fillTenantProjection(ctx, tx, tenantID, &u)
+	})
+	if errors.Is(err, authapi.ErrInvalidCredentials) ||
+		errors.Is(err, pgx.ErrNoRows) ||
+		errors.Is(err, tenantdb.ErrUnknownTenant) ||
+		errors.Is(err, tenantdb.ErrInactiveTenant) {
+		return authapi.User{}, authapi.ErrInvalidCredentials
+	}
+	if err != nil {
+		return u, err
+	}
+	u.TenantID = tenantID
+	return u, nil
+}
+
+// fillTenantProjection loads the live tenant entitlement fields the
+// same way Profile does, inside the caller's transaction.
+func (p *Provider) fillTenantProjection(ctx context.Context, tx pgx.Tx, tenantID string, u *authapi.User) error {
+	return tx.QueryRow(ctx,
+		`SELECT id::text, db_schema, vertical, features
+		   FROM private.tenant_lookup($1)`, tenantID).
+		Scan(&u.ClientID, &u.DBSchema, &u.Vertical, &u.Features)
+}

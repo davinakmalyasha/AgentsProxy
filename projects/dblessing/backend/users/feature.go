@@ -154,7 +154,12 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusBadRequest, "email invalid")
 		return
 	}
-	if !validPassword(req.Password) {
+	// Empty password = Google-only account: created with a NULL hash
+	// and password login disabled; the penyewa links Google by
+	// verified email at first sign-in (ResolveGoogleUser). There is
+	// intentionally no way for the owner to know a password for it.
+	googleOnly := req.Password == ""
+	if !googleOnly && !validPassword(req.Password) {
 		if len(req.Password) < 8 {
 			records.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
 		} else {
@@ -179,22 +184,26 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if !dblshared.RequireStepUp(h.auth, w, r, idn, code) {
 		return
 	}
-	hash, err := authapi.HashPassword(req.Password)
-	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
-		return
+	var hash any
+	if !googleOnly {
+		h, err := authapi.HashPassword(req.Password)
+		if err != nil {
+			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			return
+		}
+		hash = h
 	}
 	var created userResp
-	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		var createdAt, updatedAt time.Time
 		if err := tx.QueryRow(r.Context(), `
 			INSERT INTO dblessing_users
-			  (tenant_id, email, password_hash, role, full_name, phone, must_change_password)
-			VALUES ($1, $2, $3, $4, $5, $6, true)
+			  (tenant_id, email, password_hash, password_login_enabled, role, full_name, phone, must_change_password)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 			RETURNING id::text, email, role, full_name, COALESCE(phone, ''),
 			          password_login_enabled, email_reminders_enabled,
 			          must_change_password, false, created_at, updated_at`,
-			idn.TenantID(), email, hash, dblauth.RolePenyewa, fullName, phone,
+			idn.TenantID(), email, hash, !googleOnly, dblauth.RolePenyewa, fullName, phone, !googleOnly,
 		).Scan(&created.ID, &created.Email, &created.Role, &created.FullName,
 			&created.Phone, &created.PasswordLoginEnabled,
 			&created.EmailRemindersEnabled, &created.MustChangePassword,

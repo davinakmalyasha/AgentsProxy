@@ -277,3 +277,63 @@ func TestProviderPenyewaAndGoogleOnlyAccounts(t *testing.T) {
 		t.Fatal("password-disabled account returned Active=true")
 	}
 }
+
+func TestResolveGoogleUser_LinkByEmailAndBySub(t *testing.T) {
+	f := setup(t)
+	gp, ok := f.provider.(authapi.GoogleProvider)
+	if !ok {
+		t.Fatal("dblessing provider does not implement GoogleProvider")
+	}
+	id := f.addUser(t, "tenant@test.dev", "sekret123", "penyewa", "Tenant", true)
+
+	// First resolution: link by verified email.
+	u, err := gp.ResolveGoogleUser(f.ctx, f.tenant, "g-sub-9", "Tenant@Test.Dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.ID != id || u.Role != "penyewa" || u.TenantID != f.tenant {
+		t.Fatalf("resolved=%+v want id %s penyewa", u, id)
+	}
+	// Sub persisted + audit row written.
+	var sub string
+	if err := f.admin.QueryRow(f.ctx, fmt.Sprintf(
+		`SELECT google_sub FROM %s WHERE id=$1::uuid`,
+		testutil.Table(f.schema, "dblessing_users")), id).Scan(&sub); err != nil {
+		t.Fatal(err)
+	}
+	if sub != "g-sub-9" {
+		t.Fatalf("google_sub=%q want g-sub-9", sub)
+	}
+	var audits int
+	if err := f.admin.QueryRow(f.ctx, fmt.Sprintf(
+		`SELECT COUNT(*) FROM %s WHERE action='auth.google_link' AND entity_id=$1`,
+		testutil.Table(f.schema, "dblessing_audit_log")), id).Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if audits != 1 {
+		t.Fatalf("link audit rows=%d want 1", audits)
+	}
+
+	// Second resolution: by sub directly.
+	u, err = gp.ResolveGoogleUser(f.ctx, f.tenant, "g-sub-9", "anything@test.dev")
+	if err != nil || u.ID != id {
+		t.Fatalf("by-sub resolve u=%+v err=%v", u, err)
+	}
+	// Conflict: same email, different sub.
+	if _, err := gp.ResolveGoogleUser(f.ctx, f.tenant, "g-other", "tenant@test.dev"); !errors.Is(err, authapi.ErrInvalidCredentials) {
+		t.Fatalf("conflict err=%v want ErrInvalidCredentials", err)
+	}
+	// Unknown email: uniform deny, no JIT creation.
+	if _, err := gp.ResolveGoogleUser(f.ctx, f.tenant, "g-new", "newbie@test.dev"); !errors.Is(err, authapi.ErrInvalidCredentials) {
+		t.Fatalf("unknown err=%v want ErrInvalidCredentials", err)
+	}
+	// Cross-tenant: sub exists but tenant differs.
+	if _, err := gp.ResolveGoogleUser(f.ctx, "other-tenant", "g-sub-9", "tenant@test.dev"); !errors.Is(err, authapi.ErrInvalidCredentials) {
+		t.Fatalf("cross-tenant err=%v want ErrInvalidCredentials", err)
+	}
+	// Inactive account cannot link.
+	f.addUser(t, "inactive@test.dev", "sekret123", "penyewa", "Off", false)
+	if _, err := gp.ResolveGoogleUser(f.ctx, f.tenant, "g-off", "inactive@test.dev"); !errors.Is(err, authapi.ErrInvalidCredentials) {
+		t.Fatalf("inactive err=%v want ErrInvalidCredentials", err)
+	}
+}
