@@ -47,6 +47,7 @@ func Register() {
 func routes(r chi.Router, deps features.BuilderDeps) {
 	h := &handler{pool: deps.Pool, auth: deps.Auth}
 	r.Post("/generate", h.generate)
+	r.Get("/payment-instructions", h.paymentInstructions)
 	r.Get("/", h.list)
 	r.Get("/{id}", records.WithValidID(h.getOne))
 	r.Patch("/{id}", records.WithValidID(h.patch))
@@ -549,4 +550,49 @@ func validationMsg(err error) string {
 		return ve.msg
 	}
 	return ""
+}
+
+// paymentInstructions serves the penyewa-facing payment channels
+// (QRIS image + bank text + manager WhatsApp) from settings. The
+// public facilities projection deliberately excludes these; a
+// logged-in penyewa needs them to pay. Penyewa session only.
+func (h *handler) paymentInstructions(w http.ResponseWriter, r *http.Request) {
+	idn := records.RequireIdentity(w, r)
+	if idn == nil {
+		return
+	}
+	if idn.Role != "penyewa" {
+		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		return
+	}
+	out := map[string]any{
+		"qris_image_url":    "",
+		"bank_instructions": "",
+		"whatsapp":          "",
+	}
+	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), `
+		SELECT qris_image_url, bank_instructions, whatsapp
+		  FROM dblessing_settings WHERE tenant_id = $1`,
+		[]any{idn.TenantID()},
+		func(rows pgx.Rows) error {
+			if !rows.Next() {
+				if err := rows.Err(); err != nil {
+					return err
+				}
+				return pgx.ErrNoRows
+			}
+			var qris, bank, wa string
+			if err := rows.Scan(&qris, &bank, &wa); err != nil {
+				return err
+			}
+			out["qris_image_url"] = qris
+			out["bank_instructions"] = bank
+			out["whatsapp"] = wa
+			return nil
+		})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, out)
 }
