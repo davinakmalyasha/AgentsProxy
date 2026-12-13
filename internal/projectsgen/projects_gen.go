@@ -24,7 +24,9 @@ import (
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/facilities"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/leads"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/pricing"
+	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/rooms"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/settings"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
+	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/tenants"
 	_ "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/users"
 )

@@ -13,7 +13,9 @@
     "pricing",
     "availability",
     "facilities",
-    "leads"
+    "leads",
+    "rooms",
+    "tenants"
   ],
   "agent": {
     "enabled": true,
