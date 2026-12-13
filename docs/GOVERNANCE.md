@@ -52,9 +52,11 @@ Add: `ADD COLUMN NULL/default`, `CREATE INDEX`, new `CHECK NOT VALID` +
 `VALIDATE`. Destructive changes (`DROP`, `ALTER TYPE`, `RENAME`) are a later
 contract migration after the stability window, never in the same release that
 deploys the code depending on them. Never edit an applied migration — add a
-new one. Naming: `sports_*` for vertical tables, agency tables keep their DFD
-names (migration 068). CI lints non-additive DDL; the fresh-DB job proves the
-chain runs clean, and the contract tests pin the final state.
+new one. Naming: legacy platform-chain tables created in `public` use
+`sports_*`; project-owned tables in `projects/<slug>/migrations/` use their
+own `<slug>_*` prefix (no code enforces a prefix); agency tables keep their
+DFD names (migration 068). CI lints non-additive DDL; the fresh-DB job proves
+the chain runs clean, and the contract tests pin the final state.
 
 ## Testing
 

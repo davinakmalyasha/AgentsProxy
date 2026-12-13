@@ -12,8 +12,9 @@
 //	declaration -> data      persona, skills, MCP servers
 //	implementation -> code   project backend handlers and tools
 //
-// A project folder can therefore change what its agent knows without a
-// rebuild, but it can never introduce new behaviour or a new SQL statement.
+// A project folder can therefore change what its agent knows — but only
+// with a rebuild+redeploy (the loader reads the embedded FS exclusively),
+// and it can never introduce new behaviour or a new SQL statement.
 // That asymmetry is deliberate: the project guarantee lives in the
 // implementations (tenantID as the first argument, WHERE tenant_id, and RLS
 // beneath both), so making those pluggable from a file would be a security

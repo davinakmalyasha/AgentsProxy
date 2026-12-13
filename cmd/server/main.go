@@ -29,12 +29,11 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/db"
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	// Phase 3 shared features: each registers itself in init().
-	_ "github.com/davinakmalyasha/agents-proxy/internal/platformfeatures"
-	// Phase 4/6 sports-vertical custom features.
 	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
 	"github.com/davinakmalyasha/agents-proxy/internal/llm"
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/notify"
+	_ "github.com/davinakmalyasha/agents-proxy/internal/platformfeatures"
 	"github.com/davinakmalyasha/agents-proxy/internal/projecthooks"
 	_ "github.com/davinakmalyasha/agents-proxy/internal/projectsgen"
 	"github.com/davinakmalyasha/agents-proxy/internal/redisx"
@@ -422,7 +421,7 @@ func main() {
 	defer adkRunner.Close()
 	slog.Info("adk runner ready", "model", cfg.LLMModel)
 
-	// Notification queue (Phase 4 sports vertical). Durable in
+	// Notification queue (sports booking notifications). Durable in
 	// notify_jobs (migration 029) rather than an in-process channel, so
 	// a job survives a serverless invocation being destroyed
 	// mid-request.
@@ -438,7 +437,7 @@ func main() {
 		// when a provider exists.
 		notifyQ.Start(notify.NoopSender{})
 	} else {
-		slog.Info("notify drain disabled; Supabase webhook + pg_cron own delivery")
+		slog.Info("notify drain disabled; notify_jobs accumulate until a real Sender is wired (see ops/RUNBOOK-delivery.md)")
 	}
 	defer notifyQ.Stop()
 	projecthooks.BookingNotify = func(ctx context.Context, tenantID, to, text string) {

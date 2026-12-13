@@ -958,3 +958,13 @@ ship as a migration with permissive policies plus regression coverage.
 | Add a Sentry env var | `internal/config/config.go` + `internal/sentry/sentry.go` |
 | Add a migration | new file in `internal/db/migrations/`, never edit applied ones |
 | Change the LLM provider | `LLM_BASE_URL` + `LLM_API_KEY` + `LLM_MODEL` env |
+
+---
+
+## 13. Open ops todos
+
+- **Required reviewer (salvaged from the archived November hardening
+  tracker, deleted in `docs/stale-cleanup`):** a required reviewer needs a
+  GitHub Team plus a second trusted person (see "Accepted risks" in git
+  history: `docs/archive/HARDENING-2026-11.md` at commits before the
+  cleanup). Track this as an ops todo, not from the deleted file.

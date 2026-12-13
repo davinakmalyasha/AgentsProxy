@@ -52,7 +52,8 @@ supabase/functions/    deliver-notification, deliver-reminders (serverless drive
 | Prefix | Who | Auth |
 |---|---|---|
 | `GET /healthz` | probes | none |
-| `/v1/chat`, `/v1/agent/*` | client sites, widgets | `X-Client-Token` / public (rate-limited) |
+| `/v1/chat` | client sites (raw chat, no tools) | `client_token` in JSON body (rate-limited, quota-metered) |
+| `/v1/agent/*` | landing widget (public) + staff dashboards | public for `client-chat`; session `X-Session-Token` for `chat` |
 | `/v1/auth/*` | staff login | email+password → `X-Session-Token` |
 | `/v1/reports/*` | xlsx downloads | one-time 256-bit capability, 10-min ticket TTL |
 | `/v1/{vertical}/*` | platform tenants only | `X-Client-Token` + `RequireFeature` gate |
@@ -132,4 +133,4 @@ against the local test targets) + curl smoke.
 
 ## License
 
-Apache-2.0 � see [LICENSE](LICENSE). If you fork or reuse this code, keep the license file and copyright notice.
+Apache-2.0 — see [LICENSE](LICENSE). If you fork or reuse this code, keep the license file and copyright notice.

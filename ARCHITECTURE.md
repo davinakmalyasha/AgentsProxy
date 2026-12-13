@@ -28,8 +28,8 @@ other's tables. A bug in invoice PDF gen can't break a court booking.
 `internal/api/router.go` builds one `chi.NewRouter()`:
 
 ```
-r.Use(Recovery, SecurityHeaders, RequestID, Logging,
-      StripTrailingSlash, CORSResolving, Gzip)
+r.Use(Recovery, SecurityHeaders, ForceHTTPSMode (production only), RequestID,
+      Logging, StripTrailingSlash, CORSResolving, Gzip)
 r.Get("/healthz", ...)
 r.Mount("/v1", proxyRouter)     # chat, agent, auth, reports, verticals, /p/<slug>, admin
 r.Mount("/api/v1", agencyRouter) # internal/agency/router.go (chi)
@@ -43,8 +43,10 @@ handles flat lists well (the agency CRUD was flat) but needs sub-muxes +
 `StripPrefix` shims for the rest; chi is `http.Handler`-compatible so flat
 groups mount as leaves. One router pattern, zero `NewServeMux` left.
 
-Rules: identity middleware before rate-limit (limiter buckets on identity);
-`r.PathValue` works under chi (chi sets path values); method + path exact.
+Rules: the `/v1` global limiter runs **before** identity (keyed by IP); the
+per-client limiter runs **after** identity inside the builders (buckets on
+identity there); `r.PathValue` works under chi (chi sets path values);
+method + path exact.
 
 ## 3. Data: one Postgres, platform + project schemas
 
@@ -98,9 +100,11 @@ Rules: identity middleware before rate-limit (limiter buckets on identity);
   directory, token primitives, and the `/v1/auth` route shell, but knows no
   project table. A project registers an `authapi.Provider`; Centrum's lives in
   `projects/centrum/backend/auth` and reads `sports_users` inside
-  `tenantdb.WithActiveTx`, so RLS and the project schema apply exactly as they
-  do for every other feature. Adding staff auth to a project is a provider
-  package, not a platform function edit.
+  `tenantdb.WithActiveTx` for `Authenticate`/`Profile`/`Register`, with the
+  `ProfileInSchema` fast path (`WithTxSchema`, schema supplied by the session
+  resolver) for per-request profile loads — so RLS and the project schema
+  apply exactly as they do for every other feature. Adding staff auth to a
+  project is a provider package, not a platform function edit.
   Login is throttled per tenant/email in Redis (default 10 attempts/min, then
   5 failed password checks lock the account for 15 minutes); the key is a
   SHA-256 of tenant+email, unknown users still pay a bcrypt comparison, and a
