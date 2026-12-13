@@ -132,6 +132,10 @@ func TenantReload(deps TenantHealthDeps) http.HandlerFunc {
 			return
 		}
 
+		// Caveat (same defeat as LoadProjects): the owner's tool set
+		// always includes global empty-tenant tools (tenant_info), so
+		// this no-tools fence effectively never fires in the
+		// production binary. Kept as a guard for tool-less builds.
 		if names := agentstools.NewToolSetFor(nil, slug, "owner").Names(); len(names) == 0 {
 			fenceTenant(r.Context(), deps.Pool, slug, "reload: no tools registered")
 			writeJSONError(w, http.StatusUnprocessableEntity, "no tools registered")

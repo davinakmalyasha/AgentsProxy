@@ -20,9 +20,11 @@
 // beneath both), so making those pluggable from a file would be a security
 // downgrade.
 //
-// Nothing here is read at request time. The whole tree is embedded at build
-// time and parsed once at boot, so a typo fails at startup rather than
-// turning into an agent with no tools at 3am.
+// The tree is embedded at build time and parsed at boot (a typo fails
+// at startup rather than turning into an agent with no tools at 3am),
+// then re-read via LoadSingle on the tenant-reload and admin-catalog
+// paths. On-disk edits still need a rebuild+redeploy: the embedded
+// copy is the only thing the loader ever reads.
 package agentconfig
 
 import (

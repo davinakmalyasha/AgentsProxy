@@ -2,9 +2,11 @@
 //
 // The platform owns the session directory and token primitives
 // (internal/authapi). This package owns Centrum's user table and its
-// login/profile/register rules. All queries run inside tenantdb.WithActiveTx,
-// so RLS enforces the tenant boundary and a cloned test schema works exactly
-// like project_centrum.
+// login/profile/register rules. Authenticate/Profile/Register run
+// inside tenantdb.WithActiveTx; ProfileInSchema (the per-request fast
+// path, schema supplied by the session resolver) uses
+// tenantdb.WithTxSchema. Either way RLS enforces the tenant boundary
+// and a cloned test schema works exactly like project_centrum.
 package auth
 
 import (

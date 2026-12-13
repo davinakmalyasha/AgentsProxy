@@ -24,11 +24,15 @@
 // Drain() for the Supabase driver.
 //
 // DRIVERS. Start() drains on a ticker and is correct for long-running
-// hosts (Laragon, VPS, Railway). On serverless it is off and a Supabase
-// Edge Function drains instead, triggered by a Database Webhook
-// (instant) with a pg_cron backstop. Mutual exclusion comes from the
-// visibility timeout, so a driver that dies before delete makes the row
-// reappear rather than losing it.
+// hosts (Laragon, VPS, Railway). On serverless (Vercel,
+// BACKGROUND_TICKERS=false) NOTHING drains this queue: the
+// deliver-notification Edge Function exists in-tree but is never
+// deployed (ops/RUNBOOK-delivery.md), so pending rows accumulate
+// until a real Sender is wired — retention only deletes archived
+// rows. The historical webhook+pg_cron drain design was never
+// installed. Mutual exclusion comes from the visibility timeout, so
+// a driver that dies before delete makes the row reappear rather
+// than losing it.
 //
 // DONE: Phase 4 (sports vertical, WhatsApp queue) / STANDARDS A, E
 package notify
@@ -113,8 +117,8 @@ type Queue struct {
 }
 
 // New creates a queue over the given pool. Start must be called to
-// begin draining on long-running hosts; on serverless, Supabase drives
-// the drain and Start is never called.
+// begin draining on long-running hosts; on serverless Start is never
+// called and no sender is wired (see file header).
 func New(pool *pgxpool.Pool) *Queue {
 	return &Queue{pool: pool, stopCh: make(chan struct{})}
 }
@@ -261,8 +265,8 @@ func (q *Queue) archive(ctx context.Context, id int64) {
 	}
 }
 
-// Start launches the drain loop. Long-running hosts only - on serverless
-// Supabase owns the drain.
+// Start launches the drain loop. Long-running hosts only — on
+// serverless nothing drains notify_jobs (no sender is deployed).
 func (q *Queue) Start(s Sender) {
 	q.once.Do(func() {
 		q.wg.Add(1)

@@ -94,7 +94,11 @@ method + path exact.
   Feature entitlement is tenant-level, not identity-level: client tokens,
   staff sessions, and public landing reads all check the live
   `clients.features` and `clients.vertical`. `PublicRead` means "safe without
-  a session", not "enabled without an entitlement".
+  a session", not "enabled without an entitlement" — and an anonymous
+  public identity is only minted when the feature *name* (the mount
+  segment) is literally `availability`, `facilities`, or `pricing`, the
+  route is GET + `PublicRead`, the feature is in the entitlement, and
+  the tenant resolves active (see `projects/README.md`).
   Staff sessions are platform auth state in `public.staff_sessions`; staff
   users remain project data in each schema. `internal/authapi` owns the session
   directory, token primitives, and the `/v1/auth` route shell, but knows no
@@ -176,9 +180,13 @@ The agency public-write limiter is Redis-backed; a per-process map would not
 survive Vercel's multiple instances. Public `/healthz` is a two-second-cached
 liveness response (`status`, `version`, `db`, `redis`) with no tenant or pool
 detail.
-Delivery is claim-based so both deploys work: Go tickers
-(`BACKGROUND_TICKERS=true`, Railway/VPS) or `pg_cron` + Edge Functions
-(`false`, Vercel) — atomic claim means exactly one driver sends each row.
+Delivery differs by queue. Staff reminders are claim-based on both
+deploys: Go tickers (`BACKGROUND_TICKERS=true`, Railway/VPS) or
+`pg_cron` + the deployed `deliver-reminders` Edge Function (`false`,
+Vercel). Customer `notify_jobs` are only drained by the Go ticker —
+on serverless no sender is wired (`deliver-notification` is never
+deployed, see `ops/RUNBOOK-delivery.md`), so pending rows accumulate
+there until a real Sender is installed.
 Pools: tenant `app_runtime`, platform `platform_admin`, agency
 `agency_runtime`, and auth `auth_runtime`. Runtime `Min 2/Max 20`
 (`Min 0/Max 2` on Vercel), admin `0/3` direct 5432, and

@@ -384,12 +384,16 @@ ADMIN="Authorization: Bearer $ADMIN_API_KEY"
 # 1. Create client (one-time per client)
 curl -s -X POST https://<host>/v1/admin/clients \
   -H "$ADMIN" -H "Content-Type: application/json" \
-  -d '{"name":"warung-sari","tenant_id":"warung-sari","vertical":"fnb","schema":"project_warung_sari","monthly_quota_tokens":500000}'
+  -d '{"name":"warung-sari","tenant_id":"warung-sari","vertical":"fnb","monthly_quota_tokens":500000}'
 # -> returns {id, name, tenant_id, token, schema, monthly_quota_tokens}
 #    The token is shown ONCE. Save it now.
-#    A project_* schema requires projects/<slug>/project.json and a clean
-#    project ledger (run migrate first). Omit schema for a platform tenant;
-#    it goes to public. Every project, including centrum, uses project_<slug>.
+#    This example creates a PLATFORM tenant: omit "schema" and it
+#    lands in public. For a project tenant add
+#    "schema":"project_<slug>" — that requires
+#    projects/<slug>/project.json on the server build plus a clean
+#    project ledger (run migrate first), or the admin API refuses it
+#    with 400/409. Every project, including centrum, uses
+#    project_<slug>.
 
 # 2. Inject into the new frontend project:
 #    NEXT_PUBLIC_AGENTS_PROXY_URL=https://<host>
@@ -964,7 +968,19 @@ ship as a migration with permissive policies plus regression coverage.
 ## 13. Open ops todos
 
 - **Required reviewer (salvaged from the archived November hardening
-  tracker, deleted in `docs/stale-cleanup`):** a required reviewer needs a
-  GitHub Team plus a second trusted person (see "Accepted risks" in git
-  history: `docs/archive/HARDENING-2026-11.md` at commits before the
-  cleanup). Track this as an ops todo, not from the deleted file.
+  tracker, deleted in `docs/stale-cleanup`):** GitHub Free does not
+  support required reviewers (see §11 above) — this todo only becomes
+  actionable on a paid plan, and then needs a GitHub Team plus a
+  second trusted person so the sole maintainer is not locked out
+  (originally in `docs/archive/HARDENING-2026-11.md`, "Remaining ops
+  backlog" / "Accepted residual / follow-up", at commits before the
+  cleanup).
+- **DFD origin domain (salvaged from the same tracker, verify before
+  acting — November snapshot):** `dfdagency.com` was parked at
+  Afternic and `api.dfdagency.com` had no A/CNAME/TLS; needs the
+  domain owner. The live host is `dfdagency.vercel.app`.
+- **Perf manual residuals (salvaged from `PERF-BASELINE-2026-11`, also
+  deleted there):** Upstash region read (covered in
+  `ops/RUNBOOK-vercel.md`), `ADMIN_API_KEY` as a deploy secret,
+  dfdagency streaming behaviour, distributed saturation test. Frozen
+  probe artifacts themselves stay in git history only.

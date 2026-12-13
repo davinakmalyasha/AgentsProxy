@@ -28,11 +28,11 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/config"
 	"github.com/davinakmalyasha/agents-proxy/internal/db"
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
-	// Phase 3 shared features: each registers itself in init().
 	"github.com/davinakmalyasha/agents-proxy/internal/httpx"
 	"github.com/davinakmalyasha/agents-proxy/internal/llm"
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/notify"
+	// Phase 3 shared features: each registers itself in init().
 	_ "github.com/davinakmalyasha/agents-proxy/internal/platformfeatures"
 	"github.com/davinakmalyasha/agents-proxy/internal/projecthooks"
 	_ "github.com/davinakmalyasha/agents-proxy/internal/projectsgen"
