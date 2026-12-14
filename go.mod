@@ -19,7 +19,7 @@ require (
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
-	google.golang.org/adk/v2 v2.9.0
+	google.golang.org/adk/v2 v2.9.1
 	google.golang.org/api v0.315.0
 	google.golang.org/genai v1.80.0
 )
