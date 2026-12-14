@@ -16,8 +16,8 @@ require (
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/xuri/excelize/v2 v2.11.1
-	golang.org/x/crypto v0.60.0
-	golang.org/x/net v0.64.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	google.golang.org/adk/v2 v2.9.0
 	google.golang.org/api v0.315.0
@@ -63,8 +63,8 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261104224025-d1e00e9f33ab // indirect
 	google.golang.org/grpc v1.85.0 // indirect
