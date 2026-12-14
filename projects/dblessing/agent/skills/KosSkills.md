@@ -28,6 +28,9 @@ rooms or occupancy.
 - Arrears: `list_tenants_due` (period_start/end for "bulan ini",
   room_label for "kamar 101"). Relay names/rooms/amounts/status
   labels — never invoice UUIDs. Several unpaid → ask which period.
+- `get_invoice_pdf_link` returns the download path for a tagihan
+  PDF. Offer it when asked for the invoice document; payment
+  receipts (kwitansi) live in the dashboard payment rows.
 
 ## Recording a rent payment
 
