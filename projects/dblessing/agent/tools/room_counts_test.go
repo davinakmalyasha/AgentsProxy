@@ -23,9 +23,20 @@ func TestAgentToolRolesMatrix(t *testing.T) {
 	// tool -> roles that must / must not receive it. Owner always
 	// receives every tool (platform rule).
 	matrix := map[string]map[string]bool{
-		"get_room_counts":  {"pegawai": true, "client": true, "anon": false, "penyewa": false, "public": false},
-		"get_room_pricing": {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
-		"get_vacant_rooms": {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
+		"get_room_counts":           {"pegawai": true, "client": true, "anon": false, "penyewa": false, "public": false},
+		"get_room_pricing":          {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
+		"get_vacant_rooms":          {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
+		"list_tenants_due":          {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"get_invoice":               {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"record_rent_payment":       {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"list_open_complaints":      {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"reply_complaint":           {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"generate_monthly_invoices": {"pegawai": false, "client": false, "anon": false, "penyewa": false, "public": false},
+		"confirm_payment_claim":     {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"set_reminder":              {"pegawai": false, "client": false, "anon": false, "penyewa": false, "public": false},
+		"get_ticket":                {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"list_pending_claims":       {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"decline_payment_claim":     {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
 	}
 	for tool, roles := range matrix {
 		for role, want := range roles {
@@ -54,7 +65,7 @@ func TestAgentToolRolesMatrix(t *testing.T) {
 	}
 }
 
-func setupToolDB(t *testing.T) (tool agentstools.Tool, admin *pgxpool.Pool, schema, tenant string) {
+func setupToolDB(t *testing.T) (tool agentstools.Tool, admin *pgxpool.Pool, schema, tenant string, pool *pgxpool.Pool) {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -85,7 +96,7 @@ func setupToolDB(t *testing.T) (tool agentstools.Tool, admin *pgxpool.Pool, sche
 		t.Fatal(err)
 	}
 	runtimePool := testutil.RuntimePool(t, ctx, dsn)
-	return getRoomCountsTool(runtimePool), adminPool, schema, tenant
+	return getRoomCountsTool(runtimePool), adminPool, schema, tenant, runtimePool
 }
 
 func seedRoom(t *testing.T, admin *pgxpool.Pool, schema, tenant string, floor int, number, status string) {
@@ -112,7 +123,7 @@ func seedRoom(t *testing.T, admin *pgxpool.Pool, schema, tenant string, floor in
 }
 
 func TestGetRoomCounts_DB(t *testing.T) {
-	tool, admin, schema, tenant := setupToolDB(t)
+	tool, admin, schema, tenant, _ := setupToolDB(t)
 	ctx := context.Background()
 
 	// Empty building: honest empty answer, not an error.

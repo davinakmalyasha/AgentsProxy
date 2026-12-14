@@ -173,6 +173,13 @@ func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
 	}
 	dueDate := periodStart.AddDate(0, 0, offset)
 	periodDays := int(periodEnd.Sub(periodStart).Hours()/24) + 1
+	// Monthly generation only: the pro-rata formula divides by the
+	// period length, so an absurd range yields nonsense amounts.
+	// Mirrors the agent tool cap (maxGeneratePeriodDays).
+	if periodDays > 62 {
+		records.WriteJSONError(w, http.StatusBadRequest, "period too long (max 62 days)")
+		return
+	}
 
 	type leaseRow struct {
 		leaseID, userID, label string
@@ -184,6 +191,9 @@ func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
 	generated, skipped := 0, 0
 	var generatedIDs []string
 	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		// Reset inside the closure: a deadlock retry re-runs it.
+		generated, skipped = 0, 0
+		generatedIDs = nil
 		rows, err := tx.Query(r.Context(), `
 			SELECT l.id::text, l.user_id::text, l.start_date, l.end_date, l.monthly_rent_idr,
 			       ('Lt.' || r.floor::text || ' · ' || r.room_number)

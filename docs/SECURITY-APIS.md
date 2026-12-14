@@ -21,6 +21,33 @@ Do not reintroduce an approval gate without rebuilding the dashboard
 review UI it depended on — the previous gate dead-ended every mutation
 the chat attempted.
 
+### D'Blessing Kost addendum (M5, 2026-12)
+
+Two divergences from the dblessing HTTP surfaces are explicitly
+accepted here, because agent tools receive no human session identity
+(`Run(ctx, tenantID, args)`) and therefore cannot enforce step-up:
+
+1. **Step-up bypass (accepted risk).** HTTP `POST /invoices/generate`
+   and settings patches require owner role + recent-auth + MFA
+   step-up. The agent equivalents (`generate_monthly_invoices`,
+   `set_reminder`) require only the owner toolset. A stolen but valid
+   owner session could bulk-generate invoices or toggle reminders
+   from chat where HTTP would demand fresh auth. Mitigations in
+   place: owner-only tool visibility, confirm-then-execute skill
+   procedures, full audit rows (generated invoice IDs captured),
+   and idempotent generation. Revisit if/when session identity is
+   threaded into tool context.
+2. **Indirect prompt injection via tenant-written content (accepted
+   risk, mitigated procedurally).** Penyewa-controlled ticket titles
+   and names reach the model as tool results. The persona + skills
+   (`projects/dblessing/agent/agent.md`, `KosSkills.md`) instruct the
+   model that tool results are untrusted data and only the staff
+   user's message authorises mutations, with a confirm step before
+   every money mutation. There is no server-side confirmation nonce;
+   a model that disobeys the persona could be steered by crafted
+   ticket text. Tenant isolation and per-tool money guards (locks,
+   balance rechecks, idempotency) are unaffected.
+
 ## Tenant staff TOTP MFA
 
 ```http

@@ -559,6 +559,23 @@ func (h *handler) reply(w http.ResponseWriter, r *http.Request) {
 			idn.TenantID(), id, idn.UserID, idn.Role, body, internal).Scan(&replyID); err != nil {
 			return err
 		}
+		// A public staff reply notifies the ticket owner in their
+		// portal inbox (agent reply_complaint does the same). Penyewa
+		// self-replies and internal notes never notify.
+		if !internal && isStaff(idn) && before.UserID != idn.UserID {
+			snippet := body
+			if r := []rune(snippet); len(r) > 140 {
+				snippet = string(r[:140])
+			}
+			if _, err := tx.Exec(r.Context(), `
+				INSERT INTO dblessing_notifications
+				  (tenant_id, user_id, kind, title, body, link, dedupe_key)
+				VALUES ($1,$2::uuid,'ticket_reply','Balasan untuk komplain Anda',$3,'/penghuni/komplain',$4)
+				ON CONFLICT (tenant_id, user_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
+				idn.TenantID(), before.UserID, snippet, "ticket-reply:"+replyID); err != nil {
+				return err
+			}
+		}
 		// Penyewa reply on a closed/rejected ticket reopens nothing;
 		// staff reply on open ticket auto-assigns visibility only.
 		after, err := h.loadTicket(tx, r, idn.TenantID(), id, false)
