@@ -263,3 +263,22 @@ func TestPayments_DeclineVoidAndGuards(t *testing.T) {
 	}
 	_ = strings.Contains
 }
+
+func TestPayments_StaffRecordFullPaymentDedupeRetry(t *testing.T) {
+	h := setup(t)
+	invoiceID, _ := seedInvoiceSQL(t, h, h.schemaA, tenantA, 1000000)
+	body := fmt.Sprintf(`{"invoice_id":%q,"amount_idr":1000000,"method":"cash","idempotency_key":"full-1"}`, invoiceID)
+	code, pay, raw := doReq(t, h.router, "POST", "/payments/staff", reqOpts{session: h.tokStaffA, body: body})
+	if code != http.StatusCreated {
+		t.Fatalf("full record code=%d body=%s", code, raw)
+	}
+	payID := pay["id"]
+	// Retry of the FULL payment must dedupe (200), not 400 exceeds.
+	code, pay2, raw := doReq(t, h.router, "POST", "/payments/staff", reqOpts{session: h.tokStaffA, body: body})
+	if code != http.StatusOK || pay2["id"] != payID {
+		t.Fatalf("full retry code=%d body=%s want 200 same id", code, raw)
+	}
+	if got := invoicePaid(t, h, h.schemaA, invoiceID); got != 1000000 {
+		t.Fatalf("paid=%d want 1000000 (once)", got)
+	}
+}

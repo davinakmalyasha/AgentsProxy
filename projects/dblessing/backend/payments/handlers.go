@@ -43,6 +43,23 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 		if status == "void" {
 			return errInvoiceVoid
 		}
+		// Dedupe BEFORE the remaining-balance guard: retrying a
+		// successful FULL payment must return the original record,
+		// not "exceeds remaining Rp0" (same ordering fix as the
+		// agent record_rent_payment tool).
+		if key := strings.TrimSpace(req.IdempotencyKey); key != "" {
+			existing, derr := scanPayment(tx.QueryRow(r.Context(), `
+				SELECT `+paymentCols+` `+paymentJoin+`
+				 WHERE p.tenant_id = $1 AND p.idempotency_key = $2 LIMIT 1`,
+				idn.TenantID(), key))
+			if derr == nil {
+				out = existing
+				deduped = true
+				return nil
+			} else if !errors.Is(derr, pgx.ErrNoRows) {
+				return derr
+			}
+		}
 		if req.AmountIDR > total-paid {
 			return errExceedsRemaining
 		}
