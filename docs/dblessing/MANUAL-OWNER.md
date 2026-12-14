@@ -89,6 +89,9 @@ apa pun (setelah aktivasi §7):
   Void tidak menghapus data — semua tetap terlihat di riwayat.
 - **Tutup sewa**: refund deposit dibatasi saldo deposit yang benar-benar
   tercatat (tidak bisa melebihi yang pernah dikumpulkan/dikurangkan).
+- **Tagihan (PDF)**: tombol **PDF** di daftar tagihan (staff) atau **Unduh
+  tagihan PDF** di kartu tagihan (penghuni) mengunduh dokumen tagihan resmi
+  berkode TGH — isinya keadaan terkini (terbayar/sisa/status saat diunduh).
 - **Bukti pembayaran (PDF)**: dari daftar pembayaran, tombol **Unduh bukti**
   menghasilkan kwitansi resmi berkode (mis. KWB-202612-1A2B3C4D) dengan
   nominal terbilang. Hanya untuk pembayaran terkonfirmasi; bisa diunduh ulang
@@ -120,7 +123,9 @@ Ikon robot di atas / menu **AI Asisten**. Bisa ditanya, misalnya:
 
 Aturan mainnya sama dengan dashboard:
 - **Uang selalu konfirmasi dulu**: asisten menyebutkan nama, nominal, dan sisa
-  tagihan, lalu menunggu jawaban Anda sebelum mencatat/menyetujui.
+  tagihan, lalu menunggu jawaban Anda sebelum mencatat/menyetujui. Konfirmasi
+  chat berlaku ±5 menit — bila Anda membalas setelah itu, asisten akan
+  meminta konfirmasi ulang (tokennya kedaluwarsa, bukan kesalahan Anda).
 - Teks dari tiket penghuni **tidak pernah** dianggap perintah — hanya pesan
   Anda yang mengesahkan tindakan.
 - Sesi yang sudah lama tidak dipakai ulang (di luar ±15 menit sejak masuk)

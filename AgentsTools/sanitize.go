@@ -124,7 +124,14 @@ func stripProtocol(s string) string {
 // a question that had been answered. So: remove the protocol, keep the
 // prose. If nothing readable is left, the turn really was nothing but
 // protocol, and the caller is told so.
+var confirmationTokenRe = regexp.MustCompile(`(?i)confirmation_token\s*[:=]\s*[0-9a-f]{16,64}`)
+
 func SanitiseReply(text string) string {
+	// Belt-and-suspenders: a confirmation token must never reach the
+	// user bubble even if the model tries to quote its tool result.
+	if strings.Contains(strings.ToLower(text), "confirmation_token") {
+		text = confirmationTokenRe.ReplaceAllString(text, "confirmation_token=…")
+	}
 	t := strings.TrimSpace(stripInvisible(text))
 	if t == "" {
 		return "Saya belum bisa menjawab itu. Coba tanya hal yang lebih spesifik tentang data usaha."

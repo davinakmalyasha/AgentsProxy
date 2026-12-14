@@ -22,9 +22,11 @@ closing report with an unrecorded cash payment in it is worse than a slow one.
 3. **Record any payment the owner confirms.** A customer paying for a
    booking is `record_booking_payment` (find the booking with
    `find_bookings`; the tool refuses amounts above the outstanding
-   balance). `record_staff_payment` (payroll *to staff*) is
-   **owner-only** — staff must not attempt it. If unsure which payment
-   is meant, ask.
+   balance). The owner confirming in chat is the confirmation step:
+   call once (mints a token), summarise amount + booking, and replay
+   with the token on their yes. `record_staff_payment` (payroll
+   *to staff*) is **owner-only** — staff must not attempt it. If
+   unsure which payment is meant, ask.
 
 4. **Void anything rung up by mistake.** A void keeps the line items and stops
    the sale counting as revenue. Say how many you voided.
@@ -45,10 +47,14 @@ a re-booked slot cannot be un-taken — so confirm before acting.
    Call `list_bookings` for that date and match it. If two bookings could
    match, ask which rather than guessing.
 
-2. **State what will happen before doing it.** "Batalkan booking Pak Budi,
-   Lapangan Dua, 19:00–20:00 tanggal 3 Oktober?" — then wait.
+2. **State what will happen, then call `cancel_booking`.** The call
+   only mints a confirmation token — nothing is cancelled yet.
+   Present it: "Batalkan booking Pak Budi, Lapangan Dua,
+   19:00–20:00 tanggal 3 Oktober?" and wait for the owner's yes.
 
-3. **Only then call `cancel_booking`.**
+3. **On their confirmation, replay `cancel_booking`** with the same
+   arguments plus the token from step 2. Same-turn replay is refused
+   by the platform; changed arguments invalidate the token.
 
 4. **Report what actually changed.** A cancellation keeps the row with
    status `cancelled`; it is not deleted, and the money is still recorded.
@@ -73,8 +79,10 @@ a re-booked slot cannot be un-taken — so confirm before acting.
    optimistically and apologise afterwards.
 
 3. **Confirm the details** before writing: court, date, start, end, and who
-   the booking is for. If the owner gave all of them, do not ask again — just
-   book and report what you booked.
+   the booking is for. If the owner gave all of them, do not ask again —
+   call `book_slot` (it mints a confirmation token), present the one-line
+   recap, and replay with the token on their yes. The platform
+   confirmation is the approval step; never replay it in the same turn.
 
 4. **The price is not yours to set.** It is computed from the pricing rule
    for that time of day. If the owner quotes a different number, book it and

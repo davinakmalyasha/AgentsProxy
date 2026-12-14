@@ -84,3 +84,43 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+func TestInvoicePDF_ForeignPenyewaAndClientGates(t *testing.T) {
+	h := setup(t)
+	leaseID, penyewaID := seedLeaseSQL(t, h, h.schemaA, tenantA, "2026-12-01", 1200000)
+	ctx := context.Background()
+	var invoiceID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, lease_id, user_id, room_label, period_start, period_end, due_date, total_idr, status)
+		 VALUES ($1,$2::uuid,$3::uuid,'Lt.1 · 101','2026-12-01'::date,'2026-12-31'::date,'2026-12-05'::date,1200000,'issued')
+		 RETURNING id::text`, testutil.Table(h.schemaA, "dblessing_invoices")),
+		tenantA, leaseID, penyewaID).Scan(&invoiceID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-tenant owner downloads fine.
+	code, _, raw := doReq(t, h.router, "GET", "/invoices/"+invoiceID+"/pdf", reqOpts{session: h.tokOwnerA})
+	if code != http.StatusOK || !strings.HasPrefix(raw, "%PDF") {
+		t.Fatalf("owner pdf code=%d body=%.40s", code, raw)
+	}
+
+	// Foreign penyewa (same tenant, other invoice) → 404 oracle-safe.
+	var otherID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, email, password_hash, role, full_name, is_active)
+		 VALUES ($1,'asing@a.test','x','penyewa','Orang Asing',true) RETURNING id::text`,
+		testutil.Table(h.schemaA, "dblessing_users")), tenantA).Scan(&otherID); err != nil {
+		t.Fatal(err)
+	}
+	testutil.SeedStaffSession(t, ctx, h.admin, h.schemaA, tenantA, "asing@a.test", "penyewa", "sess-inv-asing-"+invoiceID[:8])
+	code, _, _ = doReq(t, h.router, "GET", "/invoices/"+invoiceID+"/pdf", reqOpts{session: "sess-inv-asing-" + invoiceID[:8]})
+	if code != http.StatusNotFound {
+		t.Fatalf("foreign penyewa pdf code=%d want 404", code)
+	}
+
+	// Client (integration) token → 403 (session-only surface).
+	code, _, _ = doReq(t, h.router, "GET", "/invoices/"+invoiceID+"/pdf", reqOpts{client: "tok-dbinv-a"})
+	if code != http.StatusForbidden {
+		t.Fatalf("client pdf code=%d want 403", code)
+	}
+}

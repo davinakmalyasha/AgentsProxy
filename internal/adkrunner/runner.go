@@ -483,6 +483,13 @@ func New(cfg Config) (*Runner, error) {
 	var confirmer pendingConfirmer
 	if cfg.RDB != nil {
 		confirmer = &redisConfirmer{rdb: cfg.RDB}
+	} else {
+		// Fail-visible, not fail-open: in-process store keeps the
+		// two-step gate working on this instance (tokens die on
+		// restart / don't cross instances). Production always has
+		// Redis (boot fatals without it); this covers dev/test paths.
+		slog.Warn("adkrunner: no Redis configured — two-step confirmation using in-process store (single-instance only)")
+		confirmer = newMemoryConfirmer()
 	}
 	return &Runner{
 		cfg:        cfg,

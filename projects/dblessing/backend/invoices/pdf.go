@@ -232,9 +232,16 @@ func renderInvoicePDF(inv *invoiceResp, kosName, kosAddress, kosWhatsapp string)
 		idrDotsInvoice(inv.PaidIDR), idrDotsInvoice(inv.RemainingIDR)), "", 1, "L", false, 0, "")
 	pdf.Ln(10)
 	pdf.SetFont("Helvetica", "I", 9)
+	footerAction := "Bayar tepat nominal sisa tagihan, lalu kirimkan bukti transfer Anda melalui portal penghuni."
+	switch inv.PaymentStatus {
+	case "void":
+		footerAction = "Tagihan ini sudah dibatalkan — tidak perlu dibayar."
+	case "paid":
+		footerAction = "Tagihan ini sudah lunas — tidak ada sisa yang harus dibayar."
+	}
 	pdf.MultiCell(0, 5, sanitizeWinAnsiInvoice(fmt.Sprintf(
-		"Dokumen elektronik ini sah tanpa tanda tangan. ID tagihan: %s. Bayar tepat nominal sisa tagihan, lalu kirimkan bukti transfer Anda melalui portal penghuni.",
-		inv.ID)), "", "L", false)
+		"Dokumen elektronik ini sah tanpa tanda tangan. ID tagihan: %s. %s",
+		inv.ID, footerAction)), "", "L", false)
 
 	var buf bytes.Buffer
 	if err := pdf.Output(&buf); err != nil {
