@@ -74,7 +74,7 @@ func requireRead(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
 		return nil
 	}
 	switch idn.Role {
-	case clientctx.RoleOwner, clientctx.RoleStaff, clientctx.RoleClient:
+	case clientctx.RoleOwner, clientctx.RoleStaff:
 		return idn
 	default:
 		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
@@ -229,7 +229,7 @@ func validateTypeFields(name string, price *int64, capacity *int, status string)
 }
 
 func (h *handler) createType(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
@@ -356,7 +356,7 @@ type patchTypeReq struct {
 }
 
 func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
@@ -492,7 +492,7 @@ func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) deleteType(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
@@ -847,6 +847,24 @@ func (h *handler) patchUnit(w http.ResponseWriter, r *http.Request) {
 		if req.RoomNumber != nil && (strings.TrimSpace(*req.RoomNumber) == "" || len(*req.RoomNumber) > 32) {
 			return errValidation("room_number invalid")
 		}
+		// Identity fields (type/floor/number) cannot change while a
+		// lease is active: they feed invoice labels and availability
+		// attribution for the running tenancy.
+		identityChanged := (req.RoomTypeID != nil && strings.TrimSpace(*req.RoomTypeID) != before.RoomTypeID) ||
+			(req.Floor != nil && *req.Floor != before.Floor) ||
+			(req.RoomNumber != nil && strings.TrimSpace(*req.RoomNumber) != before.RoomNumber)
+		if identityChanged {
+			var occupied bool
+			if err := tx.QueryRow(r.Context(), `
+				SELECT EXISTS(SELECT 1 FROM dblessing_leases
+				 WHERE tenant_id = $1 AND room_id = $2::uuid AND status = 'active')`,
+				idn.TenantID(), id).Scan(&occupied); err != nil {
+				return err
+			}
+			if occupied {
+				return errValidation("kamar berpenghuni aktif — tipe/lantai/nomor tidak bisa diubah selama sewa aktif")
+			}
+		}
 		if req.RoomTypeID != nil {
 			if _, err := uuid.Parse(strings.TrimSpace(*req.RoomTypeID)); err != nil {
 				return errValidation("invalid room_type_id")
@@ -930,8 +948,22 @@ func (h *handler) patchUnit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) deleteUnit(w http.ResponseWriter, r *http.Request) {
-	idn := requireStaff(w, r)
+	// Owner + step-up, mirroring deleteType: removing a unit is a
+	// structural catalog change, not a daily staff operation.
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
+		return
+	}
+	deleteCode := ""
+	if r.ContentLength > 0 {
+		var body struct {
+			MFACode *string `json:"mfa_code"`
+		}
+		if dblshared.DecodeStrict(w, r, &body) && body.MFACode != nil {
+			deleteCode = *body.MFACode
+		}
+	}
+	if !dblshared.RequireStepUp(h.auth, w, r, idn, deleteCode) {
 		return
 	}
 	id := chi.URLParam(r, "id")

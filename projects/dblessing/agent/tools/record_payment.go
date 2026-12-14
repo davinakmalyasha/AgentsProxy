@@ -114,10 +114,10 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 				var payID string
 				if err := tx.QueryRow(ctx, `
 					INSERT INTO dblessing_payments
-					  (tenant_id, invoice_id, amount_idr, method, status, recorded_by, confirmed_by, confirmed_at, idempotency_key, reference, note)
-					VALUES ($1,$2::uuid,$3,$4,'confirmed','agent:record_rent_payment','agent:record_rent_payment',$5,$6,$7,$8)
+					  (tenant_id, invoice_id, amount_idr, method, status, recorded_by, confirmed_by, confirmed_at, idempotency_key, reference, note, paid_after_idr)
+					VALUES ($1,$2::uuid,$3,$4,'confirmed','agent:record_rent_payment','agent:record_rent_payment',$5,$6,$7,$8,$9)
 					RETURNING id::text`,
-					tenantID, p.InvoiceID, p.AmountIDR, method, now, key, strings.TrimSpace(p.Reference), strings.TrimSpace(p.Note)).Scan(&payID); err != nil {
+					tenantID, p.InvoiceID, p.AmountIDR, method, now, key, strings.TrimSpace(p.Reference), strings.TrimSpace(p.Note), paid+p.AmountIDR).Scan(&payID); err != nil {
 					var pgErr *pgconn.PgError
 					if errorsAs23505(pgErr, err) {
 						return errStr("kunci idempotency sudah dipakai pembayaran lain — catat dengan kunci baru")

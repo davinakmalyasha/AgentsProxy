@@ -66,7 +66,7 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 		if req.AmountIDR > total-paid {
 			return errExceedsRemaining
 		}
-		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "confirmed", nil, proofID)
+		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "confirmed", nil, proofID, paid)
 		if err != nil {
 			return err
 		}
@@ -153,7 +153,7 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
 		}
 		pid := proofID
 		payer := idn.UserID
-		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "pending", &payer, &pid)
+		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "pending", &payer, &pid, 0)
 		if err != nil {
 			return err
 		}
@@ -224,8 +224,9 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE dblessing_payments
-			   SET status = 'confirmed', confirmed_by = $3, confirmed_at = now(), updated_at = now()
-			 WHERE id = $1::uuid AND tenant_id = $2`, id, idn.TenantID(), idn.UserID); err != nil {
+			   SET status = 'confirmed', confirmed_by = $3, confirmed_at = now(), updated_at = now(),
+			       paid_after_idr = $4
+			 WHERE id = $1::uuid AND tenant_id = $2`, id, idn.TenantID(), idn.UserID, paid+amount); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(r.Context(), `
@@ -309,7 +310,7 @@ type voidReq struct {
 // voidPayment reverses a CONFIRMED payment (owner + step-up). The
 // invoice paid total decrements in the same transaction.
 func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
@@ -319,6 +320,11 @@ func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
 		if !dblshared.DecodeStrict(w, r, &req) {
 			return
 		}
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		records.WriteJSONError(w, http.StatusBadRequest, "reason required for void")
+		return
 	}
 	code := ""
 	if req.MFACode != nil {
@@ -373,7 +379,7 @@ func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = after
-		return dblshared.WriteAudit(r, tx, idn, "payment.void", "payment", id, before, after)
+		return dblshared.WriteAudit(r, tx, idn, "payment.void", "payment", id, before, map[string]any{"payment": after, "reason": reason})
 	})
 	if err != nil {
 		writePaymentErr(w, err)

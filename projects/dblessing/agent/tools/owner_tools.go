@@ -118,7 +118,7 @@ func generateMonthlyInvoicesTool(pool *pgxpool.Pool) agentstools.Tool {
 						overlapEnd = *lr.end
 					}
 					days := int(overlapEnd.Sub(overlapStart).Hours()/24) + 1
-					if days <= 0 {
+					if days <= 0 || lr.rent <= 0 {
 						skipped++
 						continue
 					}
@@ -224,8 +224,9 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				if _, err := tx.Exec(ctx, `
 					UPDATE dblessing_payments
-					   SET status = 'confirmed', confirmed_by = 'agent:confirm_payment_claim', confirmed_at = now(), updated_at = now()
-					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID); err != nil {
+					   SET status = 'confirmed', confirmed_by = 'agent:confirm_payment_claim', confirmed_at = now(), updated_at = now(),
+					       paid_after_idr = $3
+					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID, paid+amount); err != nil {
 					return err
 				}
 				if _, err := tx.Exec(ctx, `

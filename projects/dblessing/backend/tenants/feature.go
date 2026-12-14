@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
+	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
@@ -45,7 +46,7 @@ func Register() {
 }
 
 func routes(r chi.Router, deps features.BuilderDeps) {
-	h := &handler{pool: deps.Pool}
+	h := &handler{pool: deps.Pool, auth: deps.Auth}
 	r.Post("/leases", h.createLease)
 	r.Get("/leases", h.listLeases)
 	r.Get("/leases/{id}", records.WithValidID(h.getLease))
@@ -58,6 +59,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 
 type handler struct {
 	pool *pgxpool.Pool
+	auth *authapi.Auth
 }
 
 func parseLimitOffset(w http.ResponseWriter, r *http.Request) (int, int, bool) {
@@ -124,12 +126,13 @@ func scanLease(row interface{ Scan(dest ...any) error }) (leaseResp, error) {
 }
 
 type createLeaseReq struct {
-	UserID         string `json:"user_id"`
-	RoomID         string `json:"room_id"`
-	StartDate      string `json:"start_date"`
-	EndDate        string `json:"end_date"`
-	MonthlyRentIDR *int64 `json:"monthly_rent_idr"`
-	DepositIDR     *int64 `json:"deposit_idr"`
+	UserID         string  `json:"user_id"`
+	RoomID         string  `json:"room_id"`
+	StartDate      string  `json:"start_date"`
+	EndDate        string  `json:"end_date"`
+	MonthlyRentIDR *int64  `json:"monthly_rent_idr"`
+	DepositIDR     *int64  `json:"deposit_idr"`
+	MFACode        *string `json:"mfa_code"`
 }
 
 func (h *handler) createLease(w http.ResponseWriter, r *http.Request) {
@@ -171,6 +174,17 @@ func (h *handler) createLease(w http.ResponseWriter, r *http.Request) {
 	if req.DepositIDR != nil && *req.DepositIDR < 0 {
 		records.WriteJSONError(w, http.StatusBadRequest, "deposit_idr must be >= 0")
 		return
+	}
+	// Lease creation commits rent+deposit money terms: step-up
+	// (recent session, MFA code when enrolled), mirroring voids.
+	{
+		code := ""
+		if req.MFACode != nil {
+			code = *req.MFACode
+		}
+		if !dblshared.RequireStepUp(h.auth, w, r, idn, code) {
+			return
+		}
 	}
 
 	var out leaseResp
@@ -408,7 +422,7 @@ func (h *handler) getLease(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
-	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != clientctx.RoleClient && idn.Role != "penyewa" {
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != "penyewa" {
 		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
@@ -420,6 +434,7 @@ type patchLeaseReq struct {
 	EndDate          *string `json:"end_date"`
 	EndReason        *string `json:"end_reason"`
 	DepositRefundIDR *int64  `json:"deposit_refund_idr"`
+	MFACode          *string `json:"mfa_code"`
 }
 
 func (h *handler) patchLease(w http.ResponseWriter, r *http.Request) {
@@ -443,6 +458,18 @@ func (h *handler) patchLease(w http.ResponseWriter, r *http.Request) {
 	if req.EndDate != nil && strings.TrimSpace(*req.EndDate) != "" {
 		if _, err := time.Parse("2006-01-02", strings.TrimSpace(*req.EndDate)); err != nil {
 			records.WriteJSONError(w, http.StatusBadRequest, "end_date must be YYYY-MM-DD")
+			return
+		}
+	}
+	// Closing a lease (and any deposit refund) is a money-closing
+	// mutation: step-up, mirroring payment void.
+	closingReq := req.Status != nil && (*req.Status == "ended" || *req.Status == "terminated")
+	if closingReq || (req.DepositRefundIDR != nil && *req.DepositRefundIDR > 0) {
+		code := ""
+		if req.MFACode != nil {
+			code = *req.MFACode
+		}
+		if !dblshared.RequireStepUp(h.auth, w, r, idn, code) {
 			return
 		}
 	}
@@ -474,7 +501,19 @@ func (h *handler) patchLease(w http.ResponseWriter, r *http.Request) {
 			add("status", *req.Status)
 		}
 		if req.EndDate != nil {
-			add("end_date", strings.TrimSpace(*req.EndDate))
+			trimmed := strings.TrimSpace(*req.EndDate)
+			if trimmed == "" {
+				// Explicit empty clears the end date (NULL) instead
+				// of sending "" to a date cast (was a 500).
+				add("end_date", nil)
+			} else {
+				endParsed, _ := time.Parse("2006-01-02", trimmed)
+				startParsed, _ := time.Parse("2006-01-02", before.StartDate)
+				if endParsed.Before(startParsed) {
+					return errValidation("end_date tidak boleh sebelum tanggal mulai sewa")
+				}
+				add("end_date", trimmed)
+			}
 		}
 		if req.EndReason != nil {
 			add("end_reason", strings.TrimSpace(*req.EndReason))
@@ -496,6 +535,25 @@ func (h *handler) patchLease(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			if req.DepositRefundIDR != nil && *req.DepositRefundIDR > 0 {
+				// Refund is capped at the computed deposit balance
+				// (collected - applied - refunded - forfeited):
+				// books cannot refund money never collected.
+				var balance int64
+				if err := tx.QueryRow(r.Context(), `
+					SELECT COALESCE(SUM(CASE kind
+						WHEN 'collected' THEN amount_idr
+						WHEN 'applied' THEN -amount_idr
+						WHEN 'refunded' THEN -amount_idr
+						WHEN 'forfeited' THEN -amount_idr
+						ELSE 0 END), 0)
+					  FROM dblessing_deposit_movements
+					 WHERE tenant_id = $1 AND lease_id = $2::uuid`,
+					idn.TenantID(), before.ID).Scan(&balance); err != nil {
+					return err
+				}
+				if *req.DepositRefundIDR > balance {
+					return errValidation("deposit_refund_idr melebihi saldo deposit")
+				}
 				if _, err := tx.Exec(r.Context(), `
 					INSERT INTO dblessing_deposit_movements
 					  (tenant_id, lease_id, user_id, kind, amount_idr, note, recorded_by)

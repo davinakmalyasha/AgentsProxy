@@ -136,7 +136,7 @@ type createReq struct {
 
 // create makes a penyewa account. Owner session + step-up only.
 func (h *handler) create(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}

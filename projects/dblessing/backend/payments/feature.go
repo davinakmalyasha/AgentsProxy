@@ -252,6 +252,44 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invoiceID := strings.TrimSpace(r.FormValue("invoice_id"))
+	// Ownership is validated BEFORE storage.Put: uploading against a
+	// foreign/nonexistent invoice must not orphan objects in the
+	// private bucket. (The insert TX below re-checks under lock.)
+	var ownerUserID, leaseID *string
+	if invoiceID != "" {
+		if _, err := uuid.Parse(invoiceID); err != nil {
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid invoice_id")
+			return
+		}
+		var invUser, invLease string
+		found := false
+		err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), `
+			SELECT user_id::text, lease_id::text FROM dblessing_invoices
+			 WHERE id = $1::uuid AND tenant_id = $2`,
+			[]any{invoiceID, idn.TenantID()},
+			func(rows pgx.Rows) error {
+				if !rows.Next() {
+					return rows.Err()
+				}
+				found = true
+				return rows.Scan(&invUser, &invLease)
+			})
+		if err != nil {
+			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			return
+		}
+		if !found {
+			records.WriteJSONError(w, http.StatusNotFound, "invoice not found")
+			return
+		}
+		if idn.Role == dblauth.RolePenyewa && invUser != idn.UserID {
+			records.WriteJSONError(w, http.StatusNotFound, "invoice not found")
+			return
+		}
+		ownerUserID, leaseID = &invUser, &invLease
+	} else if idn.Role == dblauth.RolePenyewa {
+		ownerUserID = &idn.UserID
+	}
 	filename := "proof" + ext
 	if header != nil && header.Filename != "" {
 		base := header.Filename
@@ -276,28 +314,6 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 	}
 	var out documentResp
 	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		var ownerUserID, leaseID *string
-		if invoiceID != "" {
-			if _, err := uuid.Parse(invoiceID); err != nil {
-				return errValidation("invalid invoice_id")
-			}
-			var invUser, invLease string
-			err := tx.QueryRow(r.Context(), `
-				SELECT user_id::text, lease_id::text FROM dblessing_invoices
-				 WHERE id = $1::uuid AND tenant_id = $2`, invoiceID, idn.TenantID()).Scan(&invUser, &invLease)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return errInvoiceNotFound
-			}
-			if err != nil {
-				return err
-			}
-			if idn.Role == dblauth.RolePenyewa && invUser != idn.UserID {
-				return errInvoiceNotFound
-			}
-			ownerUserID, leaseID = &invUser, &invLease
-		} else if idn.Role == dblauth.RolePenyewa {
-			ownerUserID = &idn.UserID
-		}
 		var createdAt time.Time
 		if err := tx.QueryRow(r.Context(), `
 			INSERT INTO dblessing_documents
@@ -452,7 +468,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if idn == nil {
 		return
 	}
-	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != clientctx.RoleClient && idn.Role != dblauth.RolePenyewa {
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
 		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
@@ -579,7 +595,10 @@ func validateRecordReq(req *recordReq) string {
 
 // insertPaymentWithIdempotency inserts a payment and returns
 // (payment, deduped, err). Caller holds the invoice row lock.
-func insertPayment(tx pgx.Tx, r *http.Request, idn *clientctx.Identity, tenantID string, req *recordReq, status string, payerID *string, proofID *string) (paymentResp, bool, error) {
+// paidBefore is the invoice paid total under the caller's row lock
+// (0 for pending claims); confirmed inserts snapshot
+// paid_after_idr = paidBefore + amount for receipt immutability.
+func insertPayment(tx pgx.Tx, r *http.Request, idn *clientctx.Identity, tenantID string, req *recordReq, status string, payerID *string, proofID *string, paidBefore int64) (paymentResp, bool, error) {
 	key := strings.TrimSpace(req.IdempotencyKey)
 	if key != "" {
 		existing, err := scanPayment(tx.QueryRow(r.Context(), `
@@ -599,21 +618,24 @@ func insertPayment(tx pgx.Tx, r *http.Request, idn *clientctx.Identity, tenantID
 	}
 	var confirmedAt *time.Time
 	confirmedBy := "" // column is NOT NULL DEFAULT ''; '' = undecided
+	var paidAfter *int64
 	if status == "confirmed" {
 		now := time.Now().UTC()
 		confirmedAt = &now
 		confirmedBy = idn.UserID
+		v := paidBefore + req.AmountIDR
+		paidAfter = &v
 	}
 	var newID string
 	err := tx.QueryRow(r.Context(), `
 		INSERT INTO dblessing_payments
 		  (tenant_id, invoice_id, payer_user_id, amount_idr, method, status,
-		   proof_document_id, reference, note, recorded_by, confirmed_by, confirmed_at, idempotency_key)
-		VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		   proof_document_id, reference, note, recorded_by, confirmed_by, confirmed_at, idempotency_key, paid_after_idr)
+		VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		RETURNING id::text`,
 		tenantID, req.InvoiceID, payerID, req.AmountIDR, req.Method, status,
 		proofID, strings.TrimSpace(req.Reference), strings.TrimSpace(req.Note),
-		idn.UserID, confirmedBy, confirmedAt, keyOrNil(key),
+		idn.UserID, confirmedBy, confirmedAt, keyOrNil(key), paidAfter,
 	).Scan(&newID)
 	if err != nil {
 		var pgErr *pgconn.PgError

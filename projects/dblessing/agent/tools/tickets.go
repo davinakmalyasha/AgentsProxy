@@ -120,7 +120,7 @@ func getTicketTool(pool *pgxpool.Pool) agentstools.Tool {
 					  FROM dblessing_ticket_replies r
 					  JOIN dblessing_tickets t ON t.id = r.ticket_id AND t.tenant_id = r.tenant_id
 					 WHERE r.ticket_id = $1::uuid AND t.tenant_id = $2 AND NOT r.is_internal
-					 ORDER BY r.created_at ASC`, p.TicketID, tenantID)
+					 ORDER BY r.created_at ASC LIMIT 500`, p.TicketID, tenantID)
 				if err != nil {
 					return err
 				}

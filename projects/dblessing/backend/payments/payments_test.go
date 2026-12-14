@@ -229,8 +229,14 @@ func TestPayments_DeclineVoidAndGuards(t *testing.T) {
 	if code != http.StatusOK || pay["status"] != "declined" || pay["declined_reason"] != "bukti tidak terbaca" {
 		t.Fatalf("decline code=%d body=%s", code, raw)
 	}
+	// Void without a reason is refused (reason is persisted in audit).
+	code, _, _ = doReq(t, h.router, "POST", "/payments/"+payID+"/void", reqOpts{session: h.tokOwnerA})
+	if code != http.StatusBadRequest {
+		t.Fatalf("void-no-reason code=%d want 400", code)
+	}
 	// Void the confirmed cash payment (owner) -> paid decrements.
-	code, pay, raw = doReq(t, h.router, "POST", "/payments/"+payID+"/void", reqOpts{session: h.tokOwnerA})
+	code, pay, raw = doReq(t, h.router, "POST", "/payments/"+payID+"/void", reqOpts{session: h.tokOwnerA,
+		body: `{"reason":"salah catat — dibatalkan owner"}`})
 	if code != http.StatusOK || pay["status"] != "voided" {
 		t.Fatalf("void code=%d body=%s", code, raw)
 	}

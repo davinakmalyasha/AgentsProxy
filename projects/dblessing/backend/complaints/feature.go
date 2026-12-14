@@ -368,7 +368,7 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 			  FROM dblessing_ticket_replies
 			 WHERE tenant_id = $1 AND ticket_id = $2::uuid
 			   AND ($3 OR NOT is_internal)
-			 ORDER BY created_at, id`,
+			 ORDER BY created_at, id LIMIT 500`,
 			idn.TenantID(), id, isStaff(idn))
 		if err != nil {
 			return err

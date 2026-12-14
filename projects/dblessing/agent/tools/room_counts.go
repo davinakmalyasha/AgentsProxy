@@ -30,7 +30,7 @@ func getRoomCountsTool(pool *pgxpool.Pool) agentstools.Tool {
 			"cleaning/reserved). Gunakan untuk pertanyaan okupansi dan ketersediaan; " +
 			"jangan jawab dari ingatan.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{"floor":{"type":"integer","minimum":1,"description":"Filter satu lantai (opsional)"}}}`),
-		Roles:      map[string]bool{"pegawai": true, "client": true, "anon": false, "penyewa": false},
+		Roles:      map[string]bool{"pegawai": true, "client": false, "anon": false, "penyewa": false},
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
 			var p struct {
 				Floor *int `json:"floor"`

@@ -258,7 +258,7 @@ func TestRooms_TypesLifecycle(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("delete type code=%d body=%s", code, raw)
 	}
-	code, m, _ = doReq(t, h.router, "GET", "/rooms/types", reqOpts{client: "tok-dbroom-a"})
+	code, m, _ = doReq(t, h.router, "GET", "/rooms/types", reqOpts{session: h.tokStaffA})
 	if code != http.StatusOK || m["total"] != float64(1) {
 		t.Fatalf("list after delete code=%d total=%v want 1", code, m["total"])
 	}
@@ -312,9 +312,14 @@ func TestRooms_UnitsLifecycle(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("back to vacant code=%d", code)
 	}
-	code, _, raw = doReq(t, h.router, "DELETE", "/rooms/units/"+unitID, reqOpts{session: h.tokStaffA})
+	// Delete unit is owner+step-up now: pegawai denied, owner ok.
+	code, _, _ = doReq(t, h.router, "DELETE", "/rooms/units/"+unitID, reqOpts{session: h.tokStaffA})
+	if code != http.StatusForbidden {
+		t.Fatalf("pegawai delete unit code=%d want 403", code)
+	}
+	code, _, raw = doReq(t, h.router, "DELETE", "/rooms/units/"+unitID, reqOpts{session: h.tokOwnerA})
 	if code != http.StatusOK {
-		t.Fatalf("delete unit code=%d body=%s", code, raw)
+		t.Fatalf("owner delete unit code=%d body=%s", code, raw)
 	}
 	code, _, raw = doReq(t, h.router, "POST", "/rooms/units", reqOpts{session: h.tokStaffA,
 		body: fmt.Sprintf(`{"room_type_id":%q,"floor":1,"room_number":"101"}`, typeID)})
@@ -322,7 +327,7 @@ func TestRooms_UnitsLifecycle(t *testing.T) {
 		t.Fatalf("reuse number code=%d body=%s want 201", code, raw)
 	}
 	// Isolation: B sees no units.
-	code, m, _ = doReq(t, h.router, "GET", "/rooms/units", reqOpts{client: "tok-dbroom-b"})
+	code, m, _ = doReq(t, h.router, "GET", "/rooms/units", reqOpts{session: h.tokOwnerB})
 	if code != http.StatusOK || m["total"] != float64(0) {
 		t.Fatalf("B units code=%d total=%v want 0", code, m["total"])
 	}

@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -139,7 +140,7 @@ type runReq struct {
 }
 
 func (h *handler) run(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
@@ -206,6 +207,11 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 	var globalEmailEnabled bool
 
 	err := records.WithTenantTx(ctx, h.pool, tenantID, func(tx pgx.Tx) error {
+		// Deadlock retry re-runs this closure: reset accumulators so
+		// counters/pending/push jobs never double-count or duplicate.
+		summary = runSummary{}
+		pending = nil
+		pushJobs = nil
 		var sName, sQRIS, sBank, sWA string
 		// Absent settings row = schema defaults (reminders enabled),
 		// not disabled. Only an explicit false row turns email off.
@@ -230,6 +236,7 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 			  FROM dblessing_invoices i
 			  JOIN dblessing_users u ON u.id = i.user_id AND u.tenant_id = i.tenant_id
 			 WHERE i.tenant_id = $1 AND i.status = 'issued' AND i.paid_idr < i.total_idr
+			   AND i.due_date >= (now() AT TIME ZONE 'Asia/Jakarta')::date - 30
 			 ORDER BY i.due_date, i.id`, tenantID)
 		if err != nil {
 			return err
@@ -396,8 +403,25 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 	}
 
 	// Phase B: emails (outside any TX; ledger updates per result).
-	for _, pe := range pending {
-		summary2 := h.deliverEmail(ctx, tenantID, pe.ledgerID, pe.inv, pe.stage, pe.attempts, kosName, qrisURL, bankText, waNumber, globalEmailEnabled)
+	// Bounded concurrency (6): sends are independent ledger rows, so
+	// parallel delivery is safe and keeps a mass due-date morning
+	// inside the scheduled 120s budget.
+	results := make([]string, len(pending))
+	{
+		sem := make(chan struct{}, 6)
+		var wg sync.WaitGroup
+		for i, pe := range pending {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int, pe pendingEmail) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				results[i] = h.deliverEmail(ctx, tenantID, pe.ledgerID, pe.inv, pe.stage, pe.attempts, kosName, qrisURL, bankText, waNumber, globalEmailEnabled)
+			}(i, pe)
+		}
+		wg.Wait()
+	}
+	for _, summary2 := range results {
 		switch summary2 {
 		case "sent":
 			summary.Sent++

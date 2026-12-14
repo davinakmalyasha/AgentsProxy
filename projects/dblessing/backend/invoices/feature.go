@@ -123,7 +123,7 @@ func (h *handler) requireRead(w http.ResponseWriter, r *http.Request) *clientctx
 		return nil
 	}
 	switch idn.Role {
-	case clientctx.RoleOwner, clientctx.RoleStaff, clientctx.RoleClient, "penyewa":
+	case clientctx.RoleOwner, clientctx.RoleStaff, "penyewa":
 		return idn
 	default:
 		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
@@ -141,7 +141,7 @@ type generateReq struct {
 // generate creates one invoice per overlapping active lease for the
 // period. Owner session + step-up: bulk money creation.
 func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
@@ -231,7 +231,10 @@ func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
 				overlapEnd = lr.end
 			}
 			days := int(overlapEnd.Sub(overlapStart).Hours()/24) + 1
-			if days <= 0 {
+			if days <= 0 || lr.rent <= 0 {
+				// Rp0-rent leases would insert a 0-amount rent item
+				// and trip the amount<>'0 CHECK, aborting the whole
+				// batch — skip them explicitly instead.
 				skipped++
 				continue
 			}
@@ -455,7 +458,7 @@ type patchReq struct {
 // move its due date. Paid invoices cannot be voided here — payment
 // corrections go through payments void.
 func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}

@@ -63,6 +63,21 @@ func RequireStaffSession(w http.ResponseWriter, r *http.Request) *clientctx.Iden
 	return idn
 }
 
+// RequireStaffOwner admits a real owner SESSION (flag-gated via
+// RequireIdentity). Twin of records.RequireStaffOwner for dblessing
+// surfaces so forced-rotation applies there too.
+func RequireStaffOwner(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
+	idn := RequireIdentity(w, r)
+	if idn == nil {
+		return nil
+	}
+	if !idn.IsStaffOwner() {
+		records.WriteJSONError(w, http.StatusForbidden, "owner session required")
+		return nil
+	}
+	return idn
+}
+
 // RequireStepUp proves recent authentication for a sensitive
 // mutation: the session must stem from a password/MFA authentication
 // inside the platform recent-auth window, and — when the caller has

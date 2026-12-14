@@ -203,7 +203,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if idn == nil {
 		return
 	}
-	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != clientctx.RoleClient && idn.Role != dblauth.RolePenyewa {
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
 		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}

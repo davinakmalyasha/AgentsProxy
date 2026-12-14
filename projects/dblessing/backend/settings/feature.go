@@ -177,7 +177,8 @@ func (p *patchReq) paymentFieldsPresent() bool {
 	return p.QRISImageURL != nil || p.BankInstructions != nil ||
 		p.WhatsApp != nil || p.Email != nil ||
 		p.LateFeeEnabled != nil || p.LateFeeGraceDays != nil ||
-		p.LateFeeAmountIDR != nil || p.LateFeePercent != nil
+		p.LateFeeAmountIDR != nil || p.LateFeePercent != nil ||
+		p.ReminderEmailEnabled != nil
 }
 
 // validatePatch checks values before any DB work. Returns a client
