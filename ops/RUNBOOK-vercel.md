@@ -58,6 +58,7 @@ Set in the dashboard, never in git.
 | `ADMIN_API_KEY` | 64 hex chars | |
 | `MFA_ENCRYPTION_KEY` / `REQUIRE_OWNER_MFA` | base64 32-byte key / false initially | Deploy the key, let owners enroll, then enforce. Losing the key requires re-enrollment. |
 | `REPORT_WORKER_TOKEN` | 64 hex chars | Enables the deferred report worker endpoint (`POST /v1/internal/report-jobs/build`, migration 064). Must match the Supabase Vault secret `report_worker_token` used by the `report-jobs-tick` cron. Empty disables the endpoint (503). |
+| `SCHEDULED_WORKER_TOKEN` | 64 hex chars, distinct from `REPORT_WORKER_TOKEN` | Enables token-guarded scheduled jobs (`POST /v1/internal/scheduled/{slug}/{name}`; currently dblessing reminders via `ops/schedule-dblessing-reminders.sql`). Must match Vault secret `scheduled_worker_token`. Empty disables the surface (503). |
 | `SENTRY_DSN` | optional | Empty disables Sentry entirely |
 
 ## Deploy

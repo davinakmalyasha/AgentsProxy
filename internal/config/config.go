@@ -61,10 +61,16 @@ type Config struct {
 	RequireOwnerMFA bool
 	// ReportWorkerToken authenticates the pg_cron report worker
 	// (migration 064). Empty disables the internal build endpoint.
-	ReportWorkerToken  string
-	MaxTokensPerReq    int
-	RateLimitPerMinute int
-	AllowOrigins       []string
+	ReportWorkerToken string
+	// ScheduledWorkerToken authenticates pg_cron scheduled-job ticks
+	// (POST /v1/internal/scheduled/{slug}/{name}). Empty disables the
+	// scheduled surface entirely (503). Must differ from every other
+	// secret (enforced at boot) — a leaked report token must not gain
+	// scheduled-job reach.
+	ScheduledWorkerToken string
+	MaxTokensPerReq      int
+	RateLimitPerMinute   int
+	AllowOrigins         []string
 	// TrustedProxyCIDRs gates X-Forwarded-For/X-Real-IP trust. Moved
 	// here from a direct os.Getenv in clientip.go so the value is
 	// validated once, visible in cfg.String, and impossible to miss
@@ -248,6 +254,7 @@ func Load() (*Config, error) {
 		AdminAPIKey:             os.Getenv("ADMIN_API_KEY"),
 		MFAEncryptionKey:        strings.TrimSpace(os.Getenv("MFA_ENCRYPTION_KEY")),
 		ReportWorkerToken:       os.Getenv("REPORT_WORKER_TOKEN"),
+		ScheduledWorkerToken:    os.Getenv("SCHEDULED_WORKER_TOKEN"),
 		AllowOrigins:            splitCSV(getenv("ALLOW_ORIGINS", "*")),
 		TrustedProxyCIDRs:       splitCSV(getenv("TRUSTED_PROXY_CIDRS", "")),
 		TrustedProxyMode:        strings.ToLower(strings.TrimSpace(os.Getenv("TRUSTED_PROXY_MODE"))),
@@ -991,10 +998,10 @@ func splitCSV(s string) []string {
 // String redacts secrets for safe logging.
 func (c *Config) String() string {
 	return fmt.Sprintf(
-		"Config{port=%s env=%s db=%s platform=%s agency=%s auth=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm mcp_email_daily_cap=%d origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s public_api=%s dfd_revalidate_url=%s dfd_revalidate_token=%t turnstile=%t}",
+		"Config{port=%s env=%s db=%s platform=%s agency=%s auth=%s db_admin=%s redis=%s llm_base=%s llm_model=%s admin_key=%s mfa_key=%t require_owner_mfa=%t report_worker_key=%s scheduled_worker_key=%s max_tokens=%d rate_limit=%d login_rate=%d login_lockout=%d/%dm mcp_email_daily_cap=%d origins=%v proxies=%v mode=%s sentry=%s sentry_env=%s sentry_release=%s traces=%.2f pool_min=%d pool_max=%d simple_proto=%t reports=%s/%s max_report_bytes=%d vapid=%t BACKGROUND_TICKERS=%t RUN_MIGRATIONS=%t ALLOW_REMOTE_DB=%t ALLOW_INSECURE_DB=%t agency=%t frontend=%s public_api=%s dfd_revalidate_url=%s dfd_revalidate_token=%t turnstile=%t}",
 		c.Port, c.Env, redactDSN(c.DatabaseURL), redactDSN(c.PlatformDatabaseURL), redactDSN(c.AgencyDatabaseURL), redactDSN(c.AuthDatabaseURL), redactDSN(c.DatabaseAdminURL), redactDSN(c.RedisURL), redactDSN(c.LLMBaseURL), c.LLMModel,
 		redact(c.AdminAPIKey), c.MFAEncryptionKey != "", c.RequireOwnerMFA,
-		redact(c.ReportWorkerToken), c.MaxTokensPerReq, c.RateLimitPerMinute,
+		redact(c.ReportWorkerToken), redact(c.ScheduledWorkerToken), c.MaxTokensPerReq, c.RateLimitPerMinute,
 		c.LoginRateLimitPerMinute, c.LoginLockoutFailures, c.LoginLockoutMinutes, c.MCPEmailDailyCap, c.AllowOrigins, c.TrustedProxyCIDRs, c.TrustedProxyMode,
 		redactDSN(c.SentryDSN), c.SentryEnv, c.SentryRelease, c.TracesSampleRate,
 		c.DBPoolMin, c.DBPoolMax, c.DBSimpleProtocol, reportBackend(c), c.ReportBucket, c.ReportMaxBytes, c.VAPIDPrivateKey != "", c.BackgroundTickers, c.RunMigrations,
