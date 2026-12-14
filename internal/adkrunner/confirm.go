@@ -47,11 +47,33 @@ func (c *redisConfirmer) Store(ctx context.Context, key, value string) error {
 	return c.rdb.Set(ctx, key, value, pendingConfirmTTL).Err()
 }
 
+// takeIfMatchScript atomically: read key; if missing → {0,0}; if the
+// stored value equals ARGV[1] → DEL and {1,1}; else {0,1} (entry
+// survives for a corrected retry). Single-use even under concurrent
+// same-user turns (two tabs racing one token).
+var takeIfMatchScript = redis.NewScript(`
+local v = redis.call('GET', KEYS[1])
+if v == false then return {0, 0} end
+if v == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  return {1, 1}
+end
+return {0, 1}
+`)
+
 func (c *redisConfirmer) TakeIfMatch(ctx context.Context, key string, match func(stored string) bool) (bool, bool, error) {
-	// GET-then-conditional-DEL: the window is per-user single-flight
-	// in practice (one staff session, sequential turns); a racing
-	// double-redeem would need two concurrent turns from the same
-	// user, which the chat turn semaphore already serialises.
+	// The confirmer stores "hash|turn"; matching needs the stored
+	// value, so fetch it via the script's compare by first reading
+	// through a GET-less path is impossible — instead the script
+	// receives the expected value computed by the caller through
+	// matchTransform. We implement match by evaluating it against a
+	// candidate fetched inside the script via a Lua-side callback is
+	// not available; go-redis scripts cannot call Go. So: GET here,
+	// then run the atomic compare-and-delete script with the exact
+	// stored value as ARGV[1] when match(stored) is true. The race
+	// window between GET and EVAL is closed by the script itself:
+	// if another actor consumed/changed the key in between, the
+	// script's compare fails and nothing executes twice.
 	v, err := c.rdb.Get(ctx, key).Result()
 	if err == redis.Nil {
 		return false, false, nil
@@ -62,10 +84,16 @@ func (c *redisConfirmer) TakeIfMatch(ctx context.Context, key string, match func
 	if !match(v) {
 		return false, true, nil
 	}
-	if err := c.rdb.Del(ctx, key).Err(); err != nil {
+	res, err := takeIfMatchScript.Run(ctx, c.rdb, []string{key}, v).Int64Slice()
+	if err != nil {
 		return false, true, err
 	}
-	return true, true, nil
+	if len(res) == 2 && res[0] == 1 {
+		return true, true, nil
+	}
+	// Lost a race (entry changed between GET and EVAL): treat as
+	// found-but-not-matched so the caller refuses safely.
+	return false, true, nil
 }
 
 // memoryConfirmer is the in-process store for Redis-less boots and
@@ -87,6 +115,16 @@ func newMemoryConfirmer() *memoryConfirmer {
 func (c *memoryConfirmer) Store(_ context.Context, key, value string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Opportunistic sweep so minted-but-unredeemed tokens don't
+	// accumulate for process life (dev/single-instance store only).
+	if len(c.entries) > 256 {
+		now := time.Now()
+		for k, e := range c.entries {
+			if now.After(e.expires) {
+				delete(c.entries, k)
+			}
+		}
+	}
 	c.entries[key] = memoryEntry{value: value, expires: time.Now().Add(pendingConfirmTTL)}
 	return nil
 }
@@ -128,12 +166,34 @@ func invocationIDOf(ctx context.Context) string {
 // argsHashOf hashes tool name + normalised args (confirmation_token
 // removed). Map marshal sorts keys, so formatting differences in
 // the model's replay don't matter — value differences do.
+func dropNilValues(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if val == nil {
+				continue
+			}
+			out[k] = dropNilValues(val)
+		}
+		return out
+	case []any:
+		for i := range x {
+			x[i] = dropNilValues(x[i])
+		}
+		return x
+	default:
+		return v
+	}
+}
+
 func argsHashOf(toolName, norm string) string {
 	var m map[string]any
 	if err := json.Unmarshal([]byte(norm), &m); err != nil {
 		return ""
 	}
 	delete(m, "confirmation_token")
+	m = dropNilValues(m).(map[string]any)
 	b, err := json.Marshal(m)
 	if err != nil {
 		return ""
@@ -178,6 +238,12 @@ func checkConfirmation(
 		return false, "Error: argumen tidak dapat diverifikasi untuk konfirmasi. Panggil ulang alat ini."
 	}
 	curTurn := invocationIDOf(ctx)
+	if curTurn == "" {
+		// Without a turn identity the same-turn binding cannot be
+		// enforced — refuse rather than degrade to prompt-only.
+		// Production staff chat always carries an ADK invocation id.
+		return false, "Error: sesi percakapan tidak dikenali — konfirmasi tidak dapat dibuat. Mulai ulang percakapan lalu coba lagi."
+	}
 	token, _ := args["confirmation_token"].(string)
 	if token != "" {
 		if len(token) > 64 {

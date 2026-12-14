@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -152,5 +154,39 @@ func TestRedisConfirmer_Integration(t *testing.T) {
 	matched, found, err = c.TakeIfMatch(ctx, key, func(s string) bool { return true })
 	if err != nil || matched || found {
 		t.Fatalf("second take: matched=%v found=%v err=%v want false/false/nil", matched, found, err)
+	}
+}
+
+func TestCheckConfirmation_EmptyInvocationAndExpiry(t *testing.T) {
+	confirmer := newMemoryConfirmer()
+	args := map[string]any{"invoice_id": "inv-1", "amount_idr": float64(1500000)}
+
+	// No invocation id in ctx (non-ADK caller): fail closed under the
+	// required flag — minting must not degrade to same-turn replay.
+	noInvocation := agentstools.WithActor(context.Background(), "owner@a.test", "owner")
+	noInvocation = agentstools.WithConfirmationRequired(noInvocation, true)
+	if proceed, _ := checkConfirmation(noInvocation, confirmer, "dblessing", "record_rent_payment", args, normOf(t, args)); proceed {
+		t.Fatal("empty invocation proceeded under required flag")
+	}
+
+	// Expired entry: mint, force-expire it, redeem should fail as not found.
+	ctx1 := turnCtx("owner@a.test", "turn-1")
+	token := mint(t, confirmer, ctx1, "record_rent_payment", args)
+	confirmer.mu.Lock()
+	for k := range confirmer.entries {
+		e := confirmer.entries[k]
+		e.expires = time.Now().Add(-time.Minute)
+		confirmer.entries[k] = e
+	}
+	confirmer.mu.Unlock()
+	replay := withToken(map[string]any{"invoice_id": "inv-1", "amount_idr": float64(1500000)}, token)
+	if proceed, _ := checkConfirmation(turnCtx("owner@a.test", "turn-2"), confirmer, "dblessing", "record_rent_payment", replay, normOf(t, replay)); proceed {
+		t.Fatal("expired token redeemed")
+	}
+
+	// Over-long token string refused without lookup.
+	long := withToken(map[string]any{"invoice_id": "inv-1"}, strings.Repeat("a", 65))
+	if proceed, _ := checkConfirmation(turnCtx("owner@a.test", "turn-2"), confirmer, "dblessing", "record_rent_payment", long, normOf(t, long)); proceed {
+		t.Fatal("over-long token proceeded")
 	}
 }

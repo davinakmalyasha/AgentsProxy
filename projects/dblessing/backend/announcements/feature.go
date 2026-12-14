@@ -225,7 +225,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	where += " AND deleted_at IS NULL"
 	countArgs := append([]any{}, args...)
 	listSQL := "SELECT " + annCols + " FROM dblessing_announcements WHERE " + where +
-		" ORDER BY pinned DESC, published_at DESC LIMIT $" + strconv.Itoa(idx) +
+		" ORDER BY pinned DESC, published_at DESC, id DESC LIMIT $" + strconv.Itoa(idx) +
 		" OFFSET $" + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 

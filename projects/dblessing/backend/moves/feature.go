@@ -241,7 +241,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	countArgs := append([]any{}, args...)
 	listSQL := "SELECT " + moveCols + " " + moveJoin + " WHERE " + where +
-		" ORDER BY m.status = 'requested' DESC, m.created_at DESC LIMIT $" + strconv.Itoa(idx) +
+		" ORDER BY m.status = 'requested' DESC, m.created_at DESC, m.id DESC LIMIT $" + strconv.Itoa(idx) +
 		" OFFSET $" + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 
