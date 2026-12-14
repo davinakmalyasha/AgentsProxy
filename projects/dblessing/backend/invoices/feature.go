@@ -50,6 +50,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 	r.Get("/payment-instructions", h.paymentInstructions)
 	r.Get("/", h.list)
 	r.Get("/{id}", records.WithValidID(h.getOne))
+	r.Get("/{id}/pdf", records.WithValidID(h.invoicePDF))
 	r.Patch("/{id}", records.WithValidID(h.patch))
 }
 

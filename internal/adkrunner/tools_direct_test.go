@@ -38,7 +38,7 @@ func TestMutatingToolRunsWithoutApprovalGate(t *testing.T) {
 			return "done"
 		},
 	}
-	adapted, err := adaptTool(probe, "tenant-a")
+	adapted, err := adaptTool(probe, "tenant-a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

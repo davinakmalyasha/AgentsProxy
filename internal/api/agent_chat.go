@@ -371,7 +371,12 @@ func (h *AgentChat) Chat(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("agent chat: session recency lookup failed, mutating tools disabled", "err", serr)
 		}
 	}
-	reply, err := h.ADK.RunWithRole(agentstools.WithRecentSession(r.Context(), recent), u.ClientID, tenant, vertical, u.Email, role, msg)
+	turnCtx := agentstools.WithRecentSession(r.Context(), recent)
+	// Two-step confirmation for mutating tools on the staff chat:
+	// first call mints a pending-action token, execution needs the
+	// user's confirming turn replaying it (see adkrunner confirm.go).
+	turnCtx = agentstools.WithConfirmationRequired(turnCtx, true)
+	reply, err := h.ADK.RunWithRole(turnCtx, u.ClientID, tenant, vertical, u.Email, role, msg)
 	if err != nil {
 		if quarantineErr(w, tenant, err) {
 			return

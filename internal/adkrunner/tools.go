@@ -32,10 +32,30 @@ import (
 // and the per-role daily caps. There is no separate human-approval gate:
 // the dashboard chat is a staff-only surface and the person typing is the
 // person accountable for the instruction.
-func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
+func adaptTool(t agentstools.Tool, tenantID string, confirmer pendingConfirmer) (tool.Tool, error) {
 	params := t.Parameters
 	if len(params) == 0 {
 		params = json.RawMessage(`{"type":"object"}`)
+	}
+	if t.Mutating {
+		// Inject confirmation_token into the advertised schema (and
+		// the validation params below) so the model can replay it
+		// on the confirming turn. Tools ignore the extra field.
+		var raw map[string]any
+		if err := json.Unmarshal(params, &raw); err == nil {
+			props, _ := raw["properties"].(map[string]any)
+			if props == nil {
+				props = map[string]any{}
+				raw["properties"] = props
+			}
+			props["confirmation_token"] = map[string]any{
+				"type":        "string",
+				"description": "Token konfirmasi dari hasil panggilan alat sebelumnya. Isi HANYA setelah pengguna menyetujui tindakan ini pada giliran berikutnya; kosongkan pada panggilan pertama.",
+			}
+			if b, err := json.Marshal(raw); err == nil {
+				params = b
+			}
+		}
 	}
 	schema := &jsonschema.Schema{}
 	if err := json.Unmarshal(params, schema); err != nil {
@@ -59,10 +79,18 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 				return map[string]any{"result": "Error: could not encode arguments: " + err.Error()}, nil
 			}
 			norm := agentstools.NormaliseArguments(string(raw))
-			if verr := agentstools.ValidateArgs(t.Parameters, norm); verr != nil {
+			if verr := agentstools.ValidateArgs(params, norm); verr != nil {
 				slog.Warn("adkrunner: rejected tool arguments",
 					"tenant", tenantID, "tool", t.Name, "err", verr)
 				return map[string]any{"result": "Error: invalid arguments — " + verr.Error() + ". Call the tool again with corrected arguments."}, nil
+			}
+			// Two-step confirmation (staff chat): the first mutating
+			// call only mints a pending-action token; execution
+			// requires a later turn replaying the same args + token.
+			if t.Mutating && agentstools.ConfirmationRequiredFromContext(toolCtx) {
+				if proceed, result := checkConfirmation(toolCtx, confirmer, tenantID, t.Name, args, string(norm)); !proceed {
+					return map[string]any{"result": result}, nil
+				}
 			}
 			out := t.Run(toolCtx, tenantID, norm)
 			// Debug only, and guarded: Truncate allocates on every call,
