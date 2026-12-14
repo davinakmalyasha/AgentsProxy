@@ -61,6 +61,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 	h := &handler{pool: deps.Pool, auth: deps.Auth}
 	r.Post("/proofs", h.uploadProof)
 	r.Get("/proofs/{id}", records.WithValidID(h.downloadProof))
+	r.Get("/{id}/receipt", records.WithValidID(h.receipt))
 	r.Get("/", h.list)
 	r.Post("/staff", h.staffRecord)
 	r.Post("/claims", h.claim)
