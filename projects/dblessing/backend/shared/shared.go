@@ -8,6 +8,7 @@
 package shared
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -103,13 +104,23 @@ func DecodeStrict(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
-// WriteAudit appends one audit row inside the caller's transaction.
-// before/after may be nil (stored as {}). IP comes from the platform
-// trust-boundary resolver and the request id from middleware
-// context — never raw attacker-controlled headers. The caller must
-// propagate the returned error so a failed audit rolls the mutation
-// back (fail-closed forensics).
-func WriteAudit(r *http.Request, tx pgx.Tx, idn *clientctx.Identity, action, entityType, entityID string, before, after any) error {
+// AuditActor is the identity stamped on an audit row. Human paths
+// fill it from the request; scheduled/system runs use a synthetic
+// actor (Role "system", empty user/request/IP — the schema allows
+// empty strings and has no FK on actor_user_id).
+type AuditActor struct {
+	UserID    string
+	Role      string
+	RequestID string
+	IP        string
+}
+
+// WriteAuditActor appends one audit row inside the caller's
+// transaction under an explicit actor (the ctx-based core of
+// WriteAudit). before/after may be nil (stored as {}). The caller
+// must propagate the returned error so a failed audit rolls the
+// mutation back (fail-closed forensics).
+func WriteAuditActor(ctx context.Context, tx pgx.Tx, tenantID string, actor AuditActor, action, entityType, entityID string, before, after any) error {
 	beforeJSON, err := marshalOrEmpty(before)
 	if err != nil {
 		return err
@@ -118,15 +129,31 @@ func WriteAudit(r *http.Request, tx pgx.Tx, idn *clientctx.Identity, action, ent
 	if err != nil {
 		return err
 	}
-	rid, _ := r.Context().Value(middleware.CtxRequestID).(string)
-	_, err = tx.Exec(r.Context(), `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO dblessing_audit_log
 		  (tenant_id, actor_user_id, actor_role, action, entity_type, entity_id,
 		   before_data, after_data, request_id, ip)
 		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10)`,
-		idn.TenantID(), idn.UserID, idn.Role, action, entityType, entityID,
-		beforeJSON, afterJSON, rid, requestip.ClientIP(r))
+		tenantID, actor.UserID, actor.Role, action, entityType, entityID,
+		beforeJSON, afterJSON, actor.RequestID, actor.IP)
 	return err
+}
+
+// WriteAudit appends one audit row inside the caller's transaction.
+// before/after may be nil (stored as {}). IP comes from the platform
+// trust-boundary resolver and the request id from middleware
+// context — never raw attacker-controlled headers. The caller must
+// propagate the returned error so a failed audit rolls the mutation
+// back (fail-closed forensics).
+func WriteAudit(r *http.Request, tx pgx.Tx, idn *clientctx.Identity, action, entityType, entityID string, before, after any) error {
+	rid, _ := r.Context().Value(middleware.CtxRequestID).(string)
+	actor := AuditActor{
+		UserID:    idn.UserID,
+		Role:      idn.Role,
+		RequestID: rid,
+		IP:        requestip.ClientIP(r),
+	}
+	return WriteAuditActor(r.Context(), tx, idn.TenantID(), actor, action, entityType, entityID, before, after)
 }
 
 func marshalOrEmpty(v any) ([]byte, error) {

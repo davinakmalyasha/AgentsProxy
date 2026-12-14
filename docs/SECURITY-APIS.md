@@ -48,6 +48,27 @@ accepted here, because agent tools receive no human session identity
    ticket text. Tenant isolation and per-tool money guards (locks,
    balance rechecks, idempotency) are unaffected.
 
+## Scheduled internal jobs (token-guarded)
+
+`POST /v1/internal/scheduled/{slug}/{name}` runs project-feature
+scheduled jobs (`features.Feature.Scheduled`) driven by pg_cron →
+pg_net with the `X-Scheduled-Worker-Token` header. The guard mirrors
+the report worker: SHA-256 hash + constant-time compare, empty
+`SCHEDULED_WORKER_TOKEN` disables the surface (503), min-32 +
+distinctness vs every other secret enforced at boot.
+
+Authorization boundary: the single platform token reaches **every**
+registered scheduled job of **every** project — scope discipline
+comes from the tenant validation in-handler (slug == tenant_id,
+active + schema + feature-entitlement + quarantine + bad-project
+fences, job factory invoked only after all fences pass) and from
+per-job tenant transactions. Rotation requires changing the backend
+env and the Vault secret together; a mismatch is fail-closed (401s in
+logs only, jobs silently stop — alert on missing daily audit rows).
+Treat this token as a credential equivalent to a service-role key for
+scheduling purposes, but it is NOT an admin key: it can only invoke
+pre-registered jobs, never arbitrary routes.
+
 ## Tenant staff TOTP MFA
 
 ```http

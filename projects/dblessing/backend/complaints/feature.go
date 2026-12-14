@@ -544,6 +544,7 @@ func (h *handler) reply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out ticketResp
+	var notifyOwnerID, notifyReplyID string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		before, err := h.loadTicket(tx, r, idn.TenantID(), id, true)
 		if err != nil {
@@ -575,6 +576,7 @@ func (h *handler) reply(w http.ResponseWriter, r *http.Request) {
 				idn.TenantID(), before.UserID, snippet, "ticket-reply:"+replyID); err != nil {
 				return err
 			}
+			notifyOwnerID, notifyReplyID = before.UserID, replyID
 		}
 		// Penyewa reply on a closed/rejected ticket reopens nothing;
 		// staff reply on open ticket auto-assigns visibility only.
@@ -588,6 +590,18 @@ func (h *handler) reply(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeTicketErr(w, err)
 		return
+	}
+	// Post-commit best-effort Web Push to the ticket owner. The
+	// lock-screen body is deliberately generic — complaint content
+	// (the snippet) belongs inside the portal, not on the lock screen.
+	if notifyOwnerID != "" {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{{
+			UserID: notifyOwnerID,
+			Title:  "Balasan untuk komplain Anda",
+			Body:   "Ada balasan baru untuk komplain Anda. Buka portal untuk membacanya.",
+			URL:    "/penghuni/komplain",
+			Tag:    "ticket-reply:" + notifyReplyID,
+		}})
 	}
 	records.WriteJSON(w, http.StatusCreated, out)
 }

@@ -10,6 +10,7 @@ import (
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -180,6 +181,7 @@ func replyComplaintTool(pool *pgxpool.Pool) agentstools.Tool {
 				return "error: body terlalu panjang (maks 5000 karakter)"
 			}
 			var result string
+			var pushOwnerID, pushReplyID string
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 				var ownerID string
 				if err := tx.QueryRow(ctx, `
@@ -211,6 +213,7 @@ func replyComplaintTool(pool *pgxpool.Pool) agentstools.Tool {
 					tenantID, ownerID, snippet, "ticket-reply:"+replyID); err != nil {
 					return err
 				}
+				pushOwnerID, pushReplyID = ownerID, replyID
 				if err := writeAgentAudit(ctx, tx, tenantID, "ticket.reply_agent", "ticket", p.TicketID,
 					map[string]any{"reply_id": replyID}); err != nil {
 					return err
@@ -224,6 +227,16 @@ func replyComplaintTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				slog.Error("reply_complaint failed", "tenant", tenantID, "err", err)
 				return "error: gagal mengirim balasan"
+			}
+			if pushOwnerID != "" {
+				// Post-commit best-effort Web Push (inbox row is truth).
+				dblshared.DispatchPush(ctx, pool, tenantID, []dblshared.PushJob{{
+					UserID: pushOwnerID,
+					Title:  "Balasan untuk komplain Anda",
+					Body:   "Ada balasan baru untuk komplain Anda. Buka portal untuk membacanya.",
+					URL:    "/penghuni/komplain",
+					Tag:    "ticket-reply:" + pushReplyID,
+				}})
 			}
 			return result
 		},

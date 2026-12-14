@@ -1008,3 +1008,37 @@ Reminder emails additionally need a verified Resend sending domain
 generator honestly records `skipped_not_configured` in
 `dblessing_reminder_sends` and sends nothing. Payment-proof uploads
 need `SUPABASE_URL`/`SUPABASE_STORAGE_KEY`/`PROOFS_BUCKET`.
+
+### M6 activation (scheduled reminders, push, receipts)
+
+All M6 surfaces are dark-first: with no new env/secrets set, behavior
+is unchanged from M5 (manual reminder runs, inbox-only notifications).
+Enable in this order, per environment:
+
+1. **Scheduled reminders** (daily 07:00 WIB, no owner action needed):
+   generate 64 hex chars; set backend env `SCHEDULED_WORKER_TOKEN`
+   (must differ from `REPORT_WORKER_TOKEN` — boot enforces distinctness
+   + min length + no placeholders); create Vault secrets
+   `scheduled_worker_url` (backend origin, bare HTTPS, no path) and
+   `scheduled_worker_token` (same value); apply
+   `ops/schedule-dblessing-reminders.sql`, then smoke-test with
+   `ops/verify-schedule-dblessing-reminders.sql` and one manual curl.
+   Pre-flight first: exactly one active `clients` row with
+   `db_schema='project_dblessing'`, `tenant_id='dblessing'`, features
+   containing `reminders`. Health check: a daily `reminder.run` audit
+   row with `actor_role='system'` in `dblessing_audit_log` — alert if
+   absent >25h (filter system actor or manual runs mask failures).
+   Enabling prod scheduling is the kos owner's call.
+2. **Web Push** (tenant + staff phone pings for inbox notifications;
+   inbox rows remain the source of truth, push is best-effort):
+   one VAPID pair for the platform. Backend `.env`: `VAPID_PUBLIC_KEY`,
+   `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`; DBlessingKost build env:
+   `NEXT_PUBLIC_VAPID_PUBLIC_KEY` = the matching public half — it is
+   build-time, so changing it needs a frontend redeploy. The generic
+   Edge-function runbook (`ops/RUNBOOK-delivery.md`) is the Centrum
+   agent-reminder path, NOT dblessing's: dblessing push goes through
+   the Go `projecthooks.PushSender` installed in `cmd/server/main.go`.
+   Verify: toggle the bell as staff and as penyewa, then
+   `select tenant_id, user_ref, last_used_at from push_subscriptions`.
+3. **PDF receipts** need no env: `GET /payments/{id}/receipt` renders
+   on demand (confirmed payments only; staff any, penyewa own).

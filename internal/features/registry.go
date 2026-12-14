@@ -38,6 +38,13 @@ type Feature struct {
 	// tenant_records, served by the records adapter).
 	Routes func(chi.Router, BuilderDeps)
 
+	// Scheduled, when non-nil, registers a token-guarded internal
+	// job at POST /v1/internal/scheduled/<project>/<name>, driven by
+	// pg_cron (no human session). The factory receives the same
+	// BuilderDeps as Routes at router-build time. Nil = no scheduled
+	// endpoint for this feature.
+	Scheduled func(BuilderDeps) ScheduledFunc
+
 	// PublicRead marks a project feature whose GET routes are safe for
 	// the unauthenticated public landing read (facilities, pricing,
 	// availability). It has no effect on the legacy global registry.
@@ -228,7 +235,8 @@ func sameFeature(a, b Feature) bool {
 		}
 	}
 	return funcPointer(a.Routes) == funcPointer(b.Routes) &&
-		funcPointer(a.ValidatePayload) == funcPointer(b.ValidatePayload)
+		funcPointer(a.ValidatePayload) == funcPointer(b.ValidatePayload) &&
+		funcPointer(a.Scheduled) == funcPointer(b.Scheduled)
 }
 
 func funcPointer(v any) uintptr {

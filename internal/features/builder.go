@@ -45,6 +45,12 @@ type BuilderDeps struct {
 	RateLimitPerMinute int
 }
 
+// ScheduledFunc is the body of a token-guarded scheduled job
+// (Feature.Scheduled). It runs without a human session: tenantID is
+// the validated project tenant (slug == tenant_id, checked by the
+// platform handler), and the returned value is written as JSON.
+type ScheduledFunc func(ctx context.Context, tenantID string) (any, error)
+
 // AllowedVerticals is re-exported for the router and tests. The single
 // source lives in agentconfig so a project folder cannot name a vertical
 // that the builder does not mount.

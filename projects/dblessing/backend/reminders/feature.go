@@ -11,9 +11,11 @@
 // skipped_not_configured instead of pretending. Paid invoices
 // self-skip (remaining = 0 exits the candidate set entirely).
 //
-// Trigger today: POST /reminders/run (owner + step-up). A scheduled
-// trigger (pg_cron -> internal endpoint) joins when the owner
-// approves production scheduling; manual runs are always safe to
+// Triggers: POST /reminders/run (owner + step-up, manual) and the
+// scheduled internal job POST /v1/internal/scheduled/dblessing/
+// reminders (pg_cron, token-guarded, dark until SCHEDULED_WORKER_TOKEN
+// + Vault secrets are set — see ops/schedule-dblessing-reminders.sql).
+// Both share generateForTenant; manual runs are always safe to
 // repeat because of the ledger.
 package reminders
 
@@ -35,6 +37,8 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
+	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 )
 
@@ -48,13 +52,28 @@ func Register() {
 		Name:          featureName,
 		VerticalSlugs: []string{"property"},
 		Routes:        routes,
+		Scheduled:     scheduledReminders,
 	})
 }
 
+func newHandler(deps features.BuilderDeps) *handler {
+	return &handler{pool: deps.Pool, auth: deps.Auth, mailer: deps.Mailer, frontendURL: deps.FrontendURL}
+}
+
 func routes(r chi.Router, deps features.BuilderDeps) {
-	h := &handler{pool: deps.Pool, auth: deps.Auth, mailer: deps.Mailer, frontendURL: deps.FrontendURL}
+	h := newHandler(deps)
 	r.Post("/run", h.run)
 	r.Get("/", h.listSends)
+}
+
+// scheduledReminders is the pg_cron entry (token-guarded at the
+// platform edge, tenant validated there). Audit actor is synthetic
+// system — scheduled runs have no human session.
+func scheduledReminders(deps features.BuilderDeps) features.ScheduledFunc {
+	h := newHandler(deps)
+	return func(ctx context.Context, tenantID string) (any, error) {
+		return h.generateForTenant(ctx, tenantID, dblshared.AuditActor{Role: "system"})
+	}
 }
 
 type handler struct {
@@ -150,14 +169,26 @@ func (h *handler) requireStepUp(w http.ResponseWriter, r *http.Request, idn *cli
 }
 
 type invoiceCtx struct {
-	invoiceID, userID, email, roomLabel string
-	periodStart, dueDate                string
-	remaining                           int64
-	userRemindersEnabled                bool
+	invoiceID, userID, email, userName, roomLabel string
+	periodStart, dueDate                          string
+	remaining                                     int64
+	userRemindersEnabled                          bool
 }
 
 func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary, error) {
-	ctx := r.Context()
+	rid, _ := r.Context().Value(middleware.CtxRequestID).(string)
+	actor := dblshared.AuditActor{
+		UserID:    idn.UserID,
+		Role:      idn.Role,
+		RequestID: rid,
+		IP:        requestip.ClientIP(r),
+	}
+	return h.generateForTenant(r.Context(), idn.TenantID(), actor)
+}
+
+// generateForTenant is the shared generator body (manual HTTP run +
+// scheduled pg_cron tick). tenantID is pre-validated by both callers.
+func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor dblshared.AuditActor) (runSummary, error) {
 	today := todayWIB()
 	var summary runSummary
 
@@ -170,10 +201,11 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 		attempts int
 	}
 	var pending []pendingEmail
+	var pushJobs []dblshared.PushJob
 	var kosName, qrisURL, bankText, waNumber string
 	var globalEmailEnabled bool
 
-	err := records.WithTenantTx(ctx, h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+	err := records.WithTenantTx(ctx, h.pool, tenantID, func(tx pgx.Tx) error {
 		var sName, sQRIS, sBank, sWA string
 		// Absent settings row = schema defaults (reminders enabled),
 		// not disabled. Only an explicit false row turns email off.
@@ -181,7 +213,7 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 		err := tx.QueryRow(ctx, `
 			SELECT COALESCE(kos_name,''), COALESCE(qris_image_url,''), COALESCE(bank_instructions,''),
 			       COALESCE(whatsapp,''), reminder_email_enabled
-			  FROM dblessing_settings WHERE tenant_id = $1`, idn.TenantID()).
+			  FROM dblessing_settings WHERE tenant_id = $1`, tenantID).
 			Scan(&sName, &sQRIS, &sBank, &sWA, &sEmail)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -192,13 +224,13 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 		}
 
 		rows, err := tx.Query(ctx, `
-			SELECT i.id::text, i.user_id::text, COALESCE(u.email,''), i.room_label,
+			SELECT i.id::text, i.user_id::text, COALESCE(u.email,''), COALESCE(u.full_name,''), i.room_label,
 			       i.period_start::text, i.due_date::text, (i.total_idr - i.paid_idr),
 			       COALESCE(u.email_reminders_enabled, true)
 			  FROM dblessing_invoices i
 			  JOIN dblessing_users u ON u.id = i.user_id AND u.tenant_id = i.tenant_id
 			 WHERE i.tenant_id = $1 AND i.status = 'issued' AND i.paid_idr < i.total_idr
-			 ORDER BY i.due_date, i.id`, idn.TenantID())
+			 ORDER BY i.due_date, i.id`, tenantID)
 		if err != nil {
 			return err
 		}
@@ -206,7 +238,7 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 		var invoices []invoiceCtx
 		for rows.Next() {
 			var inv invoiceCtx
-			if err := rows.Scan(&inv.invoiceID, &inv.userID, &inv.email, &inv.roomLabel,
+			if err := rows.Scan(&inv.invoiceID, &inv.userID, &inv.email, &inv.userName, &inv.roomLabel,
 				&inv.periodStart, &inv.dueDate, &inv.remaining, &inv.userRemindersEnabled); err != nil {
 				return err
 			}
@@ -218,11 +250,11 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 
 		// Staff/owner recipient lists (active sessions only matter
 		// insofar as inbox rows exist for them).
-		staffIDs, err := queryUserIDs(ctx, tx, idn.TenantID(), "IN ('owner','pegawai')")
+		staffIDs, err := queryUserIDs(ctx, tx, tenantID, "IN ('owner','pegawai')")
 		if err != nil {
 			return err
 		}
-		ownerIDs, err := queryUserIDs(ctx, tx, idn.TenantID(), "= 'owner'")
+		ownerIDs, err := queryUserIDs(ctx, tx, tenantID, "= 'owner'")
 		if err != nil {
 			return err
 		}
@@ -255,7 +287,7 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 					INSERT INTO dblessing_reminder_sends (tenant_id, invoice_id, stage, channel)
 					VALUES ($1,$2::uuid,$3,$4)
 					ON CONFLICT (tenant_id, invoice_id, stage, channel) DO NOTHING
-					RETURNING id::text`, idn.TenantID(), inv.invoiceID, st.name, ch).
+					RETURNING id::text`, tenantID, inv.invoiceID, st.name, ch).
 					Scan(&ledgerID)
 				fresh := err == nil
 				if errors.Is(err, pgx.ErrNoRows) {
@@ -263,7 +295,7 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 					err = tx.QueryRow(ctx, `
 						SELECT id::text, status, attempts FROM dblessing_reminder_sends
 						 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND stage = $3 AND channel = $4`,
-						idn.TenantID(), inv.invoiceID, st.name, ch).Scan(&ledgerID, &status, &attempts)
+						tenantID, inv.invoiceID, st.name, ch).Scan(&ledgerID, &status, &attempts)
 					if err != nil {
 						return err
 					}
@@ -291,26 +323,50 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 				if ch == "inbox" {
 					// Inbox delivery == writing the notification
 					// rows in THIS tx; ledger flips to sent here.
-					recipients := []string{}
+					// Push jobs are collected here and dispatched
+					// post-commit (best-effort; inbox is truth).
+					type recipient struct {
+						uid, url string
+						staff    bool
+					}
+					var recipients []recipient
 					if st.inboxSelf {
-						recipients = append(recipients, inv.userID)
+						recipients = append(recipients, recipient{inv.userID, "/penghuni/pembayaran", false})
 					}
 					if st.inboxStaff {
-						recipients = append(recipients, staffIDs...)
+						for _, uid := range staffIDs {
+							recipients = append(recipients, recipient{uid, "/app/notifikasi", true})
+						}
 					}
 					if st.inboxOwner {
-						recipients = append(recipients, ownerIDs...)
+						for _, uid := range ownerIDs {
+							recipients = append(recipients, recipient{uid, "/app/notifikasi", true})
+						}
 					}
-					title, body := inboxCopy(kosName, inv, *st, daysUntilDue)
-					for _, uid := range recipients {
-						if _, err := tx.Exec(ctx, `
+					selfTitle, selfBody := inboxCopy(kosName, inv, *st, daysUntilDue, false)
+					staffTitle, staffBody := inboxCopy(kosName, inv, *st, daysUntilDue, true)
+					for _, rcpt := range recipients {
+						title, body := selfTitle, selfBody
+						if rcpt.staff {
+							title, body = staffTitle, staffBody
+						}
+						dedupe := "reminder:" + inv.invoiceID + ":" + st.name + ":inbox:" + rcpt.uid
+						cmd, err := tx.Exec(ctx, `
 							INSERT INTO dblessing_notifications
 							  (tenant_id, user_id, kind, title, body, link, dedupe_key)
-							VALUES ($1,$2::uuid,'reminder',$3,$4,'/penghuni/pembayaran',$5)
+							VALUES ($1,$2::uuid,'reminder',$3,$4,$5,$6)
 							ON CONFLICT (tenant_id, user_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
-							idn.TenantID(), uid, title, body,
-							"reminder:"+inv.invoiceID+":"+st.name+":inbox:"+uid); err != nil {
+							tenantID, rcpt.uid, title, body, rcpt.url, dedupe)
+						if err != nil {
 							return err
+						}
+						// Only a freshly inserted row earns a push —
+						// retries of an already-delivered inbox row
+						// must not re-ping devices.
+						if cmd.RowsAffected() > 0 {
+							pushJobs = append(pushJobs, dblshared.PushJob{
+								UserID: rcpt.uid, Title: title, Body: body, URL: rcpt.url, Tag: dedupe,
+							})
 						}
 					}
 					if _, err := tx.Exec(ctx, `
@@ -326,16 +382,22 @@ func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary
 				pending = append(pending, pendingEmail{ledgerID: ledgerID, inv: inv, stage: *st, attempts: attempts})
 			}
 		}
-		return dblshared.WriteAudit(r, tx, idn, "reminder.run", "invoice_batch", today.Format("2006-01-02"),
+		return dblshared.WriteAuditActor(ctx, tx, tenantID, actor, "reminder.run", "invoice_batch", today.Format("2006-01-02"),
 			nil, map[string]any{"examined": summary.Examined, "pending_email": len(pending)})
 	})
 	if err != nil {
 		return summary, err
 	}
 
+	// Post-commit push dispatch for inbox rows written in Phase A
+	// (best-effort; never fails the run).
+	if len(pushJobs) > 0 {
+		dblshared.DispatchPush(ctx, h.pool, tenantID, pushJobs)
+	}
+
 	// Phase B: emails (outside any TX; ledger updates per result).
 	for _, pe := range pending {
-		summary2 := h.deliverEmail(ctx, idn, pe.ledgerID, pe.inv, pe.stage, pe.attempts, kosName, qrisURL, bankText, waNumber, globalEmailEnabled)
+		summary2 := h.deliverEmail(ctx, tenantID, pe.ledgerID, pe.inv, pe.stage, pe.attempts, kosName, qrisURL, bankText, waNumber, globalEmailEnabled)
 		switch summary2 {
 		case "sent":
 			summary.Sent++
@@ -369,24 +431,41 @@ func queryUserIDs(ctx context.Context, tx pgx.Tx, tenantID, roleCond string) ([]
 	return ids, rows.Err()
 }
 
-func inboxCopy(kosName string, inv invoiceCtx, st stageDef, daysUntilDue int) (string, string) {
+// inboxCopy renders recipient-class-aware copy: tenants read about
+// their own balance; staff read which tenant is in arrears.
+func inboxCopy(kosName string, inv invoiceCtx, st stageDef, daysUntilDue int, staff bool) (string, string) {
+	amount := "Rp" + formatMoney(inv.remaining)
+	if staff {
+		who := inv.userName
+		if who == "" {
+			who = "Penghuni"
+		}
+		switch st.name {
+		case "h_plus_3":
+			return "Tagihan lewat jatuh tempo", who + " · " + inv.roomLabel + " · sisa " + amount + " · jatuh tempo " + inv.dueDate + " — belum lunas. Segera tindak lanjuti."
+		case "h_plus_7":
+			return "Tagihan lewat jatuh tempo (final)", who + " · " + inv.roomLabel + " · sisa " + amount + " · jatuh tempo " + inv.dueDate + " — masih belum lunas. Perlu tindak lanjut prioritas."
+		default:
+			return "Pengingat tagihan", who + " · " + inv.roomLabel + " · sisa " + amount + " · jatuh tempo " + inv.dueDate + "."
+		}
+	}
 	switch st.name {
 	case "h_minus_1":
-		return "Tagihan jatuh tempo besok", "Sisa tagihan " + inv.roomLabel + " (" + inv.periodStart + ") harus dibayar sebelum " + inv.dueDate + ". Buka halaman Pembayaran untuk detail & cara bayar."
+		return "Tagihan jatuh tempo besok", "Sisa tagihan " + inv.roomLabel + " sebesar " + amount + " (" + inv.periodStart + ") harus dibayar sebelum " + inv.dueDate + ". Buka halaman Pembayaran untuk detail & cara bayar."
 	case "h_plus_3":
-		return "Tagihan lewat jatuh tempo", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " belum lunas. Segera selesaikan di halaman Pembayaran."
+		return "Tagihan lewat jatuh tempo", "Sisa tagihan " + inv.roomLabel + " sebesar " + amount + " periode " + inv.periodStart + " belum lunas. Segera selesaikan di halaman Pembayaran."
 	case "h_plus_7":
-		return "Tagihan lewat jatuh tempo (final)", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " masih belum lunas. Hubungi pengelola bila ada kendala."
+		return "Tagihan lewat jatuh tempo (final)", "Sisa tagihan " + inv.roomLabel + " sebesar " + amount + " periode " + inv.periodStart + " masih belum lunas. Hubungi pengelola bila ada kendala."
 	default:
-		return "Pengingat tagihan", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + "."
+		return "Pengingat tagihan", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " sebesar " + amount + "."
 	}
 }
 
 // deliverEmail attempts one email send and records the outcome.
 // Returns sent|skipped|failed|dead for summary accounting.
-func (h *handler) deliverEmail(ctx context.Context, idn *clientctx.Identity, ledgerID string, inv invoiceCtx, st stageDef, attempts int, kosName, qrisURL, bankText, waNumber string, globalEnabled bool) string {
+func (h *handler) deliverEmail(ctx context.Context, tenantID string, ledgerID string, inv invoiceCtx, st stageDef, attempts int, kosName, qrisURL, bankText, waNumber string, globalEnabled bool) string {
 	mark := func(status string, providerID, errText string) {
-		_ = records.WithTenantTx(ctx, h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		_ = records.WithTenantTx(ctx, h.pool, tenantID, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `
 				UPDATE dblessing_reminder_sends
 				   SET status = $2, attempts = attempts + 1, provider_message_id = $3, error = $4,

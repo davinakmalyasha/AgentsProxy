@@ -210,6 +210,11 @@ func NewRouter(d Deps) http.Handler {
 					"project configuration unavailable; the deploy is not ready")
 			}))
 		}
+		// Token-guarded scheduled jobs (pg_cron → pg_net). Mounted
+		// beside the project routers it serves; auth is the worker
+		// token (handler-internal), tenant is validated in-handler.
+		schedH := &Scheduled{Pool: d.Pool, Deps: bDeps, Token: d.Cfg.ScheduledWorkerToken, BadProjects: badProjectSet}
+		r.Post("/internal/scheduled/{slug}/{name}", schedH.Run)
 		for slug, p := range projectCfgs {
 			r.Mount("/p/"+slug, features.BuildProjectRouter(slug, p.Schema, bDeps, p.Vertical))
 		}

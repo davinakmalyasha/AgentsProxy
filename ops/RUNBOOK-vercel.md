@@ -58,6 +58,8 @@ Set in the dashboard, never in git.
 | `ADMIN_API_KEY` | 64 hex chars | |
 | `MFA_ENCRYPTION_KEY` / `REQUIRE_OWNER_MFA` | base64 32-byte key / false initially | Deploy the key, let owners enroll, then enforce. Losing the key requires re-enrollment. |
 | `REPORT_WORKER_TOKEN` | 64 hex chars | Enables the deferred report worker endpoint (`POST /v1/internal/report-jobs/build`, migration 064). Must match the Supabase Vault secret `report_worker_token` used by the `report-jobs-tick` cron. Empty disables the endpoint (503). |
+| `SCHEDULED_WORKER_TOKEN` | 64 hex chars, distinct from `REPORT_WORKER_TOKEN` | Enables token-guarded scheduled jobs (`POST /v1/internal/scheduled/{slug}/{name}`; currently dblessing reminders via `ops/schedule-dblessing-reminders.sql`). Must match Vault secret `scheduled_worker_token`. Empty disables the surface (503). |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | generated pair (`npx web-push generate-vapid-keys`) | Web Push sender (both keys required or push stays disabled and due rows are preserved). DBlessingKost additionally needs the matching `NEXT_PUBLIC_VAPID_PUBLIC_KEY` at build time. See RUNBOOK §14. |
 | `SENTRY_DSN` | optional | Empty disables Sentry entirely |
 
 ## Deploy
@@ -137,6 +139,7 @@ Supabase-side delivery are required rather than optional.
 | Supabase pg_cron | `reminder-tick` | `*/2` | probe-gated Edge invocation (only when a reminder is due) |
 | Supabase pg_cron | `reaper-tick` | `*/5` | hands back orphaned claims (older than 10 min) |
 | Supabase pg_cron | `retention-tick` | `17 20` (03:17 WIB) | batched deletes: sessions 7d, sent reminders 90d, dead 30d, usage 400d, archived notify 14d, events 180d, report backstop |
+| Supabase pg_cron | `dblessing-reminders-tick` | `0 0 * * *` (07:00 WIB) | D'Blessing daily reminder generation via token-guarded scheduled endpoint. No-op until Vault `scheduled_worker_url` + `scheduled_worker_token` exist and backend `SCHEDULED_WORKER_TOKEN` matches (see `ops/schedule-dblessing-reminders.sql`). Alert if no system-actor `reminder.run` audit row for >25h. |
 | Supabase pg_cron | `report-jobs-tick` | `* * * * *` | deferred report builds (064): probe-first (two indexed probes, no writes when idle), reaps stale `working` jobs, then posts ONE build to the backend worker. No-op until the Vault secrets `report_worker_url` + `report_worker_token` exist (see `ops/schedule-report-jobs.sql`). |
 | GitHub Actions | `backup.yml` | `0 */2` + `30 */2` | pg_dump → age encryption → S3 offsite + encrypted 7-day artifact → restore-smoke into postgres:17 |
 | GitHub Actions | `smoke.yml` | `*/30` | backend `/healthz`, Centrum API, DFD catalog (3 attempts each) |

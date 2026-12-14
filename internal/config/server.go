@@ -56,6 +56,17 @@ func (c *Config) ValidateServerSecrets() error {
 	if c.ReportWorkerToken != "" && len(c.ReportWorkerToken) < 32 {
 		return fmt.Errorf("REPORT_WORKER_TOKEN must be at least 32 characters when set")
 	}
+	if c.ScheduledWorkerToken != "" && len(c.ScheduledWorkerToken) < 32 {
+		return fmt.Errorf("SCHEDULED_WORKER_TOKEN must be at least 32 characters when set")
+	}
+	if c.ScheduledWorkerToken != "" && !strings.EqualFold(c.Env, "development") {
+		su := strings.ToUpper(c.ScheduledWorkerToken)
+		for _, placeholder := range []string{"REPLACE_ME", "CHANGE_ME", "DEV-", "TEST-", "EXAMPLE", "PLACEHOLDER"} {
+			if strings.Contains(su, placeholder) {
+				return fmt.Errorf("SCHEDULED_WORKER_TOKEN still contains the placeholder %q", placeholder)
+			}
+		}
+	}
 	if c.SupabaseStorageKey != "" && len(c.SupabaseStorageKey) < 32 {
 		return fmt.Errorf("SUPABASE_STORAGE_KEY looks too short to be a service key")
 	}
@@ -70,6 +81,7 @@ func (c *Config) ValidateServerSecrets() error {
 		{"JWT_SECRET", c.AgencyJWTSecret},
 		{"MFA_ENCRYPTION_KEY", c.MFAEncryptionKey},
 		{"REPORT_WORKER_TOKEN", c.ReportWorkerToken},
+		{"SCHEDULED_WORKER_TOKEN", c.ScheduledWorkerToken},
 		{"LLM_API_KEY", c.LLMAPIKey},
 		{"SUPABASE_STORAGE_KEY", c.SupabaseStorageKey},
 		{"RESEND_API_KEY", c.ResendAPIKey},

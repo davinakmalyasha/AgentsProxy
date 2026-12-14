@@ -1,6 +1,7 @@
 package features
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -170,4 +171,21 @@ func TestRegisterProjectRejectsUnsafeFeatureName(t *testing.T) {
 		}
 	}()
 	RegisterProject("acme", "sports", Feature{Name: "bad/name"})
+}
+
+func TestRegisterProjectScheduledDifferencePanics(t *testing.T) {
+	resetProjectRegistryForTest()
+	defer resetProjectRegistryForTest()
+	sched := func(deps BuilderDeps) ScheduledFunc {
+		return func(ctx context.Context, tenantID string) (any, error) { return nil, nil }
+	}
+	RegisterProject("acme", "sports", Feature{Name: "bookings", Scheduled: sched})
+	// Identical re-registration (same func value) is idempotent.
+	RegisterProject("acme", "sports", Feature{Name: "bookings", Scheduled: sched})
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected differing Scheduled duplicate to panic")
+		}
+	}()
+	RegisterProject("acme", "sports", Feature{Name: "bookings"})
 }

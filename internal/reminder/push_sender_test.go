@@ -273,3 +273,26 @@ func TestPushSender_NoSubscriptionsPreserves(t *testing.T) {
 		t.Errorf("Send with empty ref = %v, want errNoSubscriptions", err)
 	}
 }
+
+// SendPush transient semantics: empty ref and no-subscriptions are
+// errNoSubscriptions (preserved, never dead-lettered), matching Send.
+func TestPushSender_SendPushTransient(t *testing.T) {
+	s := &PushSender{}
+	if err := s.SendPush(context.Background(), "t", "", PushPayload{Title: "x", Body: "y"}); !errors.Is(err, errNoSubscriptions) {
+		t.Fatalf("empty ref err=%v want errNoSubscriptions", err)
+	}
+	pool := testPool(t)
+	ctx := context.Background()
+	h := newPushHarness(t, http.StatusCreated)
+	pr, pu, err := webpush.GenerateVAPIDKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2 := &PushSender{Pool: pool, VAPIDPublic: pu, VAPIDPrivate: pr, Subject: "mailto:test@example.id", HTTP: h.srv.Client(), allowEndpoint: func(string) error { return nil }}
+	if err := s2.SendPush(ctx, "rem-nosubs-tenant", "nobody@nowhere.test", PushPayload{Title: "Halo", Body: "isi", URL: "/penghuni", Tag: "t1"}); !errors.Is(err, errNoSubscriptions) {
+		t.Fatalf("no subs err=%v want errNoSubscriptions", err)
+	}
+	if len(h.gotAuth) != 0 {
+		t.Fatalf("push service contacted %d times with no subscriptions", len(h.gotAuth))
+	}
+}
