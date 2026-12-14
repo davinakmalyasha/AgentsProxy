@@ -584,6 +584,12 @@ func insertPayment(tx pgx.Tx, r *http.Request, idn *clientctx.Identity, tenantID
 			SELECT `+paymentCols+` `+paymentJoin+`
 			 WHERE p.tenant_id = $1 AND p.idempotency_key = $2 LIMIT 1`, tenantID, key))
 		if err == nil {
+			// A key hit is only the same payment when invoice,
+			// amount AND target status all match. Anything else is
+			// key reuse — fail loudly instead of fake-succeeding.
+			if existing.InvoiceID != req.InvoiceID || existing.AmountIDR != req.AmountIDR || existing.Status != status {
+				return paymentResp{}, false, errIdempotencyMismatch
+			}
 			return existing, true, nil
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return paymentResp{}, false, err
@@ -614,6 +620,9 @@ func insertPayment(tx pgx.Tx, r *http.Request, idn *clientctx.Identity, tenantID
 				SELECT `+paymentCols+` `+paymentJoin+`
 				 WHERE p.tenant_id = $1 AND p.idempotency_key = $2 LIMIT 1`, tenantID, key))
 			if serr == nil {
+				if existing.InvoiceID != req.InvoiceID || existing.AmountIDR != req.AmountIDR || existing.Status != status {
+					return paymentResp{}, false, errIdempotencyMismatch
+				}
 				return existing, true, nil
 			}
 		}
@@ -636,10 +645,11 @@ func keyOrNil(k string) any {
 }
 
 var (
-	errInvoiceNotFound  = errors.New("invoice not found")
-	errInvoiceVoid      = errors.New("invoice is void")
-	errExceedsRemaining = errors.New("amount exceeds remaining balance")
-	errNoFields         = errors.New("payments: no fields to update")
+	errInvoiceNotFound     = errors.New("invoice not found")
+	errInvoiceVoid         = errors.New("invoice is void")
+	errExceedsRemaining    = errors.New("amount exceeds remaining balance")
+	errNoFields            = errors.New("payments: no fields to update")
+	errIdempotencyMismatch = errors.New("idempotency key already used for a different payment")
 )
 
 type validationError struct{ msg string }

@@ -984,3 +984,27 @@ ship as a migration with permissive policies plus regression coverage.
   `ops/RUNBOOK-vercel.md`), `ADMIN_API_KEY` as a deploy secret,
   dfdagency streaming behaviour, distributed saturation test. Frozen
   probe artifacts themselves stay in git history only.
+
+---
+
+## 14. D'Blessing Kost agent enablement (property vertical)
+
+The dblessing staff AI chat (`/v1/agent/chat`, frontend `/app/ai` +
+header popover) needs, on the AgentsProxy side:
+
+- `LLM_API_KEY` (+ `LLM_BASE_URL`/`LLM_MODEL`) set — the single
+  shared agent key; without it every chat turn fails at the provider.
+- The dblessing row in `clients` active, `vertical='property'`, with
+  `monthly_quota_tokens` > 0 (quota exhaustion surfaces to staff as a
+  429; the frontend copy points here).
+- `projects/dblessing/project.json` `agent.enabled: true` (already).
+- Staff sessions only: `/v1/agent/chat` 403s penyewa sessions by
+  design; owner sees all dblessing tools, pegawai only the
+  `pegawai: true` subset (roles matrix test:
+  `projects/dblessing/agent/tools/room_counts_test.go`).
+
+Reminder emails additionally need a verified Resend sending domain
+(`RESEND_API_KEY` + `EMAIL_FROM`); until configured, the reminder
+generator honestly records `skipped_not_configured` in
+`dblessing_reminder_sends` and sends nothing. Payment-proof uploads
+need `SUPABASE_URL`/`SUPABASE_STORAGE_KEY`/`PROOFS_BUCKET`.

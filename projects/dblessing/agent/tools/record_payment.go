@@ -3,6 +3,7 @@ package dblessingkost
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -33,9 +34,11 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 		Parameters: json.RawMessage(`{"type":"object","properties":{
 			"invoice_id":{"type":"string","description":"UUID tagihan"},
 			"amount_idr":{"type":"integer","minimum":1,"description":"Nominal rupiah"},
-			"method":{"type":"string","enum":["cash","qris","transfer","other"]},
-			"idempotency_key":{"type":"string","description":"Kunci unik per instruksi pembayaran (cth: deskripsi transfer)"}
-		},"required":["invoice_id","amount_idr"]}`),
+			"method":{"type":"string","enum":["cash","qris","transfer","other"],"description":"Metode: cash=tunai, qris, transfer, other"},
+			"idempotency_key":{"type":"string","maxLength":128,"description":"Kunci unik per instruksi pembayaran; dipakai ulang persis hanya saat retry instruksi yang sama"},
+			"reference":{"type":"string","maxLength":500,"description":"Referensi transfer interior (opsional)"},
+			"note":{"type":"string","maxLength":2000,"description":"Catatan (opsional)"}
+		},"required":["invoice_id","amount_idr","method","idempotency_key"]}`),
 		Mutating: true,
 		Roles:    map[string]bool{"pegawai": true, "client": false, "anon": false, "penyewa": false},
 		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
@@ -44,21 +47,26 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 				AmountIDR      int64  `json:"amount_idr"`
 				Method         string `json:"method"`
 				IdempotencyKey string `json:"idempotency_key"`
+				Reference      string `json:"reference"`
+				Note           string `json:"note"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
-				return "error: invalid arguments"
+				return "error: argumen tidak valid"
 			}
-			if p.InvoiceID == "" || p.AmountIDR <= 0 {
-				return "error: invoice_id and amount_idr > 0 required"
+			if !validUUIDStr(p.InvoiceID) || p.AmountIDR <= 0 {
+				return "error: invoice_id (UUID) dan amount_idr > 0 wajib"
 			}
 			method := strings.TrimSpace(p.Method)
-			if method == "" {
-				method = "other"
-			}
 			if !validPayMethods[method] {
-				return "error: invalid method"
+				return "error: method wajib salah satu cash/qris/transfer/other (cash = tunai)"
 			}
 			key := strings.TrimSpace(p.IdempotencyKey)
+			if key == "" || len(key) > 128 {
+				return "error: idempotency_key wajib (maks 128 karakter) — kunci yang sama dipakai hanya untuk retry instruksi yang sama"
+			}
+			if len(p.Reference) > 500 || len(p.Note) > 2000 {
+				return "error: reference maks 500 / note maks 2000 karakter"
+			}
 
 			var result string
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
@@ -68,47 +76,51 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 					SELECT total_idr, paid_idr, status FROM dblessing_invoices
 					 WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
 					p.InvoiceID, tenantID).Scan(&total, &paid, &status); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return errStr("tagihan tidak ditemukan")
+					}
 					return err
 				}
 				if status == "void" {
-					return errStr("invoice is void")
+					return errStr("tagihan sudah dibatalkan (void)")
 				}
 				// Dedupe BEFORE the remaining-balance guard: retrying
 				// a successful full payment must report the original
-				// record, not "exceeds remaining Rp0".
-				if key != "" {
-					var existingID string
+				// record, not "exceeds remaining Rp0". A key hit only
+				// counts as the same payment when invoice, amount AND
+				// confirmed status all match — anything else is a key
+				// reuse and must fail loudly, never fake success.
+				{
+					var existingID, existingInvoice, existingStatus string
 					var existingAmount int64
 					err := tx.QueryRow(ctx, `
-						SELECT id::text, amount_idr FROM dblessing_payments
+						SELECT id::text, invoice_id::text, amount_idr, status FROM dblessing_payments
 						 WHERE tenant_id = $1 AND idempotency_key = $2 LIMIT 1`,
-						tenantID, key).Scan(&existingID, &existingAmount)
+						tenantID, key).Scan(&existingID, &existingInvoice, &existingAmount, &existingStatus)
 					if err == nil {
-						result = fmt.Sprintf("sudah tercatat (idempotency): payment %s sebesar Rp%d sudah ada dengan kunci ini", existingID, existingAmount)
+						if existingInvoice != p.InvoiceID || existingAmount != p.AmountIDR || existingStatus != "confirmed" {
+							return errStr("kunci idempotency sudah dipakai pembayaran lain (tagihan/nominal/status berbeda) — catat dengan kunci baru")
+						}
+						result = fmt.Sprintf("sudah tercatat (idempotency): pembayaran %s sebesar %s sudah ada", existingID, formatIDR(existingAmount))
 						return nil
 					} else if err != pgx.ErrNoRows {
 						return err
 					}
 				}
 				if p.AmountIDR > total-paid {
-					return errStr(fmt.Sprintf("amount exceeds remaining balance Rp%d", total-paid))
-				}
-				var keyAny any
-				if key != "" {
-					keyAny = key
+					return errStr(fmt.Sprintf("melebihi sisa tagihan %s — catat sebesar sisa, atau batal?", formatIDR(total-paid)))
 				}
 				now := timeNowUTC()
 				var payID string
 				if err := tx.QueryRow(ctx, `
 					INSERT INTO dblessing_payments
-					  (tenant_id, invoice_id, amount_idr, method, status, recorded_by, confirmed_by, confirmed_at, idempotency_key)
-					VALUES ($1,$2::uuid,$3,$4,'confirmed','agent:record_rent_payment','agent:record_rent_payment',$5,$6)
+					  (tenant_id, invoice_id, amount_idr, method, status, recorded_by, confirmed_by, confirmed_at, idempotency_key, reference, note)
+					VALUES ($1,$2::uuid,$3,$4,'confirmed','agent:record_rent_payment','agent:record_rent_payment',$5,$6,$7,$8)
 					RETURNING id::text`,
-					tenantID, p.InvoiceID, p.AmountIDR, method, now, keyAny).Scan(&payID); err != nil {
+					tenantID, p.InvoiceID, p.AmountIDR, method, now, key, strings.TrimSpace(p.Reference), strings.TrimSpace(p.Note)).Scan(&payID); err != nil {
 					var pgErr *pgconn.PgError
-					if errorsAs23505(pgErr, err) && key != "" {
-						result = "sudah tercatat (idempotency): pembayaran dengan kunci ini sudah ada"
-						return nil
+					if errorsAs23505(pgErr, err) {
+						return errStr("kunci idempotency sudah dipakai pembayaran lain — catat dengan kunci baru")
 					}
 					return err
 				}
@@ -122,7 +134,7 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 					map[string]any{"invoice_id": p.InvoiceID, "amount_idr": p.AmountIDR, "method": method}); err != nil {
 					return err
 				}
-				result = fmt.Sprintf("pembayaran Rp%d tercatat (payment %s). Sisa tagihan sekarang Rp%d", p.AmountIDR, payID, total-paid-p.AmountIDR)
+				result = fmt.Sprintf("pembayaran %s via %s tercatat (payment %s). Sisa tagihan sekarang %s", formatIDR(p.AmountIDR), methodLabelID(method), payID, formatIDR(total-paid-p.AmountIDR))
 				return nil
 			})
 			if err != nil {

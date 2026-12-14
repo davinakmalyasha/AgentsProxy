@@ -18,8 +18,15 @@ import (
 func init() {
 	agentstools.Register("dblessing", "generate_monthly_invoices", generateMonthlyInvoicesTool)
 	agentstools.Register("dblessing", "confirm_payment_claim", confirmPaymentClaimTool)
+	agentstools.Register("dblessing", "decline_payment_claim", declinePaymentClaimTool)
+	agentstools.Register("dblessing", "list_pending_claims", listPendingClaimsTool)
 	agentstools.Register("dblessing", "set_reminder", setReminderTool)
 }
+
+// maxGeneratePeriodDays bounds bulk generation to a monthly-ish
+// window (the pro-rata formula divides by period length, so an
+// absurd range produces nonsense amounts). Mirrors the HTTP cap.
+const maxGeneratePeriodDays = 62
 
 // generateMonthlyInvoicesTool bulk-creates one period of invoices
 // for all overlapping active leases, idempotently (live-period
@@ -48,20 +55,30 @@ func generateMonthlyInvoicesTool(pool *pgxpool.Pool) agentstools.Tool {
 			start, err1 := time.Parse("2006-01-02", strings.TrimSpace(p.PeriodStart))
 			end, err2 := time.Parse("2006-01-02", strings.TrimSpace(p.PeriodEnd))
 			if err1 != nil || err2 != nil || end.Before(start) {
-				return "error: period_start/period_end must be YYYY-MM-DD with end >= start"
+				return "error: period_start/period_end harus YYYY-MM-DD dengan akhir >= awal"
 			}
 			offset := 0
 			if p.DueDateOffsetDays != nil {
 				if *p.DueDateOffsetDays < 0 || *p.DueDateOffsetDays > 28 {
-					return "error: due_date_offset_days must be 0..28"
+					return "error: due_date_offset_days harus 0..28"
 				}
 				offset = *p.DueDateOffsetDays
 			}
 			due := start.AddDate(0, 0, offset)
 			periodDays := int(end.Sub(start).Hours()/24) + 1
+			if periodDays > maxGeneratePeriodDays {
+				return fmt.Sprintf("error: periode terlalu panjang (%d hari, maks %d) — buat per bulan", periodDays, maxGeneratePeriodDays)
+			}
 
 			generated, skipped := 0, 0
+			var generatedIDs []string
+			var generatedTotal int64
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
+				// Reset inside the closure: a deadlock retry re-runs
+				// it and must not double-count.
+				generated, skipped = 0, 0
+				generatedIDs = nil
+				generatedTotal = 0
 				rows, err := tx.Query(ctx, `
 					SELECT l.id::text, l.user_id::text, l.start_date, l.end_date, l.monthly_rent_idr,
 					       ('Lt.' || r.floor::text || ' · ' || r.room_number)
@@ -129,15 +146,18 @@ func generateMonthlyInvoicesTool(pool *pgxpool.Pool) agentstools.Tool {
 						return err
 					}
 					generated++
+					generatedIDs = append(generatedIDs, invID)
+					generatedTotal += amount
 				}
 				return writeAgentAudit(ctx, tx, tenantID, "invoice.generate_agent", "invoice_batch", start.Format("2006-01-02"),
-					map[string]any{"generated": generated, "skipped": skipped})
+					map[string]any{"generated": generated, "skipped": skipped, "invoice_ids": generatedIDs, "total_idr": generatedTotal, "due_date": due.Format("2006-01-02")})
 			})
 			if err != nil {
 				slog.Error("generate_monthly_invoices failed", "tenant", tenantID, "err", err)
 				return "error: gagal membuat tagihan"
 			}
-			return fmt.Sprintf("periode %s..%s: %d tagihan dibuat, %d dilewati (sudah ada)", start.Format("2006-01-02"), end.Format("2006-01-02"), generated, skipped)
+			return fmt.Sprintf("periode %s s.d. %s (jatuh tempo %s): %d tagihan dibuat (%s), %d dilewati (sudah ada). Penghuni belum dikirimi apa-apa dari tindakan ini.",
+				start.Format("2006-01-02"), end.Format("2006-01-02"), due.Format("2006-01-02"), generated, formatIDR(generatedTotal), skipped)
 		},
 	}
 }
@@ -148,8 +168,8 @@ func generateMonthlyInvoicesTool(pool *pgxpool.Pool) agentstools.Tool {
 func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 	return agentstools.Tool{
 		Name: "confirm_payment_claim",
-		Description: "Menyetujui klaim pembayaran penghuni yang pending (payment_id dari daftar klaim). " +
-			"Memvalidasi ulang sisa tagihan di server sebelum mengonfirmasi.",
+		Description: "Menyetujui klaim pembayaran penghuni yang pending (payment_id dari list_pending_claims). " +
+			"Memvalidasi ulang sisa tagihan di server sebelum mengonfirmasi. Konfirmasi dulu nominal+pembayar ke pengguna.",
 		Parameters: json.RawMessage(`{"type":"object","properties":{
 			"payment_id":{"type":"string","description":"UUID pembayaran pending"}
 		},"required":["payment_id"]}`),
@@ -159,16 +179,21 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 			var p struct {
 				PaymentID string `json:"payment_id"`
 			}
-			if err := json.Unmarshal(args, &p); err != nil || strings.TrimSpace(p.PaymentID) == "" {
-				return "error: payment_id required"
+			if err := json.Unmarshal(args, &p); err != nil || !validUUIDStr(p.PaymentID) {
+				return "error: payment_id (UUID) wajib"
 			}
 			var result string
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
+				// Unlocked read only locates the invoice; amount and
+				// status are re-read under lock below (no TOCTOU on
+				// the values the money math actually uses).
 				var invoiceID string
-				var amount int64
 				if err := tx.QueryRow(ctx, `
-					SELECT invoice_id::text, amount_idr FROM dblessing_payments
-					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID).Scan(&invoiceID, &amount); err != nil {
+					SELECT invoice_id::text FROM dblessing_payments
+					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID).Scan(&invoiceID); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return errStr("klaim pembayaran tidak ditemukan")
+					}
 					return err
 				}
 				var total, paid int64
@@ -180,19 +205,22 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 					return err
 				}
 				if invStatus == "void" {
-					return errStr("invoice is void")
+					return errStr("tagihan sudah dibatalkan (void)")
 				}
+				var lockedInvoice string
+				var amount int64
 				var status string
 				if err := tx.QueryRow(ctx, `
-					SELECT status FROM dblessing_payments WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
-					p.PaymentID, tenantID).Scan(&status); err != nil {
+					SELECT invoice_id::text, amount_idr, status FROM dblessing_payments
+					 WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
+					p.PaymentID, tenantID).Scan(&lockedInvoice, &amount, &status); err != nil {
 					return err
 				}
 				if status != "pending" {
-					return errStr("payment is not pending")
+					return errStr("klaim sudah tidak pending (mungkin sudah diproses)")
 				}
 				if amount > total-paid {
-					return errStr(fmt.Sprintf("amount exceeds remaining balance Rp%d", total-paid))
+					return errStr(fmt.Sprintf("melebihi sisa tagihan %s — klaim ini perlu ditolak di dashboard", formatIDR(total-paid)))
 				}
 				if _, err := tx.Exec(ctx, `
 					UPDATE dblessing_payments
@@ -209,7 +237,7 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 					map[string]any{"invoice_id": invoiceID, "amount_idr": amount}); err != nil {
 					return err
 				}
-				result = fmt.Sprintf("klaim %s disetujui. Sisa tagihan sekarang Rp%d", p.PaymentID, total-paid-amount)
+				result = fmt.Sprintf("klaim %s sebesar %s disetujui. Sisa tagihan sekarang %s", p.PaymentID, formatIDR(amount), formatIDR(total-paid-amount))
 				return nil
 			})
 			if err != nil {
@@ -218,6 +246,139 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				slog.Error("confirm_payment_claim failed", "tenant", tenantID, "err", err)
 				return "error: gagal menyetujui klaim"
+			}
+			return result
+		},
+	}
+}
+
+// listPendingClaimsTool lists pending tenant payment claims — the
+// discovery step confirm/decline need. Staff tier.
+func listPendingClaimsTool(pool *pgxpool.Pool) agentstools.Tool {
+	return agentstools.Tool{
+		Name: "list_pending_claims",
+		Description: "Daftar klaim pembayaran penghuni yang masih pending (menunggu persetujuan), terlama dulu: " +
+			"pembayar, kamar, nominal, metode, bukti ada/tidak. Gunakan sebelum confirm_payment_claim/decline_payment_claim.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50}}}`),
+		Roles:      map[string]bool{"pegawai": true, "client": false, "anon": false, "penyewa": false},
+		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
+			var p struct {
+				Limit *int `json:"limit"`
+			}
+			if len(args) > 0 {
+				if err := json.Unmarshal(args, &p); err != nil {
+					return "error: argumen tidak valid"
+				}
+			}
+			limit := 20
+			if p.Limit != nil {
+				if *p.Limit < 1 || *p.Limit > 50 {
+					return "error: limit harus 1..50"
+				}
+				limit = *p.Limit
+			}
+			var lines []string
+			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
+				rows, err := tx.Query(ctx, `
+					SELECT p.id::text, u.full_name, i.room_label, p.amount_idr, p.method,
+					       p.created_at::date::text, (p.proof_document_id IS NOT NULL)
+					  FROM dblessing_payments p
+					  JOIN dblessing_invoices i ON i.id = p.invoice_id AND i.tenant_id = p.tenant_id
+					  JOIN dblessing_users u ON u.id = i.user_id AND u.tenant_id = i.tenant_id
+					 WHERE p.tenant_id = $1 AND p.status = 'pending'
+					 ORDER BY p.created_at ASC, p.id ASC LIMIT $2`, tenantID, limit)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var payID, name, label, method, created string
+					var amount int64
+					var hasProof bool
+					if err := rows.Scan(&payID, &name, &label, &amount, &method, &created, &hasProof); err != nil {
+						return err
+					}
+					proof := "tanpa bukti"
+					if hasProof {
+						proof = "ada bukti"
+					}
+					lines = append(lines, fmt.Sprintf("%s · %s · %s via %s · klaim %s · %s · payment %s",
+						name, label, formatIDR(amount), methodLabelID(method), created, proof, payID))
+				}
+				return rows.Err()
+			})
+			if err != nil {
+				slog.Error("list_pending_claims failed", "tenant", tenantID, "err", err)
+				return "error: gagal mengambil daftar klaim"
+			}
+			if len(lines) == 0 {
+				return "tidak ada klaim pending"
+			}
+			return strings.Join(lines, "\n")
+		},
+	}
+}
+
+// declinePaymentClaimTool declines a pending tenant claim with a
+// required reason (staff tier; mirrors HTTP payment.decline).
+func declinePaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
+	return agentstools.Tool{
+		Name: "decline_payment_claim",
+		Description: "Menolak klaim pembayaran penghuni yang pending dengan alasan wajib. " +
+			"Konfirmasi dulu ke pengguna sebelum menolak.",
+		Parameters: json.RawMessage(`{"type":"object","properties":{
+			"payment_id":{"type":"string","description":"UUID pembayaran pending"},
+			"reason":{"type":"string","maxLength":1000,"description":"Alasan penolakan (wajib)"}
+		},"required":["payment_id","reason"]}`),
+		Mutating: true,
+		Roles:    map[string]bool{"pegawai": true, "client": false, "anon": false, "penyewa": false},
+		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
+			var p struct {
+				PaymentID string `json:"payment_id"`
+				Reason    string `json:"reason"`
+			}
+			if err := json.Unmarshal(args, &p); err != nil || !validUUIDStr(p.PaymentID) {
+				return "error: payment_id (UUID) wajib"
+			}
+			reason := strings.TrimSpace(p.Reason)
+			if reason == "" || len(reason) > 1000 {
+				return "error: reason wajib (maks 1000 karakter)"
+			}
+			var result string
+			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
+				var status string
+				if err := tx.QueryRow(ctx, `
+					SELECT status FROM dblessing_payments
+					 WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
+					p.PaymentID, tenantID).Scan(&status); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return errStr("klaim pembayaran tidak ditemukan")
+					}
+					return err
+				}
+				if status != "pending" {
+					return errStr("klaim sudah tidak pending (mungkin sudah diproses)")
+				}
+				if _, err := tx.Exec(ctx, `
+					UPDATE dblessing_payments
+					   SET status = 'declined', declined_reason = $3,
+					       confirmed_by = 'agent:decline_payment_claim', updated_at = now()
+					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID, reason); err != nil {
+					return err
+				}
+				if err := writeAgentAudit(ctx, tx, tenantID, "payment.decline_agent", "payment", p.PaymentID,
+					map[string]any{"reason": reason}); err != nil {
+					return err
+				}
+				result = "klaim " + p.PaymentID + " ditolak: " + reason
+				return nil
+			})
+			if err != nil {
+				if msg := errStrMsg(err); msg != "" {
+					return "error: " + msg
+				}
+				slog.Error("decline_payment_claim failed", "tenant", tenantID, "err", err)
+				return "error: gagal menolak klaim"
 			}
 			return result
 		},
@@ -238,7 +399,7 @@ func setReminderTool(pool *pgxpool.Pool) agentstools.Tool {
 				Enabled *bool `json:"enabled"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil || p.Enabled == nil {
-				return "error: enabled (boolean) required"
+				return "error: enabled (true/false) wajib"
 			}
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 				if _, err := tx.Exec(ctx, `
@@ -256,7 +417,7 @@ func setReminderTool(pool *pgxpool.Pool) agentstools.Tool {
 				return "error: gagal mengubah pengaturan pengingat"
 			}
 			if *p.Enabled {
-				return "pengingat email diaktifkan untuk seluruh kos"
+				return "pengingat email diaktifkan untuk seluruh kos (penghuni yang menonaktifkan pengingat di profilnya tetap tidak dikirimi; berlaku mulai pengiriman berikutnya)"
 			}
 			return "pengingat email dinonaktifkan untuk seluruh kos"
 		},

@@ -4,11 +4,57 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// formatIDR renders rupiah Indonesian-style: Rp1.500.000.
+func formatIDR(v int64) string {
+	sign := ""
+	if v < 0 {
+		sign = "-"
+		v = -v
+	}
+	digits := strconv.FormatInt(v, 10)
+	var b strings.Builder
+	b.WriteString(sign)
+	b.WriteString("Rp")
+	for i, c := range digits {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			b.WriteByte('.')
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
+
+// validUUIDStr reports whether s parses as a UUID. Tools validate
+// model-supplied IDs up front so malformed input fails with a clear
+// message instead of a Postgres cast error.
+func validUUIDStr(s string) bool {
+	_, err := uuid.Parse(s)
+	return err == nil
+}
+
+// methodLabelID is the Indonesian label echoed in success strings so
+// staff see the method that was actually recorded.
+func methodLabelID(m string) string {
+	switch m {
+	case "cash":
+		return "tunai"
+	case "qris":
+		return "QRIS"
+	case "transfer":
+		return "transfer bank"
+	default:
+		return "lainnya"
+	}
+}
 
 // Shared helpers for dblessing agent tools. Tools run without a
 // human session identity (Run receives tenantID only), so audit

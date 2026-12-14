@@ -53,6 +53,9 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 				 WHERE p.tenant_id = $1 AND p.idempotency_key = $2 LIMIT 1`,
 				idn.TenantID(), key))
 			if derr == nil {
+				if existing.InvoiceID != req.InvoiceID || existing.AmountIDR != req.AmountIDR || existing.Status != "confirmed" {
+					return errIdempotencyMismatch
+				}
 				out = existing
 				deduped = true
 				return nil
@@ -129,9 +132,10 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
 		if status == "void" {
 			return errInvoiceVoid
 		}
-		if req.AmountIDR > total-paid {
-			return errExceedsRemaining
-		}
+		// Balance guard runs AFTER insertPayment's dedupe (below):
+		// a retry of a successful FULL claim must return the
+		// original pending record, not 400. Returning the error
+		// still rolls the TX back, discarding the fresh insert.
 		var docOwner *string
 		var docKind string
 		err = tx.QueryRow(r.Context(), `
@@ -152,6 +156,9 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
 		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "pending", &payer, &pid)
 		if err != nil {
 			return err
+		}
+		if !wasDeduped && req.AmountIDR > total-paid {
+			return errExceedsRemaining
 		}
 		out = p
 		deduped = wasDeduped
@@ -205,6 +212,10 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		// Money math uses the LOCKED payment row, not the unlocked
+		// first read (which only located the invoice).
+		amount = before.AmountIDR
+		invoiceID = before.InvoiceID
 		if before.Status != "pending" {
 			return errPaymentNotPending
 		}
@@ -387,6 +398,8 @@ func writePaymentErr(w http.ResponseWriter, err error) {
 		records.WriteJSONError(w, http.StatusConflict, "invoice is void")
 	case errors.Is(err, errExceedsRemaining):
 		records.WriteJSONError(w, http.StatusBadRequest, "amount exceeds remaining balance")
+	case errors.Is(err, errIdempotencyMismatch):
+		records.WriteJSONError(w, http.StatusConflict, "idempotency key already used for a different payment")
 	case errors.Is(err, errProofNotOwned):
 		records.WriteJSONError(w, http.StatusBadRequest, "proof_document_id invalid")
 	case errors.Is(err, errPaymentNotPending):

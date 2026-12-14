@@ -34,6 +34,9 @@ func TestAgentToolRolesMatrix(t *testing.T) {
 		"generate_monthly_invoices": {"pegawai": false, "client": false, "anon": false, "penyewa": false, "public": false},
 		"confirm_payment_claim":     {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
 		"set_reminder":              {"pegawai": false, "client": false, "anon": false, "penyewa": false, "public": false},
+		"get_ticket":                {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"list_pending_claims":       {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"decline_payment_claim":     {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
 	}
 	for tool, roles := range matrix {
 		for role, want := range roles {

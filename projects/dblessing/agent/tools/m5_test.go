@@ -75,7 +75,7 @@ func TestRecordRentPaymentTool_DB(t *testing.T) {
 		t.Fatalf("paid=%d want 1500000 (incremented once)", paid)
 	}
 	out = tool.Run(ctx, tenant, json.RawMessage(fmt.Sprintf(`{"invoice_id":%q,"amount_idr":1,"method":"cash","idempotency_key":"agent-test-2"}`, invoiceID)))
-	if !strings.Contains(out, "exceeds remaining") {
+	if !strings.Contains(out, "melebihi sisa tagihan") {
 		t.Fatalf("overpay out=%q", out)
 	}
 	// Audit actor is the agent marker.
@@ -122,11 +122,11 @@ func TestGenerateInvoicesTool_DB(t *testing.T) {
 
 	tool := generateMonthlyInvoicesTool(pool)
 	out := tool.Run(ctx, tenant, json.RawMessage(`{"period_start":"2026-12-01","period_end":"2026-12-31"}`))
-	if !strings.Contains(out, "1 tagihan dibuat, 0 dilewati") {
+	if !strings.Contains(out, "1 tagihan dibuat") || !strings.Contains(out, "0 dilewati") {
 		t.Fatalf("generate out=%q", out)
 	}
 	out = tool.Run(ctx, tenant, json.RawMessage(`{"period_start":"2026-12-01","period_end":"2026-12-31"}`))
-	if !strings.Contains(out, "0 tagihan dibuat, 1 dilewati") {
+	if !strings.Contains(out, "0 tagihan dibuat") || !strings.Contains(out, "1 dilewati") {
 		t.Fatalf("regen out=%q", out)
 	}
 }
@@ -160,7 +160,7 @@ func TestConfirmPaymentClaimTool_DB(t *testing.T) {
 	}
 	// Re-confirm refused.
 	out = tool.Run(ctx, tenant, json.RawMessage(fmt.Sprintf(`{"payment_id":%q}`, payID)))
-	if !strings.Contains(out, "not pending") {
+	if !strings.Contains(out, "sudah tidak pending") {
 		t.Fatalf("reconfirm out=%q", out)
 	}
 }
