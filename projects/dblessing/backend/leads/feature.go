@@ -135,7 +135,7 @@ type createReq struct {
 }
 
 func (h *handler) create(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

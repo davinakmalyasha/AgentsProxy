@@ -372,7 +372,7 @@ func (h *handler) listLeases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) getLease(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -833,7 +833,7 @@ func validationMsg(err error) string {
 // A 200 with lease=null is a normal state (no active lease), not
 // an error — the portal renders the empty state honestly.
 func (h *handler) myLease(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

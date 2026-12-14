@@ -18,6 +18,7 @@ import (
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 )
 
 const featureName = "pricing"
@@ -55,7 +56,7 @@ type pricingItem struct {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

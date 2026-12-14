@@ -16,6 +16,7 @@ import (
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	"github.com/davinakmalyasha/agents-proxy/internal/safefile"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 
 	clientctx "github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	dblauth "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/auth"
@@ -74,7 +75,7 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 	}()
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

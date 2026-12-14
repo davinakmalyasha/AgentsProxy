@@ -42,6 +42,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	dblauth "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/auth"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 )
 
 const featureName = "payments"
@@ -207,7 +208,7 @@ type documentResp struct {
 }
 
 func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -332,7 +333,7 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) downloadProof(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -447,7 +448,7 @@ func scanPayment(row interface{ Scan(dest ...any) error }) (paymentResp, error) 
 var validMethods = map[string]bool{"cash": true, "qris": true, "transfer": true, "other": true}
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

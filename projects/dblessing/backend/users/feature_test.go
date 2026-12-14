@@ -628,3 +628,56 @@ func TestUsers_EmailChangeUnlinksGoogleAndRotation(t *testing.T) {
 		t.Fatalf("google_sub=%q want NULL after unlink", *sub)
 	}
 }
+
+// Forced rotation is enforced server-side: a flagged staff session
+// gets 403 everywhere except the self password patch, and staff
+// self-rotation must prove the CURRENT password (not just step-up).
+func TestUsers_MustChangePasswordGateAndStaffCurrentPassword(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	hash, err := authapi.HashPassword("current-secret-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var staffID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT id::text FROM %s WHERE email='staff@a.test'`,
+		testutil.Table(h.schemaA, "dblessing_users"))).Scan(&staffID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.admin.Exec(ctx, fmt.Sprintf(
+		`UPDATE %s SET password_hash=$1, must_change_password=true WHERE id=$2::uuid`,
+		testutil.Table(h.schemaA, "dblessing_users")), hash, staffID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flagged session: ordinary route 403.
+	code, _, raw := doReq(t, h.router, "GET", "/users", reqOpts{session: h.tokStaffA})
+	if code != http.StatusForbidden {
+		t.Fatalf("flagged GET code=%d body=%s want 403", code, raw)
+	}
+
+	path := "/users/" + staffID
+	// Self patch without current_password → 400.
+	code, _, raw = doReq(t, h.router, "PATCH", path, reqOpts{session: h.tokStaffA,
+		body: `{"password":"new-secret-123"}`})
+	if code != http.StatusBadRequest {
+		t.Fatalf("no-current code=%d body=%s want 400", code, raw)
+	}
+	// Wrong current password → 400.
+	code, _, raw = doReq(t, h.router, "PATCH", path, reqOpts{session: h.tokStaffA,
+		body: `{"password":"new-secret-123","current_password":"salah-sekali"}`})
+	if code != http.StatusBadRequest {
+		t.Fatalf("wrong-current code=%d body=%s want 400", code, raw)
+	}
+	// Correct current password → 200 and the flag clears.
+	code, _, raw = doReq(t, h.router, "PATCH", path, reqOpts{session: h.tokStaffA,
+		body: `{"password":"new-secret-123","current_password":"current-secret-1"}`})
+	if code != http.StatusOK {
+		t.Fatalf("correct-current code=%d body=%s want 200", code, raw)
+	}
+	code, _, raw = doReq(t, h.router, "GET", "/users", reqOpts{session: h.tokStaffA})
+	if code != http.StatusOK {
+		t.Fatalf("post-rotation GET code=%d body=%s want 200 (flag cleared)", code, raw)
+	}
+}

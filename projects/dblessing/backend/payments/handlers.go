@@ -98,7 +98,7 @@ var errProofNotOwned = errors.New("proof document not owned by payer")
 // claim submits a tenant payment claim (pending + proof). Pending
 // claims do not reduce the balance until staff approve.
 func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

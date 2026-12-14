@@ -234,7 +234,7 @@ func escapeLike(s string) string {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -324,7 +324,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -386,8 +386,9 @@ type patchReq struct {
 	EmailRemindersEnabled *bool   `json:"email_reminders_enabled"`
 	Role                  *string `json:"role"`
 	MFACode               *string `json:"mfa_code"`
-	// CurrentPassword is required only for the penyewa
-	// must-change-password rotation path (see patch doc).
+	// CurrentPassword is required whenever a user rotates their OWN
+	// password (any role; see patch doc). Owner resets of other
+	// accounts do not send it.
 	CurrentPassword *string `json:"current_password"`
 	// UnlinkGoogle (owner only) clears google_sub and revokes
 	// sessions — the remediation for a wrongly linked identity.
@@ -406,7 +407,7 @@ var (
 // step-up when the password changes. Penyewa self-service
 // (phone/reminders): no step-up (nothing security-critical changes).
 func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -517,12 +518,15 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		}
 		before = u
 
-		if idn.Role == dblauth.RolePenyewa && req.Password != nil {
-			// Must-change rotation only: the account was flagged at
-			// creation/reset, and the caller must prove the current
-			// (owner-chosen) password. This is the one path where a
-			// penyewa may set their own password.
-			if !u.MustChangePassword {
+		if req.Password != nil && isSelf {
+			// Self-service rotation (any role) must prove knowledge
+			// of the CURRENT password — a stolen session inside the
+			// step-up window must not silently take over the account.
+			// Penyewa may only rotate when flagged must-change (the
+			// forced-rotation path); staff self-rotation always
+			// requires the current password. Owners resetting
+			// SOMEONE ELSE's password skip this (step-up covers it).
+			if idn.Role == dblauth.RolePenyewa && !u.MustChangePassword {
 				return errFieldNotAllowed
 			}
 			if req.CurrentPassword == nil || *req.CurrentPassword == "" {

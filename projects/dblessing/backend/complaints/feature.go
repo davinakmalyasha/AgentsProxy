@@ -120,7 +120,7 @@ func isStaff(idn *clientctx.Identity) bool {
 
 // requireTenantOrStaff admits penyewa + staff sessions for scoped reads.
 func requireTenantOrStaff(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return nil
 	}
@@ -147,7 +147,7 @@ type createReq struct {
 }
 
 func (h *handler) create(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

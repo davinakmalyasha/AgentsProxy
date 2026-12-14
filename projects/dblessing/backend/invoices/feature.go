@@ -118,7 +118,7 @@ func scanInvoice(row interface{ Scan(dest ...any) error }) (invoiceResp, error) 
 }
 
 func (h *handler) requireRead(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return nil
 	}
@@ -567,7 +567,7 @@ func validationMsg(err error) string {
 // public facilities projection deliberately excludes these; a
 // logged-in penyewa needs them to pay. Penyewa session only.
 func (h *handler) paymentInstructions(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}

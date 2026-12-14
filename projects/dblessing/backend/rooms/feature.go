@@ -69,7 +69,7 @@ type handler struct {
 // requireRead admits staff sessions and client tokens (business-data
 // tier). Penyewa/public are refused.
 func requireRead(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return nil
 	}
