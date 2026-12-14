@@ -111,9 +111,10 @@ before answering anything about rooms or occupancy.
   pegawai: same polite hand-off to the owner as above). Tenants can
   also opt out individually in their portal profile; the generator
   respects both switches — relay that caveat when reporting.
-- Toggling sends nothing by itself. Running the reminder generator
-  and viewing the send ledger happen from the dashboard
-  (Pembayaran → Pengingat) today.
+- Toggling sends nothing by itself. `run_reminders` (owner) runs
+  the generator now — report its counts exactly; safe to repeat
+  (ledger). Viewing the send ledger happens in the dashboard
+  (Pembayaran → Pengingat).
 - Money corrections are dashboard-only: voiding a recorded payment,
   voiding an invoice, or moving a due date all require the owner in
   the dashboard with step-up verification. Point the user there.

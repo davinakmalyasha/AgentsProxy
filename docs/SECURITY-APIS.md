@@ -27,16 +27,22 @@ Two divergences from the dblessing HTTP surfaces are explicitly
 accepted here, because agent tools receive no human session identity
 (`Run(ctx, tenantID, args)`) and therefore cannot enforce step-up:
 
-1. **Step-up bypass (accepted risk).** HTTP `POST /invoices/generate`
-   and settings patches require owner role + recent-auth + MFA
-   step-up. The agent equivalents (`generate_monthly_invoices`,
-   `set_reminder`) require only the owner toolset. A stolen but valid
-   owner session could bulk-generate invoices or toggle reminders
-   from chat where HTTP would demand fresh auth. Mitigations in
-   place: owner-only tool visibility, confirm-then-execute skill
-   procedures, full audit rows (generated invoice IDs captured),
-   and idempotent generation. Revisit if/when session identity is
-   threaded into tool context.
+1. **Step-up parity via session recency (narrowed in M7).** HTTP
+   `POST /invoices/generate` and settings patches require owner role
+   + recent-auth + MFA step-up. Agent equivalents
+   (`generate_monthly_invoices`, `set_reminder`, `run_reminders`)
+   cannot supply an MFA code through chat, so the platform gates
+   execution instead: the staff-chat handler marks the turn with
+   session recency (`SessionRecent`), and the ADK tool wrapper
+   refuses every `Mutating` tool when the session is stale (read
+   tools keep working; the user is told to re-login). A
+   stolen-but-stale owner session therefore cannot mutate money
+   state from chat either. Residual divergence: a FRESH session
+   (recent window) still skips the per-action MFA code HTTP
+   demands — accepted for chat ergonomics, mitigated by owner-only
+   visibility, confirm-then-execute skills, full audit rows
+   (generated invoice IDs captured; inducing email+role stamped
+   into audit after_data since M7) and idempotent generation.
 2. **Indirect prompt injection via tenant-written content (accepted
    risk, mitigated procedurally).** Penyewa-controlled ticket titles
    and names reach the model as tool results. The persona + skills

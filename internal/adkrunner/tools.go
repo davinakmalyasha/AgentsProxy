@@ -48,6 +48,12 @@ func adaptTool(t agentstools.Tool, tenantID string) (tool.Tool, error) {
 			InputSchema: schema,
 		},
 		func(toolCtx agent.Context, args map[string]any) (map[string]any, error) {
+			// Step-up parity for chat: a session outside the recent-auth
+			// window keeps read tools but cannot mutate. Enforced at
+			// execution (the cached toolset is shared across turns).
+			if t.Mutating && !agentstools.RecentSessionFromContext(toolCtx) {
+				return map[string]any{"result": "Error: sesi Anda sudah tidak baru — tindakan yang mengubah data dinonaktifkan. Masuk kembali (kata sandi/kode MFA) lalu coba lagi."}, nil
+			}
 			raw, err := json.Marshal(args)
 			if err != nil {
 				return map[string]any{"result": "Error: could not encode arguments: " + err.Error()}, nil

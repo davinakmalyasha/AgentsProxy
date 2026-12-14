@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -80,6 +81,21 @@ func errorsAsStrErr(err error) (strErr, bool) {
 // mutation back with it (fail-closed forensics, same rule as the
 // HTTP features).
 func writeAgentAudit(ctx context.Context, tx pgx.Tx, tenantID, action, entityType, entityID string, after any) error {
+	// Attribute the inducing human when the runner threaded one
+	// (session email + role): distinguish owner-vs-pegawai chat
+	// actions in forensics while keeping actor_user_id='agent' as
+	// the channel marker.
+	if email, role, ok := agentstools.ActorFromContext(ctx); ok {
+		if m, isMap := after.(map[string]any); isMap {
+			cp := make(map[string]any, len(m)+2)
+			for k, v := range m {
+				cp[k] = v
+			}
+			cp["actor_email"] = email
+			cp["actor_role"] = role
+			after = cp
+		}
+	}
 	afterJSON, err := json.Marshal(after)
 	if err != nil {
 		return err

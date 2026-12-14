@@ -40,6 +40,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	"github.com/davinakmalyasha/agents-proxy/internal/middleware"
 	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
+	"github.com/davinakmalyasha/agents-proxy/internal/projecthooks"
 	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 )
 
@@ -63,6 +64,14 @@ func newHandler(deps features.BuilderDeps) *handler {
 
 func routes(r chi.Router, deps features.BuilderDeps) {
 	h := newHandler(deps)
+	// Agent-tool seam (run_reminders): captured with the real
+	// pool+mailer so chat runs deliver identically to dashboard runs.
+	projecthooks.DblessingRunReminders = func(ctx context.Context, tenantID string) (projecthooks.ReminderRunSummary, error) {
+		s, err := h.generateForTenant(ctx, tenantID, dblshared.AuditActor{Role: "agent"})
+		return projecthooks.ReminderRunSummary{
+			Examined: s.Examined, Sent: s.Sent, Skipped: s.Skipped, Failed: s.Failed, Dead: s.Dead,
+		}, err
+	}
 	r.Post("/run", h.run)
 	r.Get("/", h.listSends)
 }

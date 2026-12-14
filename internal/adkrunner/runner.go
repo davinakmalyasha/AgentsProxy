@@ -529,6 +529,9 @@ func (r *Runner) RunWithToolsRole(ctx context.Context, clientID, tenantID, verti
 	// and the platform cap. Handlers map DeadlineExceeded to 504.
 	ctx, cancel := context.WithTimeout(ctx, TurnTimeout)
 	defer cancel()
+	// Attribute tool-driven mutations to the inducing user (audit
+	// trails in project tools read this from ctx).
+	ctx = agentstools.WithActor(ctx, userName, role)
 	project := r.projectFor(tenantID)
 	// Tenant identity for shared text: the project's display and contact,
 	// falling back to the tenant slug and the platform default. For

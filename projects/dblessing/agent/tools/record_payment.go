@@ -10,6 +10,7 @@ import (
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,13 +70,14 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 			}
 
 			var result string
+			var notifyUID, notifyTag string
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 				var total, paid int64
-				var status string
+				var status, invUser string
 				if err := tx.QueryRow(ctx, `
-					SELECT total_idr, paid_idr, status FROM dblessing_invoices
+					SELECT total_idr, paid_idr, status, user_id::text FROM dblessing_invoices
 					 WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
-					p.InvoiceID, tenantID).Scan(&total, &paid, &status); err != nil {
+					p.InvoiceID, tenantID).Scan(&total, &paid, &status, &invUser); err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
 						return errStr("tagihan tidak ditemukan")
 					}
@@ -130,6 +132,13 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 					p.InvoiceID, tenantID, p.AmountIDR); err != nil {
 					return err
 				}
+				notifyUID = invUser
+				notifyTag = "payment:" + payID + ":recorded"
+				notifyBody := fmt.Sprintf("Pembayaran %s untuk tagihan ini telah dikonfirmasi. Terima kasih!", formatIDR(p.AmountIDR))
+				if err := dblshared.InsertNotification(ctx, tx, tenantID, notifyUID, "payment",
+					"Pembayaran tercatat", notifyBody, "/penghuni/pembayaran", notifyTag); err != nil {
+					return err
+				}
 				if err := writeAgentAudit(ctx, tx, tenantID, "payment.record_agent", "payment", payID,
 					map[string]any{"invoice_id": p.InvoiceID, "amount_idr": p.AmountIDR, "method": method}); err != nil {
 					return err
@@ -143,6 +152,13 @@ func recordRentPaymentTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				slog.Error("record_rent_payment failed", "tenant", tenantID, "err", err)
 				return "error: gagal mencatat pembayaran"
+			}
+			if err == nil && notifyUID != "" {
+				dblshared.DispatchPush(ctx, pool, tenantID, []dblshared.PushJob{{
+					UserID: notifyUID, Title: "Pembayaran tercatat",
+					Body: "Pembayaran Anda telah dikonfirmasi. Buka portal untuk detail.",
+					URL:  "/penghuni/pembayaran", Tag: notifyTag,
+				}})
 			}
 			return result
 		},
