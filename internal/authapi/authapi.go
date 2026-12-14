@@ -50,6 +50,12 @@ type Auth struct {
 	RDB       *redis.Client
 	Providers map[string]Provider
 
+	// Google sign-in (optional; see google.go). Empty client ID =
+	// disabled (the /google route answers 503).
+	googleClientID  string
+	googleClientIDs map[string]string
+	googleVerifier  GoogleVerifier
+
 	// LoginRatePerMinute bounds attempts per tenant/email per minute.
 	// It is a per-account limit on purpose: the pre-auth IP limiter
 	// cannot see the account, and on Vercel every request shares the
@@ -110,6 +116,7 @@ func (a *Auth) authDB() *pgxpool.Pool {
 func (a *Auth) Routes() http.Handler {
 	r := chi.NewRouter()
 	r.Post("/login", a.login)
+	r.Post("/google", a.googleLogin)
 	r.Post("/login/mfa", a.loginMFA)
 	r.Post("/logout", a.logout)
 	r.Get("/me", a.me)
@@ -300,14 +307,23 @@ func (a *Auth) revokeUserSessions(ctx context.Context, tenantID, userID string) 
 }
 
 func (a *Auth) createStaffSession(ctx context.Context, tenantID, userID string) (string, bool, error) {
+	return a.createStaffSessionWithMethod(ctx, tenantID, userID, "password")
+}
+
+// createStaffSessionWithMethod records HOW the session was proven
+// (password | mfa | google) so staff_session_recent step-up checks
+// can refuse Google-direct sessions (see migration 124). Google
+// sessions are fully authenticated — they just are not step-up
+// eligible until password/MFA re-proof.
+func (a *Auth) createStaffSessionWithMethod(ctx context.Context, tenantID, userID, method string) (string, bool, error) {
 	raw, tokenHash, err := GenerateSessionToken()
 	if err != nil {
 		return "", false, err
 	}
 	var sessionID *string
 	if err := a.authDB().QueryRow(ctx,
-		`SELECT private.staff_session_create($1, $2::uuid, $3, now() + $4::interval)::text`,
-		tenantID, userID, tokenHash, SessionTTL.String(),
+		`SELECT private.staff_session_create_m($1, $2::uuid, $3, now() + $4::interval, $5)::text`,
+		tenantID, userID, tokenHash, SessionTTL.String(), method,
 	).Scan(&sessionID); err != nil {
 		return "", false, err
 	}
@@ -591,6 +607,10 @@ func (a *Auth) register(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ok, err := a.verifyMFACode(r.Context(), u.TenantID, u.ID, req.Code)
+		if errors.Is(err, ErrMFATooManyAttempts) {
+			writeErr(w, http.StatusTooManyRequests, "too many attempts")
+			return
+		}
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
 			return

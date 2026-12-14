@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/safe"
 	"github.com/davinakmalyasha/agents-proxy/internal/usage"
 )
@@ -443,6 +444,16 @@ func requireActor(w http.ResponseWriter, r *http.Request) *caller {
 	c := callerFromCtx(r.Context())
 	if c == nil {
 		writeJSONError(w, http.StatusUnauthorized, "identity not resolved")
+		return nil
+	}
+	// Fail closed on roles outside the platform vocabulary. Projects
+	// may mint session roles this shared surface never heard of
+	// (dblessing's "penyewa"); those principals must not inherit
+	// staff-tier records access. Public stays read-only below.
+	switch c.Role {
+	case clientctx.RoleOwner, clientctx.RoleStaff, clientctx.RoleClient, clientctx.RolePublic:
+	default:
+		writeJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return nil
 	}
 	if c.Public && r.Method != http.MethodGet && r.Method != http.MethodHead {

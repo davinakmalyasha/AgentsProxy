@@ -18,6 +18,11 @@ type caller struct {
 	TenantID string
 	ClientID string
 	Public   bool
+	// Role is the resolved session/client role, kept so requireActor
+	// can fail closed on roles this shared surface does not know
+	// (e.g. a project-specific tenant role like "penyewa" must never
+	// inherit staff-tier records access by default).
+	Role string
 }
 
 // callerFromCtx returns nil when no identity has been resolved. A public
@@ -43,5 +48,6 @@ func callerFromCtx(ctx context.Context) *caller {
 		TenantID: tenantID,
 		ClientID: clientID,
 		Public:   id.Role == clientctx.RolePublic,
+		Role:     id.Role,
 	}
 }

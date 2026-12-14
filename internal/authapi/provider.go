@@ -26,6 +26,10 @@ type User struct {
 	// on the next request.
 	Vertical string   `json:"vertical,omitempty"`
 	Features []string `json:"features,omitempty"`
+	// MustChangePassword is set when the current password was chosen
+	// by someone else (owner-created account, admin reset). Omitempty:
+	// providers without the concept simply omit it.
+	MustChangePassword bool `json:"must_change_password,omitempty"`
 	// ClientID is the tenant's clients.id, used to attribute staff
 	// business writes to the same client the tenant's token belongs to.
 	// It is internal and not part of /auth/me.
@@ -86,6 +90,25 @@ type Provider interface {
 	// Register creates a user in the project's own table. The platform has
 	// already checked the caller's owner session and hashed the password.
 	Register(ctx context.Context, tenantID string, in RegisterInput) (User, error)
+}
+
+// GoogleProvider is an optional Provider extension for Google
+// sign-in. ResolveGoogleUser receives only tokens the platform has
+// already verified (signature, audience, expiry, verified email).
+//
+// Contract — NO just-in-time registration:
+//   - Resolve by google_sub first. A linked, active user returns
+//     their normal profile projection (same shape as Profile).
+//   - Otherwise resolve by the verified email: if that account
+//     exists, is active, and has no google_sub yet, LINK the sub to
+//     it (and record the link in the project's own audit log);
+//     return the profile.
+//   - Every other case (unknown email, inactive account, sub
+//     conflict, cross-tenant) returns ErrInvalidCredentials.
+//     Accounts are pre-created by the project owner; Google never
+//     mints a new identity.
+type GoogleProvider interface {
+	ResolveGoogleUser(ctx context.Context, tenantID, googleSub, email string) (User, error)
 }
 
 // SchemaAwareProvider is an optional Provider extension. The session

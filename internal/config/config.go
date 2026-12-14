@@ -171,6 +171,13 @@ type Config struct {
 	// Google OAuth client ID (aud) for agency "Continue with Google".
 	// Empty disables POST /api/v1/auth/google (503).
 	GoogleClientID string
+	// FrontendURL is the public app base for email CTA links
+	// (project reminder emails). Empty omits links, never fakes them.
+	FrontendURL string
+	// D'Blessing Google OAuth client ID (aud), bound to the dblessing
+	// tenant specifically so agency and kos audiences never collapse
+	// into one shared credential. Optional; empty = default ID only.
+	DblessingGoogleClientID string
 	// Resend email is the agency's only automated channel (OTP, password
 	// reset, portal events). Empty fails closed outside development.
 	ResendAPIKey string
@@ -225,45 +232,47 @@ func Load() (*Config, error) {
 		frontendDefault = "http://localhost:3000"
 	}
 	c := &Config{
-		Port:                getenv("PORT", "8080"),
-		Env:                 env,
-		DatabaseURL:         os.Getenv("DATABASE_URL"),
-		PlatformDatabaseURL: strings.TrimSpace(os.Getenv("PLATFORM_DATABASE_URL")),
-		AgencyDatabaseURL:   strings.TrimSpace(os.Getenv("AGENCY_DATABASE_URL")),
-		AuthDatabaseURL:     strings.TrimSpace(os.Getenv("AUTH_DATABASE_URL")),
-		DatabaseAdminURL:    os.Getenv("DATABASE_ADMIN_URL"),
-		ExpectedDBRef:       strings.TrimSpace(os.Getenv("EXPECTED_DB_REF")),
-		RedisURL:            getenv("REDIS_URL", "localhost:6379"),
-		LLMBaseURL:          getenv("LLM_BASE_URL", "https://opencode.ai/inference/go/openai/v1"),
-		LLMAPIKey:           os.Getenv("LLM_API_KEY"),
-		LLMModel:            getenv("LLM_MODEL", "hy4-flash"),
-		LLMFallbackModel:    strings.TrimSpace(os.Getenv("LLM_FALLBACK_MODEL")),
-		AdminAPIKey:         os.Getenv("ADMIN_API_KEY"),
-		MFAEncryptionKey:    strings.TrimSpace(os.Getenv("MFA_ENCRYPTION_KEY")),
-		ReportWorkerToken:   os.Getenv("REPORT_WORKER_TOKEN"),
-		AllowOrigins:        splitCSV(getenv("ALLOW_ORIGINS", "*")),
-		TrustedProxyCIDRs:   splitCSV(getenv("TRUSTED_PROXY_CIDRS", "")),
-		TrustedProxyMode:    strings.ToLower(strings.TrimSpace(os.Getenv("TRUSTED_PROXY_MODE"))),
-		SentryDSN:           os.Getenv("SENTRY_DSN"),
-		SentryEnv:           getenv("SENTRY_ENV", ""),
-		SentryRelease:       getenv("SENTRY_RELEASE", ""),
-		SupabaseURL:         strings.TrimRight(getenv("SUPABASE_URL", ""), "/"),
-		SupabaseStorageKey:  os.Getenv("SUPABASE_STORAGE_KEY"),
-		ReportBucket:        getenv("REPORT_BUCKET", "reports"),
-		AgencyJWTSecret:     os.Getenv("JWT_SECRET"),
-		AgencyFrontend:      frontendURL(env, frontendDefault),
-		PublicAPIHost:       strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
-		GoogleClientID:      strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
-		ResendAPIKey:        os.Getenv("RESEND_API_KEY"),
-		EmailFrom:           getenv("EMAIL_FROM", "DFD Agency <hello@dfdagency.com>"),
-		TelegramBotToken:    strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		TelegramChatID:      strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
-		VAPIDPublicKey:      os.Getenv("VAPID_PUBLIC_KEY"),
-		VAPIDPrivateKey:     os.Getenv("VAPID_PRIVATE_KEY"),
-		VAPIDSubject:        getenv("VAPID_SUBJECT", "mailto:admin@localhost"),
-		DFDRevalidateURL:    strings.TrimRight(strings.TrimSpace(os.Getenv("DFD_REVALIDATE_URL")), "/"),
-		DFDRevalidateSecret: strings.TrimSpace(os.Getenv("DFD_REVALIDATE_SECRET")),
-		TurnstileSecretKey:  strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
+		Port:                    getenv("PORT", "8080"),
+		Env:                     env,
+		DatabaseURL:             os.Getenv("DATABASE_URL"),
+		PlatformDatabaseURL:     strings.TrimSpace(os.Getenv("PLATFORM_DATABASE_URL")),
+		AgencyDatabaseURL:       strings.TrimSpace(os.Getenv("AGENCY_DATABASE_URL")),
+		AuthDatabaseURL:         strings.TrimSpace(os.Getenv("AUTH_DATABASE_URL")),
+		DatabaseAdminURL:        os.Getenv("DATABASE_ADMIN_URL"),
+		ExpectedDBRef:           strings.TrimSpace(os.Getenv("EXPECTED_DB_REF")),
+		RedisURL:                getenv("REDIS_URL", "localhost:6379"),
+		LLMBaseURL:              getenv("LLM_BASE_URL", "https://opencode.ai/inference/go/openai/v1"),
+		LLMAPIKey:               os.Getenv("LLM_API_KEY"),
+		LLMModel:                getenv("LLM_MODEL", "hy4-flash"),
+		LLMFallbackModel:        strings.TrimSpace(os.Getenv("LLM_FALLBACK_MODEL")),
+		AdminAPIKey:             os.Getenv("ADMIN_API_KEY"),
+		MFAEncryptionKey:        strings.TrimSpace(os.Getenv("MFA_ENCRYPTION_KEY")),
+		ReportWorkerToken:       os.Getenv("REPORT_WORKER_TOKEN"),
+		AllowOrigins:            splitCSV(getenv("ALLOW_ORIGINS", "*")),
+		TrustedProxyCIDRs:       splitCSV(getenv("TRUSTED_PROXY_CIDRS", "")),
+		TrustedProxyMode:        strings.ToLower(strings.TrimSpace(os.Getenv("TRUSTED_PROXY_MODE"))),
+		SentryDSN:               os.Getenv("SENTRY_DSN"),
+		SentryEnv:               getenv("SENTRY_ENV", ""),
+		SentryRelease:           getenv("SENTRY_RELEASE", ""),
+		SupabaseURL:             strings.TrimRight(getenv("SUPABASE_URL", ""), "/"),
+		SupabaseStorageKey:      os.Getenv("SUPABASE_STORAGE_KEY"),
+		ReportBucket:            getenv("REPORT_BUCKET", "reports"),
+		AgencyJWTSecret:         os.Getenv("JWT_SECRET"),
+		AgencyFrontend:          frontendURL(env, frontendDefault),
+		PublicAPIHost:           strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
+		GoogleClientID:          strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
+		DblessingGoogleClientID: strings.TrimSpace(os.Getenv("DBLESSING_GOOGLE_CLIENT_ID")),
+		FrontendURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("FRONTEND_URL")), "/"),
+		ResendAPIKey:            os.Getenv("RESEND_API_KEY"),
+		EmailFrom:               getenv("EMAIL_FROM", "DFD Agency <hello@dfdagency.com>"),
+		TelegramBotToken:        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		TelegramChatID:          strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
+		VAPIDPublicKey:          os.Getenv("VAPID_PUBLIC_KEY"),
+		VAPIDPrivateKey:         os.Getenv("VAPID_PRIVATE_KEY"),
+		VAPIDSubject:            getenv("VAPID_SUBJECT", "mailto:admin@localhost"),
+		DFDRevalidateURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("DFD_REVALIDATE_URL")), "/"),
+		DFDRevalidateSecret:     strings.TrimSpace(os.Getenv("DFD_REVALIDATE_SECRET")),
+		TurnstileSecretKey:      strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY")),
 	}
 	// Numeric knobs are strict: a typo or a negative value is a boot
 	// error, never a silent fallback to a different limit. A silent

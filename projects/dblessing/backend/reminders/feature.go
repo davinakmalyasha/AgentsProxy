@@ -1,0 +1,600 @@
+// Package reminders generates rent-payment reminders for
+// D'Blessing from unpaid invoices.
+//
+// Design: a stage matrix over days-until-due (H-3 email, H-1 inbox,
+// due-date email, H+3 email + staff inbox, H+7 final email + owner
+// inbox). Delivery is ledger-first: a dblessing_reminder_sends row
+// is claimed under its unique (invoice, stage, channel) key BEFORE
+// any send, so re-running the generator can never double-send.
+// Email failures retry on later runs (max 3 attempts, then dead);
+// unconfigured mailer / disabled preferences record
+// skipped_not_configured instead of pretending. Paid invoices
+// self-skip (remaining = 0 exits the candidate set entirely).
+//
+// Trigger today: POST /reminders/run (owner + step-up). A scheduled
+// trigger (pg_cron -> internal endpoint) joins when the owner
+// approves production scheduling; manual runs are always safe to
+// repeat because of the ledger.
+package reminders
+
+import (
+	"context"
+	"errors"
+	"html"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
+	"github.com/davinakmalyasha/agents-proxy/internal/features"
+	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
+	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
+)
+
+const featureName = "reminders"
+
+func init() { Register() }
+
+// Register registers the reminders feature.
+func Register() {
+	features.RegisterProject("dblessing", "property", features.Feature{
+		Name:          featureName,
+		VerticalSlugs: []string{"property"},
+		Routes:        routes,
+	})
+}
+
+func routes(r chi.Router, deps features.BuilderDeps) {
+	h := &handler{pool: deps.Pool, auth: deps.Auth, mailer: deps.Mailer, frontendURL: deps.FrontendURL}
+	r.Post("/run", h.run)
+	r.Get("/", h.listSends)
+}
+
+type handler struct {
+	pool        *pgxpool.Pool
+	auth        *authapi.Auth
+	mailer      features.Mailer
+	frontendURL string
+}
+
+type stageDef struct {
+	name       string
+	threshold  int // send when daysUntilDue <= threshold
+	email      bool
+	inboxSelf  bool
+	inboxStaff bool // all active staff (owner+pegawai)
+	inboxOwner bool // owners only
+}
+
+var stages = []stageDef{
+	{name: "h_minus_3", threshold: 3, email: true},
+	{name: "h_minus_1", threshold: 1, inboxSelf: true},
+	{name: "due", threshold: 0, email: true},
+	{name: "h_plus_3", threshold: -3, email: true, inboxStaff: true},
+	{name: "h_plus_7", threshold: -7, email: true, inboxOwner: true},
+}
+
+func targetStage(daysUntilDue int) *stageDef {
+	var target *stageDef
+	for i := range stages {
+		if daysUntilDue <= stages[i].threshold {
+			target = &stages[i]
+		}
+	}
+	return target
+}
+
+var wib *time.Location
+
+func init() {
+	loc, err := time.LoadLocation("Asia/Jakarta")
+	if err != nil {
+		loc = time.FixedZone("WIB", 7*3600)
+	}
+	wib = loc
+}
+
+func todayWIB() time.Time {
+	now := time.Now().In(wib)
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+type runSummary struct {
+	Examined int      `json:"examined"`
+	Sent     int      `json:"sent"`
+	Skipped  int      `json:"skipped"`
+	Failed   int      `json:"failed"`
+	Dead     int      `json:"dead"`
+	Stages   []string `json:"stages_reached,omitempty"`
+}
+
+type runReq struct {
+	MFACode *string `json:"mfa_code"`
+}
+
+func (h *handler) run(w http.ResponseWriter, r *http.Request) {
+	idn := records.RequireStaffOwner(w, r)
+	if idn == nil {
+		return
+	}
+	var req runReq
+	if r.ContentLength > 0 {
+		if !dblshared.DecodeStrict(w, r, &req) {
+			return
+		}
+	}
+	code := ""
+	if req.MFACode != nil {
+		code = *req.MFACode
+	}
+	if !h.requireStepUp(w, r, idn, code) {
+		return
+	}
+	summary, err := h.generate(r, idn)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, summary)
+}
+
+func (h *handler) requireStepUp(w http.ResponseWriter, r *http.Request, idn *clientctx.Identity, code string) bool {
+	return dblshared.RequireStepUp(h.auth, w, r, idn, code)
+}
+
+type invoiceCtx struct {
+	invoiceID, userID, email, roomLabel string
+	periodStart, dueDate                string
+	remaining                           int64
+	userRemindersEnabled                bool
+}
+
+func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary, error) {
+	ctx := r.Context()
+	today := todayWIB()
+	var summary runSummary
+
+	// Phase A: load candidates + settings, claim ledger rows, write
+	// inbox notifications — all in one TX per invoice batch run.
+	type pendingEmail struct {
+		ledgerID string
+		inv      invoiceCtx
+		stage    stageDef
+		attempts int
+	}
+	var pending []pendingEmail
+	var kosName, qrisURL, bankText, waNumber string
+	var globalEmailEnabled bool
+
+	err := records.WithTenantTx(ctx, h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		var sName, sQRIS, sBank, sWA string
+		// Absent settings row = schema defaults (reminders enabled),
+		// not disabled. Only an explicit false row turns email off.
+		sEmail := true
+		err := tx.QueryRow(ctx, `
+			SELECT COALESCE(kos_name,''), COALESCE(qris_image_url,''), COALESCE(bank_instructions,''),
+			       COALESCE(whatsapp,''), reminder_email_enabled
+			  FROM dblessing_settings WHERE tenant_id = $1`, idn.TenantID()).
+			Scan(&sName, &sQRIS, &sBank, &sWA, &sEmail)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		kosName, qrisURL, bankText, waNumber, globalEmailEnabled = sName, sQRIS, sBank, sWA, sEmail
+		if kosName == "" {
+			kosName = "D'Blessing Kost"
+		}
+
+		rows, err := tx.Query(ctx, `
+			SELECT i.id::text, i.user_id::text, COALESCE(u.email,''), i.room_label,
+			       i.period_start::text, i.due_date::text, (i.total_idr - i.paid_idr),
+			       COALESCE(u.email_reminders_enabled, true)
+			  FROM dblessing_invoices i
+			  JOIN dblessing_users u ON u.id = i.user_id AND u.tenant_id = i.tenant_id
+			 WHERE i.tenant_id = $1 AND i.status = 'issued' AND i.paid_idr < i.total_idr
+			 ORDER BY i.due_date, i.id`, idn.TenantID())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var invoices []invoiceCtx
+		for rows.Next() {
+			var inv invoiceCtx
+			if err := rows.Scan(&inv.invoiceID, &inv.userID, &inv.email, &inv.roomLabel,
+				&inv.periodStart, &inv.dueDate, &inv.remaining, &inv.userRemindersEnabled); err != nil {
+				return err
+			}
+			invoices = append(invoices, inv)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+
+		// Staff/owner recipient lists (active sessions only matter
+		// insofar as inbox rows exist for them).
+		staffIDs, err := queryUserIDs(ctx, tx, idn.TenantID(), "IN ('owner','pegawai')")
+		if err != nil {
+			return err
+		}
+		ownerIDs, err := queryUserIDs(ctx, tx, idn.TenantID(), "= 'owner'")
+		if err != nil {
+			return err
+		}
+
+		for _, inv := range invoices {
+			summary.Examined++
+			due, err := time.Parse("2006-01-02", inv.dueDate)
+			if err != nil {
+				continue
+			}
+			daysUntilDue := int(due.Sub(today).Hours() / 24)
+			st := targetStage(daysUntilDue)
+			if st == nil {
+				continue
+			}
+			summary.Stages = append(summary.Stages, st.name)
+
+			channels := []string{}
+			if st.email {
+				channels = append(channels, "email")
+			}
+			if st.inboxSelf || st.inboxStaff || st.inboxOwner {
+				channels = append(channels, "inbox")
+			}
+			for _, ch := range channels {
+				// Claim (or fetch existing retryable) ledger row.
+				var ledgerID, status string
+				var attempts int
+				err := tx.QueryRow(ctx, `
+					INSERT INTO dblessing_reminder_sends (tenant_id, invoice_id, stage, channel)
+					VALUES ($1,$2::uuid,$3,$4)
+					ON CONFLICT (tenant_id, invoice_id, stage, channel) DO NOTHING
+					RETURNING id::text`, idn.TenantID(), inv.invoiceID, st.name, ch).
+					Scan(&ledgerID)
+				fresh := err == nil
+				if errors.Is(err, pgx.ErrNoRows) {
+					// Existing row: fetch its state.
+					err = tx.QueryRow(ctx, `
+						SELECT id::text, status, attempts FROM dblessing_reminder_sends
+						 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND stage = $3 AND channel = $4`,
+						idn.TenantID(), inv.invoiceID, st.name, ch).Scan(&ledgerID, &status, &attempts)
+					if err != nil {
+						return err
+					}
+				} else if err != nil {
+					return err
+				}
+				if !fresh {
+					switch {
+					case status == "sent" || status == "dead":
+						summary.Skipped++
+						continue
+					case status == "claimed":
+						// Crashed between claim and send in an
+						// earlier run: treat as retryable.
+					case status == "failed" && attempts >= 3:
+						summary.Dead++
+						continue
+					case status == "failed" || status == "skipped_not_configured":
+						// retryable below
+					default:
+						continue
+					}
+				}
+
+				if ch == "inbox" {
+					// Inbox delivery == writing the notification
+					// rows in THIS tx; ledger flips to sent here.
+					recipients := []string{}
+					if st.inboxSelf {
+						recipients = append(recipients, inv.userID)
+					}
+					if st.inboxStaff {
+						recipients = append(recipients, staffIDs...)
+					}
+					if st.inboxOwner {
+						recipients = append(recipients, ownerIDs...)
+					}
+					title, body := inboxCopy(kosName, inv, *st, daysUntilDue)
+					for _, uid := range recipients {
+						if _, err := tx.Exec(ctx, `
+							INSERT INTO dblessing_notifications
+							  (tenant_id, user_id, kind, title, body, link, dedupe_key)
+							VALUES ($1,$2::uuid,'reminder',$3,$4,'/penghuni/pembayaran',$5)
+							ON CONFLICT (tenant_id, user_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
+							idn.TenantID(), uid, title, body,
+							"reminder:"+inv.invoiceID+":"+st.name+":inbox:"+uid); err != nil {
+							return err
+						}
+					}
+					if _, err := tx.Exec(ctx, `
+						UPDATE dblessing_reminder_sends
+						   SET status = 'sent', attempts = attempts + 1, sent_at = now(), updated_at = now(), error = ''
+						 WHERE id = $1::uuid`, ledgerID); err != nil {
+						return err
+					}
+					summary.Sent++
+					continue
+				}
+				// Email channel: queue for phase B (outside TX).
+				pending = append(pending, pendingEmail{ledgerID: ledgerID, inv: inv, stage: *st, attempts: attempts})
+			}
+		}
+		return dblshared.WriteAudit(r, tx, idn, "reminder.run", "invoice_batch", today.Format("2006-01-02"),
+			nil, map[string]any{"examined": summary.Examined, "pending_email": len(pending)})
+	})
+	if err != nil {
+		return summary, err
+	}
+
+	// Phase B: emails (outside any TX; ledger updates per result).
+	for _, pe := range pending {
+		summary2 := h.deliverEmail(ctx, idn, pe.ledgerID, pe.inv, pe.stage, pe.attempts, kosName, qrisURL, bankText, waNumber, globalEmailEnabled)
+		switch summary2 {
+		case "sent":
+			summary.Sent++
+		case "skipped":
+			summary.Skipped++
+		case "failed":
+			summary.Failed++
+		case "dead":
+			summary.Dead++
+		}
+	}
+	return summary, nil
+}
+
+func queryUserIDs(ctx context.Context, tx pgx.Tx, tenantID, roleCond string) ([]string, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id::text FROM dblessing_users
+		 WHERE tenant_id = $1 AND is_active AND role `+roleCond+` ORDER BY id`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func inboxCopy(kosName string, inv invoiceCtx, st stageDef, daysUntilDue int) (string, string) {
+	switch st.name {
+	case "h_minus_1":
+		return "Tagihan jatuh tempo besok", "Sisa tagihan " + inv.roomLabel + " (" + inv.periodStart + ") harus dibayar sebelum " + inv.dueDate + ". Buka halaman Pembayaran untuk detail & cara bayar."
+	case "h_plus_3":
+		return "Tagihan lewat jatuh tempo", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " belum lunas. Segera selesaikan di halaman Pembayaran."
+	case "h_plus_7":
+		return "Tagihan lewat jatuh tempo (final)", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " masih belum lunas. Hubungi pengelola bila ada kendala."
+	default:
+		return "Pengingat tagihan", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + "."
+	}
+}
+
+// deliverEmail attempts one email send and records the outcome.
+// Returns sent|skipped|failed|dead for summary accounting.
+func (h *handler) deliverEmail(ctx context.Context, idn *clientctx.Identity, ledgerID string, inv invoiceCtx, st stageDef, attempts int, kosName, qrisURL, bankText, waNumber string, globalEnabled bool) string {
+	mark := func(status string, providerID, errText string) {
+		_ = records.WithTenantTx(ctx, h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `
+				UPDATE dblessing_reminder_sends
+				   SET status = $2, attempts = attempts + 1, provider_message_id = $3, error = $4,
+				       sent_at = CASE WHEN $2 = 'sent' THEN now() ELSE sent_at END, updated_at = now()
+				 WHERE id = $1::uuid`, ledgerID, status, providerID, truncate(errText, 500))
+			return err
+		})
+	}
+	if !globalEnabled || !inv.userRemindersEnabled || inv.email == "" {
+		mark("skipped_not_configured", "", "")
+		return "skipped"
+	}
+	if h.mailer == nil || !h.mailer.Configured() {
+		mark("skipped_not_configured", "", "mailer not configured")
+		return "skipped"
+	}
+	subject, textBody, htmlBody := composeEmail(kosName, inv, st, qrisURL, bankText, waNumber, h.frontendURL)
+	msgID, err := h.mailer.SendEmail(ctx, inv.email, subject, textBody, htmlBody)
+	if err != nil {
+		slog.Error("reminder email failed", "invoice", inv.invoiceID, "stage", st.name, "err", err)
+		next := attempts + 1
+		status := "failed"
+		result := "failed"
+		if next >= 3 {
+			status = "dead"
+			result = "dead"
+		}
+		mark(status, "", err.Error())
+		return result
+	}
+	mark("sent", msgID, "")
+	return "sent"
+}
+
+func truncate(s string, max int) string {
+	if len(s) > max {
+		return s[:max]
+	}
+	return s
+}
+
+func composeEmail(kosName string, inv invoiceCtx, st stageDef, qrisURL, bankText, waNumber, frontendURL string) (string, string, string) {
+	subjectPrefix := map[string]string{
+		"h_minus_3": "Pengingat tagihan",
+		"due":       "Tagihan jatuh tempo hari ini",
+		"h_plus_3":  "Tagihan lewat jatuh tempo",
+		"h_plus_7":  "Pengingat terakhir tagihan",
+	}
+	subject := subjectPrefix[st.name] + " " + inv.roomLabel + " — " + kosName
+	cta := ""
+	if frontendURL != "" {
+		cta = strings.TrimRight(frontendURL, "/") + "/penghuni/pembayaran"
+	}
+	var textB strings.Builder
+	textB.WriteString("Halo,\n\n")
+	textB.WriteString("Tagihan " + kosName + " untuk " + inv.roomLabel + " periode " + inv.periodStart + ".\n")
+	textB.WriteString("Sisa yang harus dibayar: Rp" + formatMoney(inv.remaining) + "\n")
+	textB.WriteString("Jatuh tempo: " + inv.dueDate + "\n\n")
+	if qrisURL != "" {
+		textB.WriteString("Bayar via QRIS (gambar): " + qrisURL + "\n")
+		textB.WriteString("Ketik nominal PERSIS sebesar sisa tagihan.\n\n")
+	}
+	if bankText != "" {
+		textB.WriteString("Atau transfer bank:\n" + bankText + "\n\n")
+	}
+	if cta != "" {
+		textB.WriteString("Lihat tagihan & unggah bukti: " + cta + "\n\n")
+	}
+	if waNumber != "" {
+		textB.WriteString("Konfirmasi ke WhatsApp pengelola: " + waNumber + "\n\n")
+	}
+	textB.WriteString("Email ini dikirim otomatis. Kamu bisa mematikan pengingat email di halaman Profil portal penghuni.\n")
+
+	var htmlB strings.Builder
+	htmlB.WriteString("<div style=\"font-family:sans-serif;max-width:560px\">")
+	htmlB.WriteString("<h2>" + html.EscapeString(kosName) + "</h2>")
+	htmlB.WriteString("<p>Tagihan <strong>" + html.EscapeString(inv.roomLabel) + "</strong> periode " + html.EscapeString(inv.periodStart) + ".</p>")
+	htmlB.WriteString("<p>Sisa yang harus dibayar: <strong>Rp" + formatMoney(inv.remaining) + "</strong><br>Jatuh tempo: " + html.EscapeString(inv.dueDate) + "</p>")
+	if qrisURL != "" {
+		htmlB.WriteString("<p>Bayar via QRIS — ketik nominal <strong>persis</strong> sebesar sisa tagihan:</p>")
+		htmlB.WriteString("<img src=\"" + html.EscapeString(qrisURL) + "\" alt=\"QRIS\" style=\"width:220px;height:auto\">")
+	}
+	if bankText != "" {
+		htmlB.WriteString("<p>Atau transfer bank:</p><pre style=\"white-space:pre-wrap\">" + html.EscapeString(bankText) + "</pre>")
+	}
+	if cta != "" {
+		htmlB.WriteString("<p><a href=\"" + html.EscapeString(cta) + "\">Lihat tagihan &amp; unggah bukti</a></p>")
+	}
+	if waNumber != "" {
+		htmlB.WriteString("<p>Konfirmasi ke WhatsApp pengelola: " + html.EscapeString(waNumber) + "</p>")
+	}
+	htmlB.WriteString("<p style=\"color:#666;font-size:12px\">Email ini dikirim otomatis. Kamu bisa mematikan pengingat email di halaman Profil portal penghuni.</p>")
+	htmlB.WriteString("</div>")
+	return subject, textB.String(), htmlB.String()
+}
+
+func formatMoney(v int64) string {
+	s := strconv.FormatInt(v, 10)
+	neg := strings.HasPrefix(s, "-")
+	if neg {
+		s = s[1:]
+	}
+	var out []byte
+	for i, c := range []byte(s) {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			out = append(out, '.')
+		}
+		out = append(out, c)
+	}
+	if neg {
+		return "-" + string(out)
+	}
+	return string(out)
+}
+
+/* ------------------------------ ledger list ------------------------------ */
+
+type sendResp struct {
+	ID                string  `json:"id"`
+	InvoiceID         string  `json:"invoice_id"`
+	RoomLabel         string  `json:"room_label"`
+	Stage             string  `json:"stage"`
+	Channel           string  `json:"channel"`
+	Status            string  `json:"status"`
+	Attempts          int     `json:"attempts"`
+	ProviderMessageID string  `json:"provider_message_id"`
+	Error             string  `json:"error"`
+	SentAt            *string `json:"sent_at"`
+	CreatedAt         string  `json:"created_at"`
+}
+
+func (h *handler) listSends(w http.ResponseWriter, r *http.Request) {
+	idn := dblshared.RequireStaffSession(w, r)
+	if idn == nil {
+		return
+	}
+	limit, err := records.ParseLimit(r)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		return
+	}
+	offset := 0
+	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
+		offset, err = strconv.Atoi(s)
+		if err != nil || offset < 0 || offset > 1_000_000 {
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+	}
+	where := "s.tenant_id = $1"
+	args := []any{idn.TenantID()}
+	idx := 2
+	if st := strings.TrimSpace(r.URL.Query().Get("status")); st != "" {
+		switch st {
+		case "claimed", "sent", "failed", "skipped_not_configured", "dead":
+			where += " AND s.status = $" + strconv.Itoa(idx)
+			args = append(args, st)
+			idx++
+		default:
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			return
+		}
+	}
+	countArgs := append([]any{}, args...)
+	listSQL := `SELECT s.id::text, s.invoice_id::text, i.room_label, s.stage, s.channel, s.status,
+		s.attempts, s.provider_message_id, s.error, s.sent_at, s.created_at
+		FROM dblessing_reminder_sends s
+		JOIN dblessing_invoices i ON i.id = s.invoice_id AND i.tenant_id = s.tenant_id
+		WHERE ` + where + ` ORDER BY s.created_at DESC LIMIT $` + strconv.Itoa(idx) +
+		" OFFSET $" + strconv.Itoa(idx+1)
+	args = append(args, limit, offset)
+
+	items := []sendResp{}
+	var total int
+	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		if err := tx.QueryRow(r.Context(), `
+			SELECT COUNT(*) FROM dblessing_reminder_sends s
+			JOIN dblessing_invoices i ON i.id = s.invoice_id AND i.tenant_id = s.tenant_id
+			WHERE `+where, countArgs...).Scan(&total); err != nil {
+			return err
+		}
+		rows, err := tx.Query(r.Context(), listSQL, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sr sendResp
+			var sentAt *time.Time
+			var createdAt time.Time
+			if err := rows.Scan(&sr.ID, &sr.InvoiceID, &sr.RoomLabel, &sr.Stage, &sr.Channel,
+				&sr.Status, &sr.Attempts, &sr.ProviderMessageID, &sr.Error, &sentAt, &createdAt); err != nil {
+				return err
+			}
+			if sentAt != nil {
+				s := sentAt.UTC().Format(time.RFC3339)
+				sr.SentAt = &s
+			}
+			sr.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+			items = append(items, sr)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{
+		"items": items, "total": total, "limit": limit, "offset": offset,
+	})
+}

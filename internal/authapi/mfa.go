@@ -280,10 +280,79 @@ func (a *Auth) storeMFA(ctx context.Context, tenantID, userID string, secret []b
 	return err
 }
 
+// VerifyMFACode is the exported step-up check for project endpoints
+// that gate sensitive mutations (payment-instruction changes, account
+// administration) behind a verified MFA code or recovery code. It
+// returns (false, nil) when MFA is not enabled for the user — callers
+// that require a code must check MFAEnabled first and treat
+// enabled-but-unverifiable as a denial.
+func (a *Auth) VerifyMFACode(ctx context.Context, tenantID, userID, code string) (bool, error) {
+	if a == nil || a.authDB() == nil {
+		return false, fmt.Errorf("authapi: auth service unavailable")
+	}
+	return a.verifyMFACode(ctx, tenantID, userID, code)
+}
+
+// ErrMFATooManyAttempts is returned by VerifyMFACode after repeated
+// failures inside the throttle window. Callers should map it to 429.
+var ErrMFATooManyAttempts = errors.New("authapi: too many MFA attempts")
+
+const (
+	mfaMaxStepUpFailures = 5
+	mfaStepUpWindow      = 15 * 60 // seconds
+)
+
+// RecordStepUpFailure audits a failed step-up verification so code
+// guessing against project step-up endpoints leaves a durable trail
+// (the throttle counter alone is volatile).
+func (a *Auth) RecordStepUpFailure(r *http.Request, tenantID, email string) {
+	if a == nil {
+		return
+	}
+	a.auditAuth(r, tenantID, email, "step_up", "invalid")
+}
+
+// MFAEnabled reports whether the user currently has MFA enabled.
+func (a *Auth) MFAEnabled(ctx context.Context, tenantID, userID string) (bool, error) {
+	if a == nil || a.authDB() == nil {
+		return false, fmt.Errorf("authapi: auth service unavailable")
+	}
+	rec, found, err := a.loadMFA(ctx, tenantID, userID)
+	if err != nil {
+		return false, err
+	}
+	return found && rec.Enabled, nil
+}
+
 func (a *Auth) verifyMFACode(ctx context.Context, tenantID, userID, code string) (bool, error) {
 	rec, found, err := a.loadMFA(ctx, tenantID, userID)
 	if err != nil || !found || !rec.Enabled {
 		return false, err
+	}
+	// Throttle: repeated failures lock step-up verification for the
+	// window. Without this a hijacked first factor could script TOTP
+	// guesses at router-ceiling speed indefinitely. Redis absence
+	// skips counting (local dev); production always wires Redis.
+	failKey := ""
+	if a.RDB != nil {
+		sum := sha256.Sum256([]byte(tenantID + "\x00" + userID))
+		failKey = "auth:stepup-fail:" + hex.EncodeToString(sum[:])
+		if n, err := a.RDB.Get(ctx, failKey).Int64(); err == nil && n >= mfaMaxStepUpFailures {
+			return false, ErrMFATooManyAttempts
+		}
+	}
+	recordFailure := func() {
+		if failKey == "" {
+			return
+		}
+		if n, err := a.RDB.Incr(ctx, failKey).Result(); err == nil && n == 1 {
+			_ = a.RDB.Expire(ctx, failKey, mfaStepUpWindow*1000000000).Err()
+		}
+	}
+	recordSuccess := func() {
+		if failKey != "" {
+			_ = a.RDB.Del(ctx, failKey).Err()
+		}
 	}
 	code = strings.TrimSpace(code)
 	compact := strings.ToLower(strings.ReplaceAll(code, "-", ""))
@@ -293,14 +362,24 @@ func (a *Auth) verifyMFACode(ctx context.Context, tenantID, userID, code string)
 			err := a.authDB().QueryRow(ctx,
 				`SELECT private.staff_mfa_consume_recovery($1,$2,$3)`,
 				tenantID, userID, hashRecoveryCode(compact)).Scan(&ok)
-			return ok, err
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				recordFailure()
+				return false, nil
+			}
+			recordSuccess()
+			return true, nil
 		}
 	}
 	if len(code) != totpDigits {
+		recordFailure()
 		return false, nil
 	}
 	step, ok := validateTOTP(rec.Secret, code, rec.LastStep)
 	if !ok {
+		recordFailure()
 		return false, nil
 	}
 	var consumed bool
@@ -309,7 +388,12 @@ func (a *Auth) verifyMFACode(ctx context.Context, tenantID, userID, code string)
 		tenantID, userID, step).Scan(&consumed); err != nil {
 		return false, err
 	}
-	return consumed, nil
+	if !consumed {
+		recordFailure()
+		return false, nil
+	}
+	recordSuccess()
+	return true, nil
 }
 
 func mfaEnrollmentToken(r *http.Request) string {
@@ -404,6 +488,10 @@ func (a *Auth) loginMFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok, err := a.verifyMFACode(r.Context(), challenge.TenantID, challenge.UserID, req.Code)
+	if errors.Is(err, ErrMFATooManyAttempts) {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts")
+		return
+	}
 	if err != nil {
 		slog.Error("mfa verify", "tenant", challenge.TenantID, "err", err)
 		writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
@@ -425,7 +513,7 @@ func (a *Auth) loginMFA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u.TenantID = challenge.TenantID
-	raw, active, err := a.createStaffSession(r.Context(), challenge.TenantID, challenge.UserID)
+	raw, active, err := a.createStaffSessionWithMethod(r.Context(), challenge.TenantID, challenge.UserID, "mfa")
 	if err != nil || !active {
 		writeErr(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -626,6 +714,10 @@ func (a *Auth) mfaRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok, err := a.verifyMFACode(r.Context(), u.TenantID, u.ID, req.Code)
+	if errors.Is(err, ErrMFATooManyAttempts) {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
 		return
@@ -670,6 +762,10 @@ func (a *Auth) mfaDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ok, err := a.verifyMFACode(r.Context(), u.TenantID, u.ID, req.Code)
+	if errors.Is(err, ErrMFATooManyAttempts) {
+		writeErr(w, http.StatusTooManyRequests, "too many attempts")
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "MFA unavailable")
 		return

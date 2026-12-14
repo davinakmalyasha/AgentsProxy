@@ -29,9 +29,13 @@ type Deps struct {
 	Cache *cache.Client
 	LLM   *llm.Client
 	// ADK is the agent loop. Boot is fatal without it.
-	ADK     *adkrunner.Runner
-	Auth    *authapi.Auth
-	Version string
+	ADK  *adkrunner.Runner
+	Auth *authapi.Auth
+	// Mailer/FrontendURL are forwarded into features.BuilderDeps
+	// (project reminder emails + CTA links). May be nil/empty.
+	Mailer      features.Mailer
+	FrontendURL string
+	Version     string
 	// Admin (super-operator) wiring for the REST /admin surface.
 	PlatformPool *pgxpool.Pool // NOBYPASSRLS platform_admin; nil falls back to Pool (tests only)
 	// Agency plane pool. Agency tables are deliberately not granted to
@@ -171,6 +175,8 @@ func NewRouter(d Deps) http.Handler {
 			Pool:               d.Pool,
 			Cache:              d.Cache,
 			Auth:               d.Auth,
+			Mailer:             d.Mailer,
+			FrontendURL:        d.FrontendURL,
 			Redis:              d.Redis,
 			RateLimitPerMinute: d.Cfg.RateLimitPerMinute,
 		}

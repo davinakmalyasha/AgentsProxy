@@ -494,6 +494,15 @@ func main() {
 	}
 
 	authH := authapi.New(pool, rdb, authPool)
+	// Google sign-in: GOOGLE_CLIENT_ID is the default audience;
+	// DBLESSING_GOOGLE_CLIENT_ID binds the dblessing tenant to its
+	// own audience so agency and kos tokens can never cross planes.
+	// Empty = disabled (password-only), never an error state.
+	googleClients := map[string]string{}
+	if cfg.DblessingGoogleClientID != "" {
+		googleClients["dblessing"] = cfg.DblessingGoogleClientID
+	}
+	authH.ConfigureGoogleClients(googleClients, cfg.GoogleClientID, nil)
 	authH.LoginRatePerMinute = cfg.LoginRateLimitPerMinute
 	authH.LoginLockoutFailures = cfg.LoginLockoutFailures
 	authH.LoginLockout = time.Duration(cfg.LoginLockoutMinutes) * time.Minute
@@ -502,8 +511,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Project-feature mailer (reminder emails). Unconfigured
+	// (no Resend key/from) = features record skipped_not_configured.
+	projectMailer := notify.NewResendMailer(cfg.ResendAPIKey, cfg.EmailFrom)
+
 	router := api.NewRouter(api.Deps{
 		Cfg:            cfg,
+		Mailer:         projectMailer,
+		FrontendURL:    cfg.FrontendURL,
 		Pool:           pool,
 		Redis:          rdb,
 		Cache:          cli,
