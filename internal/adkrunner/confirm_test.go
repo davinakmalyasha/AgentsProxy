@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"testing"
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
@@ -61,7 +62,7 @@ func TestCheckConfirmation_TwoStepFlow(t *testing.T) {
 		t.Fatal("token replayed twice")
 	}
 	// Unknown token fails.
-	bogus := map[string]any{"invoice_id": "inv-1", "amount_idr": float64(1500000), "confirmation_token": "0123456789abcdef0123456789abcdef"}
+	bogus := map[string]any{"invoice_id": "inv-1", "amount_idr": float64(1500000), "confirmation_token": strings.Repeat("0123456789abcdef", 2)}
 	if proceed, _ := checkConfirmation(ctx, confirmer, "dblessing", "record_rent_payment", bogus, normOf(t, bogus)); proceed {
 		t.Fatal("bogus token accepted")
 	}
