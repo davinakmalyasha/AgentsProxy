@@ -14,3 +14,21 @@ import "context"
 // (context.WithoutCancel + timeout) so a client disconnect cannot drop the
 // notification.
 var BookingNotify func(ctx context.Context, tenantID, to, text string)
+
+// PushPayload is a Web Push notification for one recipient. URL is
+// the in-app destination opened on tap; Tag collapses repeats.
+type PushPayload struct {
+	Title string
+	Body  string
+	URL   string
+	Tag   string
+}
+
+// PushSender delivers a Web Push notification to all subscriptions
+// registered for (tenantID, userRef) — userRef is the platform push
+// identity (the session email recorded by POST /v1/push/subscriptions).
+// Installed by the composition root when VAPID is configured; nil
+// means push is disabled and callers must treat it as best-effort
+// (inbox rows remain the source of truth). Implementations should
+// be detached/bounded like BookingNotify.
+var PushSender func(ctx context.Context, tenantID, userRef string, p PushPayload) error

@@ -201,6 +201,7 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 		attempts int
 	}
 	var pending []pendingEmail
+	var pushJobs []dblshared.PushJob
 	var kosName, qrisURL, bankText, waNumber string
 	var globalEmailEnabled bool
 
@@ -322,26 +323,42 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 				if ch == "inbox" {
 					// Inbox delivery == writing the notification
 					// rows in THIS tx; ledger flips to sent here.
-					recipients := []string{}
+					// Push jobs are collected here and dispatched
+					// post-commit (best-effort; inbox is truth).
+					type recipient struct{ uid, url string }
+					var recipients []recipient
 					if st.inboxSelf {
-						recipients = append(recipients, inv.userID)
+						recipients = append(recipients, recipient{inv.userID, "/penghuni/pembayaran"})
 					}
 					if st.inboxStaff {
-						recipients = append(recipients, staffIDs...)
+						for _, uid := range staffIDs {
+							recipients = append(recipients, recipient{uid, "/app/notifikasi"})
+						}
 					}
 					if st.inboxOwner {
-						recipients = append(recipients, ownerIDs...)
+						for _, uid := range ownerIDs {
+							recipients = append(recipients, recipient{uid, "/app/notifikasi"})
+						}
 					}
 					title, body := inboxCopy(kosName, inv, *st, daysUntilDue)
-					for _, uid := range recipients {
-						if _, err := tx.Exec(ctx, `
+					for _, rcpt := range recipients {
+						dedupe := "reminder:" + inv.invoiceID + ":" + st.name + ":inbox:" + rcpt.uid
+						cmd, err := tx.Exec(ctx, `
 							INSERT INTO dblessing_notifications
 							  (tenant_id, user_id, kind, title, body, link, dedupe_key)
 							VALUES ($1,$2::uuid,'reminder',$3,$4,'/penghuni/pembayaran',$5)
 							ON CONFLICT (tenant_id, user_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
-							tenantID, uid, title, body,
-							"reminder:"+inv.invoiceID+":"+st.name+":inbox:"+uid); err != nil {
+							tenantID, rcpt.uid, title, body, dedupe)
+						if err != nil {
 							return err
+						}
+						// Only a freshly inserted row earns a push —
+						// retries of an already-delivered inbox row
+						// must not re-ping devices.
+						if cmd.RowsAffected() > 0 {
+							pushJobs = append(pushJobs, dblshared.PushJob{
+								UserID: rcpt.uid, Title: title, Body: body, URL: rcpt.url, Tag: dedupe,
+							})
 						}
 					}
 					if _, err := tx.Exec(ctx, `
@@ -362,6 +379,12 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 	})
 	if err != nil {
 		return summary, err
+	}
+
+	// Post-commit push dispatch for inbox rows written in Phase A
+	// (best-effort; never fails the run).
+	if len(pushJobs) > 0 {
+		dblshared.DispatchPush(ctx, h.pool, tenantID, pushJobs)
 	}
 
 	// Phase B: emails (outside any TX; ledger updates per result).

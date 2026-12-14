@@ -28,8 +28,9 @@ import (
 //   - at least one 2xx → nil: the scheduler marks the row sent.
 //   - every endpoint failing transiently → error: attempts bump.
 //
-// Payload shape matches public/sw.js (title/body/url/tag); the tag is
-// omitted (SendFunc carries no id) — the service worker defaults it.
+// Payload shape matches public/sw.js (title/body/url/tag). The
+// legacy Send path omits the tag; SendPush callers set it to
+// collapse repeat notifications.
 type PushSender struct {
 	Pool         *pgxpool.Pool
 	VAPIDPublic  string
@@ -51,6 +52,18 @@ type pushPayload struct {
 	Title string `json:"title"`
 	Body  string `json:"body"`
 	URL   string `json:"url"`
+	Tag   string `json:"tag,omitempty"`
+}
+
+// PushPayload is a fully-specified Web Push notification (the
+// generalized sender surface used by project features via
+// projecthooks.PushSender). Tag collapses repeat notifications with
+// the same tag in the service worker.
+type PushPayload struct {
+	Title string
+	Body  string
+	URL   string
+	Tag   string
 }
 
 // errNoSubscriptions is transient: addressability may arrive later
@@ -68,7 +81,16 @@ func (s *PushSender) validateEndpoint(raw string) error {
 }
 
 // Send delivers text to every live subscription for the recipient.
+// The scheduler's deliver() already prefixes the reminder text, so
+// Send must NOT prefix again (the old double "⏰ Reminder:" bug).
 func (s *PushSender) Send(ctx context.Context, tenantID, recipientRef, text string) error {
+	return s.SendPush(ctx, tenantID, recipientRef, PushPayload{Body: text, URL: "/app"})
+}
+
+// SendPush delivers a fully-specified payload to every live
+// subscription for the recipient. Same transient semantics as Send:
+// no subscriptions → errNoSubscriptions; ≥1 2xx → nil.
+func (s *PushSender) SendPush(ctx context.Context, tenantID, recipientRef string, p PushPayload) error {
 	if recipientRef == "" {
 		return errNoSubscriptions
 	}
@@ -98,14 +120,18 @@ func (s *PushSender) Send(ctx context.Context, tenantID, recipientRef, text stri
 		return errNoSubscriptions
 	}
 
-	title := s.Title
+	title := p.Title
+	if title == "" {
+		title = s.Title
+	}
 	if title == "" {
 		title = "Reminder"
 	}
 	body, err := json.Marshal(pushPayload{
 		Title: title,
-		Body:  "⏰ Reminder: " + text,
-		URL:   "/app",
+		Body:  p.Body,
+		URL:   p.URL,
+		Tag:   p.Tag,
 	})
 	if err != nil {
 		return err

@@ -463,10 +463,19 @@ func main() {
 	// destroyed between requests so the 60s ticker would never tick.
 	var reminderSend reminder.SendFunc
 	if cfg.VAPIDPublicKey != "" && cfg.VAPIDPrivateKey != "" {
-		reminderSend = (&reminder.PushSender{
+		pushSender := &reminder.PushSender{
 			Pool: pool, VAPIDPublic: cfg.VAPIDPublicKey,
 			VAPIDPrivate: cfg.VAPIDPrivateKey, Subject: cfg.VAPIDSubject,
-		}).Send
+		}
+		reminderSend = pushSender.Send
+		// Project features (dblessing inbox notifications) dispatch
+		// Web Push through the same sender via this hook. Best-effort:
+		// nil hook or send errors never fail the business write.
+		projecthooks.PushSender = func(ctx context.Context, tenantID, userRef string, p projecthooks.PushPayload) error {
+			return pushSender.SendPush(ctx, tenantID, userRef, reminder.PushPayload{
+				Title: p.Title, Body: p.Body, URL: p.URL, Tag: p.Tag,
+			})
+		}
 	} else {
 		slog.Info("reminder push sender disabled (no VAPID keys); preserving pending rows")
 	}
