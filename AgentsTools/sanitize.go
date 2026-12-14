@@ -124,15 +124,21 @@ func stripProtocol(s string) string {
 // a question that had been answered. So: remove the protocol, keep the
 // prose. If nothing readable is left, the turn really was nothing but
 // protocol, and the caller is told so.
-var confirmationTokenRe = regexp.MustCompile(`(?i)confirmation_token\s*[:=]\s*[0-9a-f]{16,64}`)
+var confirmationTokenRe = regexp.MustCompile(`(?i)confirmation_token["']?\s*[:=]\s*["']?[0-9a-f]{16,64}`)
+var bareHexTokenRe = regexp.MustCompile(`[0-9a-f]{32}`)
 
 func SanitiseReply(text string) string {
+	t := strings.TrimSpace(stripInvisible(text))
 	// Belt-and-suspenders: a confirmation token must never reach the
 	// user bubble even if the model tries to quote its tool result.
-	if strings.Contains(strings.ToLower(text), "confirmation_token") {
-		text = confirmationTokenRe.ReplaceAllString(text, "confirmation_token=…")
+	// Runs AFTER stripInvisible so zero-width-obfuscated spellings
+	// ("con​firmation_token") are joined before matching, and
+	// tolerates quoted forms. Scoped to replies that mention the
+	// token at all, so ordinary hex/UUIDs elsewhere are untouched.
+	if strings.Contains(strings.ToLower(t), "confirmation_token") {
+		t = confirmationTokenRe.ReplaceAllString(t, "confirmation_token=…")
+		t = bareHexTokenRe.ReplaceAllString(t, "…")
 	}
-	t := strings.TrimSpace(stripInvisible(text))
 	if t == "" {
 		return "Saya belum bisa menjawab itu. Coba tanya hal yang lebih spesifik tentang data usaha."
 	}

@@ -187,7 +187,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	countArgs := append([]any{}, args...)
 	listSQL := "SELECT " + cameraCols + " FROM dblessing_cameras WHERE " + where +
-		" ORDER BY floor, label LIMIT $" + strconv.Itoa(idx) + " OFFSET $" + strconv.Itoa(idx+1)
+		" ORDER BY floor, label, id LIMIT $" + strconv.Itoa(idx) + " OFFSET $" + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 
 	items := []cameraResp{}
