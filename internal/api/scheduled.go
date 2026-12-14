@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
@@ -32,7 +31,9 @@ import (
 // before any work runs). Empty token disables the whole surface
 // (503) — a missing secret must never leave it open.
 type Scheduled struct {
-	Pool        *pgxpool.Pool
+	// Pool is the tenant-lookup querier (only LookupTenantInfo runs
+	// through it — the job itself gets Deps.Pool).
+	Pool        records.Querier
 	Deps        features.BuilderDeps
 	Token       string
 	BadProjects map[string]bool
@@ -62,14 +63,15 @@ func (h *Scheduled) Run(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "project configuration unavailable")
 		return
 	}
-	var job features.ScheduledFunc
+	var feature *features.Feature
 	for _, f := range features.ProjectFeatures(slug) {
 		if f.Name == name && f.Scheduled != nil {
-			job = f.Scheduled(h.Deps)
+			ff := f
+			feature = &ff
 			break
 		}
 	}
-	if job == nil {
+	if feature == nil {
 		writeJSONError(w, http.StatusNotFound, "unknown scheduled job")
 		return
 	}
@@ -96,6 +98,9 @@ func (h *Scheduled) Run(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "feature not enabled")
 		return
 	}
+	// Factory invoked only after every fence passes: construction
+	// must never run for quarantined/inactive/mismatched tenants.
+	job := feature.Scheduled(h.Deps)
 	// Detached from the HTTP request: pg_net is fire-and-forget, and
 	// a client disconnect must not abort a half-claimed batch.
 	// 120s stays inside the pg_net 150s tick timeout (ops SQL).

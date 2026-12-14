@@ -43,6 +43,7 @@ BEGIN
   SELECT decrypted_secret INTO v_url FROM vault.decrypted_secrets WHERE name = 'scheduled_worker_url';
   SELECT decrypted_secret INTO v_tok FROM vault.decrypted_secrets WHERE name = 'scheduled_worker_token';
   v_url := btrim(v_url);
+  v_tok := btrim(v_tok);
   IF v_url IS NULL OR v_tok IS NULL OR length(v_tok) < 32
      OR v_url !~ '^https://[^[:space:]/?#@]+$' THEN
     RETURN 0;

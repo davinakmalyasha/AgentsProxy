@@ -34,10 +34,13 @@ type receiptData struct {
 	RoomLabel     string
 	PeriodStart   string
 	PeriodEnd     string
+	DueDate       string
 	TotalIDR      int64
 	PaidAfterIDR  int64
 	AmountIDR     int64
 	Method        string
+	Reference     string
+	ConfirmedBy   string
 	ConfirmedAt   time.Time
 	KosName       string
 	KosAddress    string
@@ -86,19 +89,22 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 		var confirmedAt *time.Time
 		var invoiceUserID, payerID string
 		d := &receiptData{}
+		var createdAt time.Time
 		err := tx.QueryRow(r.Context(), `
 			SELECT p.id::text, p.invoice_id::text, p.amount_idr, p.method, p.status,
-			       p.confirmed_at, i.room_label, i.period_start::text, i.period_end::text,
-			       i.total_idr, i.paid_idr, i.user_id::text, COALESCE(p.payer_user_id::text,''),
-			       u.full_name
+			       p.confirmed_at, p.created_at, p.reference, i.room_label,
+			       i.period_start::text, i.period_end::text, i.due_date::text,
+			       i.total_idr, i.user_id::text, COALESCE(p.payer_user_id::text,''),
+			       u.full_name, COALESCE(cu.full_name,'')
 			  FROM dblessing_payments p
 			  JOIN dblessing_invoices i ON i.id = p.invoice_id AND i.tenant_id = p.tenant_id
 			  JOIN dblessing_users u ON u.id = i.user_id AND u.tenant_id = i.tenant_id
+			  LEFT JOIN dblessing_users cu ON cu.id::text = p.confirmed_by AND cu.tenant_id = p.tenant_id
 			 WHERE p.id = $1::uuid AND p.tenant_id = $2`,
 			id, idn.TenantID()).Scan(
 			&d.PaymentID, &d.InvoiceID, &d.AmountIDR, &d.Method, &status,
-			&confirmedAt, &d.RoomLabel, &d.PeriodStart, &d.PeriodEnd,
-			&d.TotalIDR, &d.PaidAfterIDR, &invoiceUserID, &payerID, &d.TenantName)
+			&confirmedAt, &createdAt, &d.Reference, &d.RoomLabel, &d.PeriodStart, &d.PeriodEnd,
+			&d.DueDate, &d.TotalIDR, &invoiceUserID, &payerID, &d.TenantName, &d.ConfirmedBy)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return pgx.ErrNoRows
@@ -113,29 +119,52 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 		if status != "confirmed" {
 			return errReceiptNotConfirmed
 		}
-		if confirmedAt != nil {
-			d.ConfirmedAt = *confirmedAt
+		if confirmedAt == nil {
+			// Confirmed without a timestamp is a data inconsistency:
+			// fail loudly instead of rendering a year-0001 receipt.
+			return fmt.Errorf("confirmed payment %s missing confirmed_at", d.PaymentID)
+		}
+		d.ConfirmedAt = *confirmedAt
+		// Paid-after-THIS-payment: cumulative confirmed sum up to
+		// this payment (row-order tie-break), so re-downloads never
+		// rewrite history when later payments/voids happen.
+		if err := tx.QueryRow(r.Context(), `
+			SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
+			 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND status = 'confirmed'
+			   AND (confirmed_at, created_at, id) <= ($3, $4, $5::uuid)`,
+			idn.TenantID(), d.InvoiceID, d.ConfirmedAt, createdAt, d.PaymentID).
+			Scan(&d.PaidAfterIDR); err != nil {
+			return err
 		}
 		d.KosName = "D'Blessing Kost"
-		_ = tx.QueryRow(r.Context(), `
+		if err := tx.QueryRow(r.Context(), `
 			SELECT COALESCE(kos_name,''), COALESCE(address,''), COALESCE(whatsapp,'')
 			  FROM dblessing_settings WHERE tenant_id = $1`, idn.TenantID()).
-			Scan(&d.KosName, &d.KosAddress, &d.KosWhatsapp)
+			Scan(&d.KosName, &d.KosAddress, &d.KosWhatsapp); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			// Settings are branding, but a failed read must not mint
+			// an officially-numbered receipt with silently wrong data.
+			return err
+		}
 		if d.KosName == "" {
 			d.KosName = "D'Blessing Kost"
 		}
 		rows, err := tx.Query(r.Context(), `
 			SELECT label, amount_idr FROM dblessing_invoice_items
-			 WHERE tenant_id = $1 AND invoice_id = $2::uuid ORDER BY id`,
+			 WHERE tenant_id = $1 AND invoice_id = $2::uuid ORDER BY id LIMIT 200`,
 			idn.TenantID(), d.InvoiceID)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var it receiptItem
-				if err := rows.Scan(&it.Label, &it.Amount); err == nil {
-					d.Items = append(d.Items, it)
-				}
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var it receiptItem
+			if err := rows.Scan(&it.Label, &it.Amount); err != nil {
+				return err
 			}
+			d.Items = append(d.Items, it)
+		}
+		if err := rows.Err(); err != nil {
+			return err
 		}
 		d.ReceiptNumber = receiptNumber(d)
 		d.Filename = d.ReceiptNumber + ".pdf"
@@ -253,6 +282,82 @@ func idMonthName(m time.Month) string {
 	return names[m-1]
 }
 
+var idUnits = []string{"", "Satu", "Dua", "Tiga", "Empat", "Lima", "Enam", "Tujuh", "Delapan", "Sembilan"}
+
+// terbilangID spells an integer amount in Indonesian words
+// (Title Case), e.g. 1500000 -> "Satu Juta Lima Ratus Ribu".
+func terbilangID(v int64) string {
+	if v == 0 {
+		return "Nol"
+	}
+	if v < 0 {
+		return "Minus " + terbilangID(-v)
+	}
+	words := spellBelow1000Groups(v)
+	if len(words) == 0 {
+		return "Nol"
+	}
+	return strings.Join(words, " ")
+}
+
+func spellBelow1000Groups(v int64) []string {
+	scales := []struct {
+		value int64
+		name  string
+	}{
+		{1_000_000_000_000, "Triliun"},
+		{1_000_000_000, "Miliar"},
+		{1_000_000, "Juta"},
+		{1_000, "Ribu"},
+	}
+	var out []string
+	for _, sc := range scales {
+		if v >= sc.value {
+			n := v / sc.value
+			if sc.value == 1_000 && n == 1 {
+				out = append(out, "Seribu")
+			} else {
+				out = append(out, spellBelow1000(n)...)
+				out = append(out, sc.name)
+			}
+			v %= sc.value
+		}
+	}
+	out = append(out, spellBelow1000(v)...)
+	return out
+}
+
+func spellBelow1000(n int64) []string {
+	var out []string
+	if n >= 100 {
+		h := n / 100
+		if h == 1 {
+			out = append(out, "Seratus")
+		} else {
+			out = append(out, idUnits[h], "Ratus")
+		}
+		n %= 100
+	}
+	if n >= 20 {
+		out = append(out, idUnits[n/10], "Puluh")
+		n %= 10
+	} else if n >= 12 {
+		extra := []string{"Dua Belas", "Tiga Belas", "Empat Belas", "Lima Belas", "Enam Belas", "Tujuh Belas", "Delapan Belas", "Sembilan Belas"}
+		out = append(out, extra[n-12])
+		n = 0
+	} else if n == 11 {
+		out = append(out, "Sebelas")
+		n = 0
+	} else if n == 10 {
+		out = append(out, "Sepuluh")
+		n = 0
+	}
+	if n > 0 {
+		out = append(out, idUnits[n])
+	}
+	return out
+}
+
 func renderReceipt(d *receiptData) ([]byte, error) {
 	pdf := gofpdf.New("P", "mm", "A4", "")
 	pdf.SetMargins(20, 20, 20)
@@ -281,10 +386,19 @@ func renderReceipt(d *receiptData) ([]byte, error) {
 		{"Diterima dari", d.TenantName},
 		{"Kamar", d.RoomLabel},
 		{"Periode sewa", d.PeriodStart + " s.d. " + d.PeriodEnd},
+		{"Jatuh tempo", d.DueDate},
 		{"Metode pembayaran", methodLabelID(d.Method)},
-		{"Tanggal konfirmasi", confirmedWIB.Format("02 ") + idMonthName(confirmedWIB.Month()) + confirmedWIB.Format(" 2006, 15:04 WIB")},
-		{"Status", "TERKONFIRMASI"},
 	}
+	if d.Reference != "" {
+		rows = append(rows, [2]string{"Referensi", d.Reference})
+	}
+	if d.ConfirmedBy != "" {
+		rows = append(rows, [2]string{"Dikonfirmasi oleh", d.ConfirmedBy})
+	}
+	rows = append(rows,
+		[2]string{"Tanggal konfirmasi", confirmedWIB.Format("02 ") + idMonthName(confirmedWIB.Month()) + confirmedWIB.Format(" 2006, 15:04 WIB")},
+		[2]string{"Status", "TERKONFIRMASI"},
+	)
 	for _, row := range rows {
 		pdf.SetFont("Helvetica", "B", 10)
 		pdf.CellFormat(55, 7, sanitizeWinAnsi(row[0])+":", "", 0, "L", false, 0, "")
@@ -309,6 +423,7 @@ func renderReceipt(d *receiptData) ([]byte, error) {
 	pdf.SetFont("Helvetica", "", 10)
 	pdf.CellFormat(0, 6, fmt.Sprintf("Total tagihan: Rp%s    Sisa setelah pembayaran ini: Rp%s",
 		idrDots(d.TotalIDR), idrDots(d.TotalIDR-d.PaidAfterIDR)), "", 1, "L", false, 0, "")
+	pdf.CellFormat(0, 6, "Terbilang: # "+terbilangID(d.AmountIDR)+" Rupiah #", "", 1, "L", false, 0, "")
 	pdf.Ln(10)
 	pdf.SetFont("Helvetica", "I", 9)
 	pdf.MultiCell(0, 5, sanitizeWinAnsi(fmt.Sprintf(

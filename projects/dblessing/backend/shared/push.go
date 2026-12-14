@@ -3,6 +3,7 @@ package shared
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -35,6 +36,12 @@ func DispatchPush(ctx context.Context, pool *pgxpool.Pool, tenantID string, jobs
 	if hook == nil || len(jobs) == 0 {
 		return
 	}
+	// Detached + bounded (mirrors the BookingNotify install): a
+	// client disconnect after commit must not drop the push, and a
+	// stalled push service must not hold the caller open. The inbox
+	// row is already committed — this is purely best-effort.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
 	// De-duplicate recipient ids for the resolution query.
 	seen := map[string]bool{}
 	var ids []string
@@ -51,7 +58,7 @@ func DispatchPush(ctx context.Context, pool *pgxpool.Pool, tenantID string, jobs
 	err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT id::text, email FROM dblessing_users
-			 WHERE tenant_id = $1 AND id::text = ANY($2)`,
+			 WHERE tenant_id = $1 AND is_active AND id::text = ANY($2)`,
 			tenantID, ids)
 		if err != nil {
 			return err

@@ -48,3 +48,37 @@ func TestValidateServerSecretsRequiresVercelPoolBoundary(t *testing.T) {
 		t.Fatal("DB_USE_SIMPLE_PROTOCOL=false accepted on Vercel")
 	}
 }
+
+func TestValidateServerSecretsScheduledToken(t *testing.T) {
+	base := Config{AdminAPIKey: strings.Repeat("a", 32)}
+	// Empty disables the surface and must boot.
+	if err := base.ValidateServerSecrets(); err != nil {
+		t.Fatalf("empty scheduled token rejected: %v", err)
+	}
+	short := base
+	short.ScheduledWorkerToken = "short"
+	if err := short.ValidateServerSecrets(); err == nil {
+		t.Fatal("short SCHEDULED_WORKER_TOKEN accepted")
+	}
+	same := base
+	same.ReportWorkerToken = strings.Repeat("b", 40)
+	same.ScheduledWorkerToken = same.ReportWorkerToken
+	if err := same.ValidateServerSecrets(); err == nil {
+		t.Fatal("SCHEDULED_WORKER_TOKEN == REPORT_WORKER_TOKEN accepted")
+	}
+	sameAdmin := base
+	sameAdmin.ScheduledWorkerToken = sameAdmin.AdminAPIKey
+	if err := sameAdmin.ValidateServerSecrets(); err == nil {
+		t.Fatal("SCHEDULED_WORKER_TOKEN == ADMIN_API_KEY accepted")
+	}
+	ph := base
+	ph.ScheduledWorkerToken = "REPLACE_ME_WITH_openssl_rand_hex_32chars"
+	if err := ph.ValidateServerSecrets(); err == nil {
+		t.Fatal("placeholder SCHEDULED_WORKER_TOKEN accepted")
+	}
+	ok := base
+	ok.ScheduledWorkerToken = strings.Repeat("c", 40)
+	if err := ok.ValidateServerSecrets(); err != nil {
+		t.Fatalf("strong scheduled token rejected: %v", err)
+	}
+}

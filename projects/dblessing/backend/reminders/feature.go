@@ -169,10 +169,10 @@ func (h *handler) requireStepUp(w http.ResponseWriter, r *http.Request, idn *cli
 }
 
 type invoiceCtx struct {
-	invoiceID, userID, email, roomLabel string
-	periodStart, dueDate                string
-	remaining                           int64
-	userRemindersEnabled                bool
+	invoiceID, userID, email, userName, roomLabel string
+	periodStart, dueDate                          string
+	remaining                                     int64
+	userRemindersEnabled                          bool
 }
 
 func (h *handler) generate(r *http.Request, idn *clientctx.Identity) (runSummary, error) {
@@ -224,7 +224,7 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 		}
 
 		rows, err := tx.Query(ctx, `
-			SELECT i.id::text, i.user_id::text, COALESCE(u.email,''), i.room_label,
+			SELECT i.id::text, i.user_id::text, COALESCE(u.email,''), COALESCE(u.full_name,''), i.room_label,
 			       i.period_start::text, i.due_date::text, (i.total_idr - i.paid_idr),
 			       COALESCE(u.email_reminders_enabled, true)
 			  FROM dblessing_invoices i
@@ -238,7 +238,7 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 		var invoices []invoiceCtx
 		for rows.Next() {
 			var inv invoiceCtx
-			if err := rows.Scan(&inv.invoiceID, &inv.userID, &inv.email, &inv.roomLabel,
+			if err := rows.Scan(&inv.invoiceID, &inv.userID, &inv.email, &inv.userName, &inv.roomLabel,
 				&inv.periodStart, &inv.dueDate, &inv.remaining, &inv.userRemindersEnabled); err != nil {
 				return err
 			}
@@ -325,30 +325,38 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 					// rows in THIS tx; ledger flips to sent here.
 					// Push jobs are collected here and dispatched
 					// post-commit (best-effort; inbox is truth).
-					type recipient struct{ uid, url string }
+					type recipient struct {
+						uid, url string
+						staff    bool
+					}
 					var recipients []recipient
 					if st.inboxSelf {
-						recipients = append(recipients, recipient{inv.userID, "/penghuni/pembayaran"})
+						recipients = append(recipients, recipient{inv.userID, "/penghuni/pembayaran", false})
 					}
 					if st.inboxStaff {
 						for _, uid := range staffIDs {
-							recipients = append(recipients, recipient{uid, "/app/notifikasi"})
+							recipients = append(recipients, recipient{uid, "/app/notifikasi", true})
 						}
 					}
 					if st.inboxOwner {
 						for _, uid := range ownerIDs {
-							recipients = append(recipients, recipient{uid, "/app/notifikasi"})
+							recipients = append(recipients, recipient{uid, "/app/notifikasi", true})
 						}
 					}
-					title, body := inboxCopy(kosName, inv, *st, daysUntilDue)
+					selfTitle, selfBody := inboxCopy(kosName, inv, *st, daysUntilDue, false)
+					staffTitle, staffBody := inboxCopy(kosName, inv, *st, daysUntilDue, true)
 					for _, rcpt := range recipients {
+						title, body := selfTitle, selfBody
+						if rcpt.staff {
+							title, body = staffTitle, staffBody
+						}
 						dedupe := "reminder:" + inv.invoiceID + ":" + st.name + ":inbox:" + rcpt.uid
 						cmd, err := tx.Exec(ctx, `
 							INSERT INTO dblessing_notifications
 							  (tenant_id, user_id, kind, title, body, link, dedupe_key)
-							VALUES ($1,$2::uuid,'reminder',$3,$4,'/penghuni/pembayaran',$5)
+							VALUES ($1,$2::uuid,'reminder',$3,$4,$5,$6)
 							ON CONFLICT (tenant_id, user_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
-							tenantID, rcpt.uid, title, body, dedupe)
+							tenantID, rcpt.uid, title, body, rcpt.url, dedupe)
 						if err != nil {
 							return err
 						}
@@ -423,16 +431,33 @@ func queryUserIDs(ctx context.Context, tx pgx.Tx, tenantID, roleCond string) ([]
 	return ids, rows.Err()
 }
 
-func inboxCopy(kosName string, inv invoiceCtx, st stageDef, daysUntilDue int) (string, string) {
+// inboxCopy renders recipient-class-aware copy: tenants read about
+// their own balance; staff read which tenant is in arrears.
+func inboxCopy(kosName string, inv invoiceCtx, st stageDef, daysUntilDue int, staff bool) (string, string) {
+	amount := "Rp" + formatMoney(inv.remaining)
+	if staff {
+		who := inv.userName
+		if who == "" {
+			who = "Penghuni"
+		}
+		switch st.name {
+		case "h_plus_3":
+			return "Tagihan lewat jatuh tempo", who + " · " + inv.roomLabel + " · sisa " + amount + " · jatuh tempo " + inv.dueDate + " — belum lunas. Segera tindak lanjuti."
+		case "h_plus_7":
+			return "Tagihan lewat jatuh tempo (final)", who + " · " + inv.roomLabel + " · sisa " + amount + " · jatuh tempo " + inv.dueDate + " — masih belum lunas. Perlu tindak lanjut prioritas."
+		default:
+			return "Pengingat tagihan", who + " · " + inv.roomLabel + " · sisa " + amount + " · jatuh tempo " + inv.dueDate + "."
+		}
+	}
 	switch st.name {
 	case "h_minus_1":
-		return "Tagihan jatuh tempo besok", "Sisa tagihan " + inv.roomLabel + " (" + inv.periodStart + ") harus dibayar sebelum " + inv.dueDate + ". Buka halaman Pembayaran untuk detail & cara bayar."
+		return "Tagihan jatuh tempo besok", "Sisa tagihan " + inv.roomLabel + " sebesar " + amount + " (" + inv.periodStart + ") harus dibayar sebelum " + inv.dueDate + ". Buka halaman Pembayaran untuk detail & cara bayar."
 	case "h_plus_3":
-		return "Tagihan lewat jatuh tempo", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " belum lunas. Segera selesaikan di halaman Pembayaran."
+		return "Tagihan lewat jatuh tempo", "Sisa tagihan " + inv.roomLabel + " sebesar " + amount + " periode " + inv.periodStart + " belum lunas. Segera selesaikan di halaman Pembayaran."
 	case "h_plus_7":
-		return "Tagihan lewat jatuh tempo (final)", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " masih belum lunas. Hubungi pengelola bila ada kendala."
+		return "Tagihan lewat jatuh tempo (final)", "Sisa tagihan " + inv.roomLabel + " sebesar " + amount + " periode " + inv.periodStart + " masih belum lunas. Hubungi pengelola bila ada kendala."
 	default:
-		return "Pengingat tagihan", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + "."
+		return "Pengingat tagihan", "Tagihan " + inv.roomLabel + " periode " + inv.periodStart + " sebesar " + amount + "."
 	}
 }
 

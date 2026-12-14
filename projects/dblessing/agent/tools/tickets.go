@@ -181,7 +181,7 @@ func replyComplaintTool(pool *pgxpool.Pool) agentstools.Tool {
 				return "error: body terlalu panjang (maks 5000 karakter)"
 			}
 			var result string
-			var pushOwnerID, pushSnippet, pushReplyID string
+			var pushOwnerID, pushReplyID string
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 				var ownerID string
 				if err := tx.QueryRow(ctx, `
@@ -213,7 +213,7 @@ func replyComplaintTool(pool *pgxpool.Pool) agentstools.Tool {
 					tenantID, ownerID, snippet, "ticket-reply:"+replyID); err != nil {
 					return err
 				}
-				pushOwnerID, pushSnippet, pushReplyID = ownerID, snippet, replyID
+				pushOwnerID, pushReplyID = ownerID, replyID
 				if err := writeAgentAudit(ctx, tx, tenantID, "ticket.reply_agent", "ticket", p.TicketID,
 					map[string]any{"reply_id": replyID}); err != nil {
 					return err
@@ -233,7 +233,7 @@ func replyComplaintTool(pool *pgxpool.Pool) agentstools.Tool {
 				dblshared.DispatchPush(ctx, pool, tenantID, []dblshared.PushJob{{
 					UserID: pushOwnerID,
 					Title:  "Balasan untuk komplain Anda",
-					Body:   pushSnippet,
+					Body:   "Ada balasan baru untuk komplain Anda. Buka portal untuk membacanya.",
 					URL:    "/penghuni/komplain",
 					Tag:    "ticket-reply:" + pushReplyID,
 				}})

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -387,4 +388,57 @@ func TestScheduler_TwoDriversDeliverEachRowOnce(t *testing.T) {
 	if stuck != 0 {
 		t.Errorf("rows still claimed=%d want 0 (a driver crashed mid-send)", stuck)
 	}
+}
+
+// Regression: the scheduler prefixes "⏰ Reminder: " exactly once
+// (the sender used to prefix again — double prefix on the Go path).
+func TestScheduler_SingleReminderPrefix(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_ADMIN_URL")
+	if dsn == "" {
+		dsn = os.Getenv("TEST_DATABASE_URL")
+	}
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set — skipping integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := db.NewPool(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	scrubReminders(t, ctx, pool)
+	for _, stmt := range []string{
+		`DELETE FROM agent_reminders WHERE tenant_id='rem-prefix'`,
+		`DELETE FROM clients WHERE tenant_id='rem-prefix'`,
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO clients (name, tenant_id, token_hash, monthly_quota_tokens, status, vertical, features)
+		 VALUES ('rem-prefix','rem-prefix','hash-prefix',1000,'active','property',ARRAY['records'])`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO agent_reminders (tenant_id, chat_id, text, remind_at) VALUES ('rem-prefix','12345','bayar kos', now() - interval '1 minute')`); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeSender{}
+	s := New(pool, fake.Send)
+	s.Tick()
+	if fake.count() != 1 {
+		t.Fatalf("sent=%d want 1", fake.count())
+	}
+	fake.mu.Lock()
+	text := fake.sent[0]
+	fake.mu.Unlock()
+	if strings.Count(text, "⏰ Reminder:") != 1 {
+		t.Fatalf("prefix count in %q want exactly 1", text)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM agent_reminders WHERE tenant_id='rem-prefix'`); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = pool.Exec(ctx, `DELETE FROM clients WHERE tenant_id='rem-prefix'`)
 }

@@ -254,7 +254,7 @@ func Load() (*Config, error) {
 		AdminAPIKey:             os.Getenv("ADMIN_API_KEY"),
 		MFAEncryptionKey:        strings.TrimSpace(os.Getenv("MFA_ENCRYPTION_KEY")),
 		ReportWorkerToken:       os.Getenv("REPORT_WORKER_TOKEN"),
-		ScheduledWorkerToken:    os.Getenv("SCHEDULED_WORKER_TOKEN"),
+		ScheduledWorkerToken:    strings.TrimSpace(os.Getenv("SCHEDULED_WORKER_TOKEN")),
 		AllowOrigins:            splitCSV(getenv("ALLOW_ORIGINS", "*")),
 		TrustedProxyCIDRs:       splitCSV(getenv("TRUSTED_PROXY_CIDRS", "")),
 		TrustedProxyMode:        strings.ToLower(strings.TrimSpace(os.Getenv("TRUSTED_PROXY_MODE"))),
