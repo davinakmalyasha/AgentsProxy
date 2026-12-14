@@ -10,3 +10,10 @@ db8a2d9fabbd4fb2ddac8fea021af07d10a6df7b:internal/config/config_test.go:generic-
 # run-derived value in the follow-up commit; the fingerprint pins the
 # introducing commit's line only.
 bb0aa1597c3c175f44a40136af634fd2535148cf:internal/agency/e2e/journey_test.go:generic-api-key:523
+
+# Test-only false positive: fake confirmation tokens in
+# internal/adkrunner/confirm_test.go (two-step confirmation flow tests).
+# The flagged literal is a bogus hex token in a map fixture, never a
+# live credential; later commits on the branch removed every literal
+# assignment, but the PR-range scan still sees the introducing commit.
+4f3bc909d53016363ffe438072065ea63c3de569:internal/adkrunner/confirm_test.go:generic-api-key:64
