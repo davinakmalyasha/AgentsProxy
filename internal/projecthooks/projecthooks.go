@@ -32,3 +32,19 @@ type PushPayload struct {
 // (inbox rows remain the source of truth). Implementations should
 // be detached/bounded like BookingNotify.
 var PushSender func(ctx context.Context, tenantID, userRef string, p PushPayload) error
+
+// ReminderRunSummary is one reminder-generator run's outcome.
+type ReminderRunSummary struct {
+	Examined int
+	Sent     int
+	Skipped  int
+	Failed   int
+	Dead     int
+}
+
+// DblessingRunReminders runs the dblessing reminder generator for a
+// tenant (ledger-claimed, safe to repeat). Installed by the
+// reminders feature at router build time (it owns pool+mailer); the
+// staff agent tool calls it, so chat-invoked runs share the exact
+// engine as dashboard/manual and scheduled runs. Nil = unavailable.
+var DblessingRunReminders func(ctx context.Context, tenantID string) (ReminderRunSummary, error)

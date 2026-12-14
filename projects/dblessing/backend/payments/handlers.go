@@ -2,6 +2,7 @@ package payments
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -35,8 +36,9 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	var out paymentResp
 	deduped := false
+	var notifyUID, notifyTitle, notifyBody, notifyTag string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		total, paid, status, _, err := lockInvoiceForPayment(r.Context(), tx, idn.TenantID(), req.InvoiceID)
+		total, paid, status, invUser, err := lockInvoiceForPayment(r.Context(), tx, idn.TenantID(), req.InvoiceID)
 		if err != nil {
 			return err
 		}
@@ -66,7 +68,7 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 		if req.AmountIDR > total-paid {
 			return errExceedsRemaining
 		}
-		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "confirmed", nil, proofID)
+		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "confirmed", nil, proofID, paid)
 		if err != nil {
 			return err
 		}
@@ -78,6 +80,14 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 				 WHERE id = $1::uuid AND tenant_id = $2`, req.InvoiceID, idn.TenantID(), req.AmountIDR); err != nil {
 				return err
 			}
+			notifyUID = invUser
+			notifyTitle = "Pembayaran tercatat"
+			notifyBody = fmt.Sprintf("Pembayaran Rp%s untuk %s periode %s telah dikonfirmasi. Terima kasih!", idrDots(p.AmountIDR), p.RoomLabel, p.PeriodStart)
+			notifyTag = "payment:" + p.ID + ":recorded"
+			if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), notifyUID, "payment",
+				notifyTitle, notifyBody, "/penghuni/pembayaran", notifyTag); err != nil {
+				return err
+			}
 			return dblshared.WriteAudit(r, tx, idn, "payment.record", "payment", out.ID, nil, out)
 		}
 		return nil
@@ -85,6 +95,13 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writePaymentErr(w, err)
 		return
+	}
+	if notifyUID != "" {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{{
+			UserID: notifyUID, Title: notifyTitle,
+			Body: "Pembayaran Anda telah dikonfirmasi. Buka portal untuk detail.",
+			URL:  "/penghuni/pembayaran", Tag: notifyTag,
+		}})
 	}
 	code := http.StatusCreated
 	if deduped {
@@ -98,7 +115,7 @@ var errProofNotOwned = errors.New("proof document not owned by payer")
 // claim submits a tenant payment claim (pending + proof). Pending
 // claims do not reduce the balance until staff approve.
 func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -153,7 +170,7 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
 		}
 		pid := proofID
 		payer := idn.UserID
-		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "pending", &payer, &pid)
+		p, wasDeduped, err := insertPayment(tx, r, idn, idn.TenantID(), &req, "pending", &payer, &pid, 0)
 		if err != nil {
 			return err
 		}
@@ -187,6 +204,7 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	var out paymentResp
+	var notifyUID, notifyTag string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		var invoiceID string
 		var amount int64
@@ -199,7 +217,7 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		total, paid, invStatus, _, err := lockInvoiceForPayment(r.Context(), tx, idn.TenantID(), invoiceID)
+		total, paid, invStatus, invUser, err := lockInvoiceForPayment(r.Context(), tx, idn.TenantID(), invoiceID)
 		if err != nil {
 			return err
 		}
@@ -224,8 +242,9 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE dblessing_payments
-			   SET status = 'confirmed', confirmed_by = $3, confirmed_at = now(), updated_at = now()
-			 WHERE id = $1::uuid AND tenant_id = $2`, id, idn.TenantID(), idn.UserID); err != nil {
+			   SET status = 'confirmed', confirmed_by = $3, confirmed_at = now(), updated_at = now(),
+			       paid_after_idr = $4
+			 WHERE id = $1::uuid AND tenant_id = $2`, id, idn.TenantID(), idn.UserID, paid+amount); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(r.Context(), `
@@ -240,11 +259,28 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = after
+		notifyUID = invUser
+		if before.PayerUserID != nil && *before.PayerUserID != "" {
+			notifyUID = *before.PayerUserID
+		}
+		notifyTag = "payment:" + id + ":approved"
+		notifyBody := fmt.Sprintf("Pembayaran Rp%s untuk %s periode %s telah dikonfirmasi. Terima kasih!", idrDots(amount), after.RoomLabel, after.PeriodStart)
+		if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), notifyUID, "payment",
+			"Pembayaran dikonfirmasi", notifyBody, "/penghuni/pembayaran", notifyTag); err != nil {
+			return err
+		}
 		return dblshared.WriteAudit(r, tx, idn, "payment.approve", "payment", id, before, after)
 	})
 	if err != nil {
 		writePaymentErr(w, err)
 		return
+	}
+	if notifyUID != "" {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{{
+			UserID: notifyUID, Title: "Pembayaran dikonfirmasi",
+			Body: "Pembayaran Anda telah dikonfirmasi. Buka portal untuk detail.",
+			URL:  "/penghuni/pembayaran", Tag: notifyTag,
+		}})
 	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
@@ -269,6 +305,7 @@ func (h *handler) decline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out paymentResp
+	var notifyUID, notifyTag string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		before, err := scanPayment(tx.QueryRow(r.Context(),
 			"SELECT "+paymentCols+" "+paymentJoin+" WHERE p.id = $1::uuid AND p.tenant_id = $2 FOR UPDATE OF p",
@@ -278,6 +315,15 @@ func (h *handler) decline(w http.ResponseWriter, r *http.Request) {
 		}
 		if before.Status != "pending" {
 			return errPaymentNotPending
+		}
+		if before.PayerUserID != nil && *before.PayerUserID != "" {
+			notifyUID = *before.PayerUserID
+			notifyTag = "payment:" + id + ":declined"
+			body := fmt.Sprintf("Klaim pembayaran Rp%s untuk %s ditolak: %s. Hubungi pengelola bila ada pertanyaan.", idrDots(before.AmountIDR), before.RoomLabel, reason)
+			if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), notifyUID, "payment",
+				"Klaim pembayaran ditolak", body, "/penghuni/pembayaran", notifyTag); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(r.Context(), `
 			UPDATE dblessing_payments
@@ -298,6 +344,13 @@ func (h *handler) decline(w http.ResponseWriter, r *http.Request) {
 		writePaymentErr(w, err)
 		return
 	}
+	if notifyUID != "" {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{{
+			UserID: notifyUID, Title: "Klaim pembayaran ditolak",
+			Body: "Klaim pembayaran Anda ditolak. Buka portal untuk detail.",
+			URL:  "/penghuni/pembayaran", Tag: notifyTag,
+		}})
+	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
 
@@ -309,7 +362,7 @@ type voidReq struct {
 // voidPayment reverses a CONFIRMED payment (owner + step-up). The
 // invoice paid total decrements in the same transaction.
 func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireStaffOwner(w, r)
+	idn := dblshared.RequireStaffOwner(w, r)
 	if idn == nil {
 		return
 	}
@@ -319,6 +372,11 @@ func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
 		if !dblshared.DecodeStrict(w, r, &req) {
 			return
 		}
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		records.WriteJSONError(w, http.StatusBadRequest, "reason required for void")
+		return
 	}
 	code := ""
 	if req.MFACode != nil {
@@ -373,7 +431,7 @@ func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = after
-		return dblshared.WriteAudit(r, tx, idn, "payment.void", "payment", id, before, after)
+		return dblshared.WriteAudit(r, tx, idn, "payment.void", "payment", id, before, map[string]any{"payment": after, "reason": reason})
 	})
 	if err != nil {
 		writePaymentErr(w, err)

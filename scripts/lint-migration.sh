@@ -4,14 +4,16 @@
 # Historical exceptions: documented removals, pre-law (042), or with all
 # code references already deleted in the same change (071). 080 removes the
 # temporary project_key after 079 made db_schema unique and the binary
-# stopped writing it.
+# stopped writing it. dblessing 0003 is additive in substance; it is listed
+# only because the ALTER.*TYPE pattern false-positives on the table name
+# "dblessing_room_types" (an ADD CONSTRAINT, not a type change).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 fail=0
 for f in internal/db/migrations/*.sql projects/*/migrations/*.sql; do
   case "$f" in
-    *042_drop_telegram.sql|*071_drop_invite_columns.sql|*080_drop_project_key.sql|*0005_drop_legacy_sessions.sql|*0009_contract_staff_payments.sql) continue ;;
+    *042_drop_telegram.sql|*071_drop_invite_columns.sql|*080_drop_project_key.sql|*0005_drop_legacy_sessions.sql|*0009_contract_staff_payments.sql|*0003_hardening.sql) continue ;;
   esac
   # Strip -- comments so documented words ("never DROP COLUMN") don't trip it.
   body=$(grep -v '^[[:space:]]*--' "$f" || true)

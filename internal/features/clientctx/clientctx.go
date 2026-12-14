@@ -45,6 +45,11 @@ type Identity struct {
 	// the surface being mounted; an identity that does not carry a schema
 	// must not pass either gate.
 	DBSchema string
+	// MustChangePassword mirrors the provider profile flag (e.g.
+	// dblessing's forced rotation on owner-created accounts). It is
+	// advisory at this layer — projects enforce it in their own gates
+	// (dblessing: shared.RequireIdentity). False for client/public.
+	MustChangePassword bool
 }
 
 // TenantID returns the tenant for the identity.

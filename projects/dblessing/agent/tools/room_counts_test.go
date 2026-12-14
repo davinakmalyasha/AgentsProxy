@@ -23,7 +23,7 @@ func TestAgentToolRolesMatrix(t *testing.T) {
 	// tool -> roles that must / must not receive it. Owner always
 	// receives every tool (platform rule).
 	matrix := map[string]map[string]bool{
-		"get_room_counts":           {"pegawai": true, "client": true, "anon": false, "penyewa": false, "public": false},
+		"get_room_counts":           {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
 		"get_room_pricing":          {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
 		"get_vacant_rooms":          {"pegawai": true, "client": true, "anon": true, "penyewa": true, "public": false},
 		"list_tenants_due":          {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
@@ -37,6 +37,7 @@ func TestAgentToolRolesMatrix(t *testing.T) {
 		"get_ticket":                {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
 		"list_pending_claims":       {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
 		"decline_payment_claim":     {"pegawai": true, "client": false, "anon": false, "penyewa": false, "public": false},
+		"run_reminders":             {"pegawai": false, "client": false, "anon": false, "penyewa": false, "public": false},
 	}
 	for tool, roles := range matrix {
 		for role, want := range roles {

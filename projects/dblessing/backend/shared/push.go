@@ -3,6 +3,7 @@ package shared
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -77,15 +78,27 @@ func DispatchPush(ctx context.Context, pool *pgxpool.Pool, tenantID string, jobs
 		slog.Warn("push dispatch: email resolution failed", "tenant", tenantID, "err", err)
 		return
 	}
+	// Bounded-parallel sends (8 workers): a mass reminder morning
+	// fans out to hundreds of devices; sequential 8s/endpoint
+	// timeouts would silently drop the tail inside the 15s budget.
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
 	for _, j := range jobs {
 		email := emails[j.UserID]
 		if email == "" {
 			continue
 		}
-		if err := hook(ctx, tenantID, email, projecthooks.PushPayload{
-			Title: j.Title, Body: j.Body, URL: j.URL, Tag: j.Tag,
-		}); err != nil {
-			slog.Warn("push dispatch: send failed", "tenant", tenantID, "tag", j.Tag, "err", err)
-		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(j PushJob, email string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := hook(ctx, tenantID, email, projecthooks.PushPayload{
+				Title: j.Title, Body: j.Body, URL: j.URL, Tag: j.Tag,
+			}); err != nil {
+				slog.Warn("push dispatch: send failed", "tenant", tenantID, "tag", j.Tag, "err", err)
+			}
+		}(j, email)
 	}
+	wg.Wait()
 }

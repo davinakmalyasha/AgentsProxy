@@ -74,14 +74,15 @@ func WithIdentity(deps IdentityDeps) func(http.Handler) http.Handler {
 						u.TenantID).Scan(&clientID, &schema, &vertical, &features)
 				}
 				id := &clientctx.Identity{
-					UserID:   u.ID,
-					Email:    u.Email,
-					Role:     u.Role,
-					Tenant:   u.TenantID,
-					ClientID: clientID,
-					Vertical: vertical,
-					Features: features,
-					DBSchema: schema,
+					UserID:             u.ID,
+					Email:              u.Email,
+					Role:               u.Role,
+					Tenant:             u.TenantID,
+					ClientID:           clientID,
+					Vertical:           vertical,
+					Features:           features,
+					DBSchema:           schema,
+					MustChangePassword: u.MustChangePassword,
 				}
 				ctx := clientctx.With(r.Context(), id)
 				next.ServeHTTP(w, r.WithContext(ctx))

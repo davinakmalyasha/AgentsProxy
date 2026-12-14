@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/adkrunner"
 	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
@@ -359,7 +360,18 @@ func (h *AgentChat) Chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	reply, err := h.ADK.RunWithRole(r.Context(), u.ClientID, tenant, vertical, u.Email, role, msg)
+	// Step-up parity: a stale (non-recent) session keeps read tools
+	// but the runner refuses mutating ones at execution. Lookup
+	// failure fails closed (mutating off), never open.
+	recent := false
+	if h.Auth != nil {
+		if ok, serr := h.Auth.SessionRecent(r.Context(), tok); serr == nil {
+			recent = ok
+		} else {
+			slog.Warn("agent chat: session recency lookup failed, mutating tools disabled", "err", serr)
+		}
+	}
+	reply, err := h.ADK.RunWithRole(agentstools.WithRecentSession(r.Context(), recent), u.ClientID, tenant, vertical, u.Email, role, msg)
 	if err != nil {
 		if quarantineErr(w, tenant, err) {
 			return

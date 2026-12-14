@@ -24,16 +24,55 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/requestip"
 )
 
+// RequireIdentity resolves the request identity exactly like
+// records.RequireIdentity, then enforces forced password rotation
+// server-side: sessions whose credential was chosen by someone else
+// (owner-created accounts, must_change_password=true) may only reach
+// the self password patch (PATCH /users/{id}); every other route
+// 403s until rotation. Frontend layouts redirect flagged users to
+// Ubah Sandi, but the API must not depend on client behavior — a
+// temp credential alone grants nothing.
+func RequireIdentity(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
+	idn := records.RequireIdentity(w, r)
+	if idn == nil {
+		return nil
+	}
+	if idn.MustChangePassword && !isPasswordChangePath(r) {
+		records.WriteJSONError(w, http.StatusForbidden, "password change required")
+		return nil
+	}
+	return idn
+}
+
+func isPasswordChangePath(r *http.Request) bool {
+	return r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/users/")
+}
+
 // RequireStaffSession admits a real owner or pegawai SESSION. Client
 // tokens and penyewa/public identities are rejected: dblessing
 // identity-bearing surfaces never answer to an integration secret.
 func RequireStaffSession(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
-	idn := records.RequireIdentity(w, r)
+	idn := RequireIdentity(w, r)
 	if idn == nil {
 		return nil
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff {
 		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		return nil
+	}
+	return idn
+}
+
+// RequireStaffOwner admits a real owner SESSION (flag-gated via
+// RequireIdentity). Twin of records.RequireStaffOwner for dblessing
+// surfaces so forced-rotation applies there too.
+func RequireStaffOwner(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
+	idn := RequireIdentity(w, r)
+	if idn == nil {
+		return nil
+	}
+	if !idn.IsStaffOwner() {
+		records.WriteJSONError(w, http.StatusForbidden, "owner session required")
 		return nil
 	}
 	return idn

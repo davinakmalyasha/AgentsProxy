@@ -20,6 +20,7 @@ import (
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 )
 
 const featureName = "notifications"
@@ -78,7 +79,7 @@ func scanNotif(row interface{ Scan(dest ...any) error }) (notificationResp, erro
 // requireSessionUser admits any real user session (owner/pegawai/
 // penyewa). Client tokens have no inbox identity and are refused.
 func requireSessionUser(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return nil
 	}
@@ -126,7 +127,10 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			"SELECT COUNT(*) FROM dblessing_notifications WHERE "+where, countArgs...).Scan(&total); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(r.Context(), `
+		if r.URL.Query().Get("unread") == "true" {
+			// Same predicate as total — one count serves both.
+			unread = total
+		} else if err := tx.QueryRow(r.Context(), `
 			SELECT COUNT(*) FROM dblessing_notifications
 			 WHERE tenant_id = $1 AND user_id = $2::uuid AND NOT is_read`,
 			idn.TenantID(), idn.UserID).Scan(&unread); err != nil {

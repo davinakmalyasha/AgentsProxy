@@ -120,7 +120,7 @@ func isStaff(idn *clientctx.Identity) bool {
 
 // requireTenantOrStaff admits penyewa + staff sessions for scoped reads.
 func requireTenantOrStaff(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return nil
 	}
@@ -147,7 +147,7 @@ type createReq struct {
 }
 
 func (h *handler) create(w http.ResponseWriter, r *http.Request) {
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -368,7 +368,7 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 			  FROM dblessing_ticket_replies
 			 WHERE tenant_id = $1 AND ticket_id = $2::uuid
 			   AND ($3 OR NOT is_internal)
-			 ORDER BY created_at, id`,
+			 ORDER BY created_at, id LIMIT 500`,
 			idn.TenantID(), id, isStaff(idn))
 		if err != nil {
 			return err

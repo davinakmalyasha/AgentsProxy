@@ -11,6 +11,8 @@ import (
 
 	agentstools "github.com/davinakmalyasha/agents-proxy/AgentsTools"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
+	"github.com/davinakmalyasha/agents-proxy/internal/projecthooks"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -21,6 +23,34 @@ func init() {
 	agentstools.Register("dblessing", "decline_payment_claim", declinePaymentClaimTool)
 	agentstools.Register("dblessing", "list_pending_claims", listPendingClaimsTool)
 	agentstools.Register("dblessing", "set_reminder", setReminderTool)
+	agentstools.Register("dblessing", "run_reminders", runRemindersTool)
+}
+
+// runRemindersTool runs the reminder generator now (owner tier,
+// mirroring POST /reminders/run). The engine (pool+mailer) is
+// captured by the reminders feature into projecthooks at router
+// build; the ledger makes re-runs safe.
+func runRemindersTool(pool *pgxpool.Pool) agentstools.Tool {
+	return agentstools.Tool{
+		Name:        "run_reminders",
+		Description: "Menjalankan generator pengingat tagihan sekarang untuk seluruh kos (owner). Mengirim email/notifikasi yang jatuh tempo hari ini; aman diulang (ledger mencegah kirim ganda).",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+		Mutating:    true,
+		Roles:       map[string]bool{"pegawai": false, "client": false, "anon": false, "penyewa": false},
+		Run: func(ctx context.Context, tenantID string, args json.RawMessage) string {
+			hook := projecthooks.DblessingRunReminders
+			if hook == nil {
+				return "error: generator pengingat tidak tersedia dari chat saat ini — gunakan halaman Pembayaran di dashboard"
+			}
+			s, err := hook(ctx, tenantID)
+			if err != nil {
+				slog.Error("run_reminders failed", "tenant", tenantID, "err", err)
+				return "error: gagal menjalankan pengingat"
+			}
+			return fmt.Sprintf("pengingat dijalankan: %d terkirim, %d dilewati, %d gagal, %d mati (dari %d tagihan diperiksa)",
+				s.Sent, s.Skipped, s.Failed, s.Dead, s.Examined)
+		},
+	}
 }
 
 // maxGeneratePeriodDays bounds bulk generation to a monthly-ish
@@ -118,7 +148,7 @@ func generateMonthlyInvoicesTool(pool *pgxpool.Pool) agentstools.Tool {
 						overlapEnd = *lr.end
 					}
 					days := int(overlapEnd.Sub(overlapStart).Hours()/24) + 1
-					if days <= 0 {
+					if days <= 0 || lr.rent <= 0 {
 						skipped++
 						continue
 					}
@@ -183,6 +213,7 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				return "error: payment_id (UUID) wajib"
 			}
 			var result string
+			var notifyUID, notifyTag string
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 				// Unlocked read only locates the invoice; amount and
 				// status are re-read under lock below (no TOCTOU on
@@ -197,11 +228,11 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 					return err
 				}
 				var total, paid int64
-				var invStatus string
+				var invStatus, invUser string
 				if err := tx.QueryRow(ctx, `
-					SELECT total_idr, paid_idr, status FROM dblessing_invoices
+					SELECT total_idr, paid_idr, status, user_id::text FROM dblessing_invoices
 					 WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
-					invoiceID, tenantID).Scan(&total, &paid, &invStatus); err != nil {
+					invoiceID, tenantID).Scan(&total, &paid, &invStatus, &invUser); err != nil {
 					return err
 				}
 				if invStatus == "void" {
@@ -210,10 +241,11 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				var lockedInvoice string
 				var amount int64
 				var status string
+				var payerID *string
 				if err := tx.QueryRow(ctx, `
-					SELECT invoice_id::text, amount_idr, status FROM dblessing_payments
+					SELECT invoice_id::text, amount_idr, status, payer_user_id::text FROM dblessing_payments
 					 WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
-					p.PaymentID, tenantID).Scan(&lockedInvoice, &amount, &status); err != nil {
+					p.PaymentID, tenantID).Scan(&lockedInvoice, &amount, &status, &payerID); err != nil {
 					return err
 				}
 				if status != "pending" {
@@ -224,13 +256,24 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				if _, err := tx.Exec(ctx, `
 					UPDATE dblessing_payments
-					   SET status = 'confirmed', confirmed_by = 'agent:confirm_payment_claim', confirmed_at = now(), updated_at = now()
-					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID); err != nil {
+					   SET status = 'confirmed', confirmed_by = 'agent:confirm_payment_claim', confirmed_at = now(), updated_at = now(),
+					       paid_after_idr = $3
+					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID, paid+amount); err != nil {
 					return err
 				}
 				if _, err := tx.Exec(ctx, `
 					UPDATE dblessing_invoices SET paid_idr = paid_idr + $3, updated_at = now()
 					 WHERE id = $1::uuid AND tenant_id = $2`, invoiceID, tenantID, amount); err != nil {
+					return err
+				}
+				notifyUID = invUser
+				if payerID != nil && *payerID != "" {
+					notifyUID = *payerID
+				}
+				notifyTag = "payment:" + p.PaymentID + ":approved"
+				notifyBody := fmt.Sprintf("Pembayaran %s untuk tagihan ini telah dikonfirmasi. Terima kasih!", formatIDR(amount))
+				if err := dblshared.InsertNotification(ctx, tx, tenantID, notifyUID, "payment",
+					"Pembayaran dikonfirmasi", notifyBody, "/penghuni/pembayaran", notifyTag); err != nil {
 					return err
 				}
 				if err := writeAgentAudit(ctx, tx, tenantID, "payment.approve_agent", "payment", p.PaymentID,
@@ -246,6 +289,13 @@ func confirmPaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				slog.Error("confirm_payment_claim failed", "tenant", tenantID, "err", err)
 				return "error: gagal menyetujui klaim"
+			}
+			if notifyUID != "" {
+				dblshared.DispatchPush(ctx, pool, tenantID, []dblshared.PushJob{{
+					UserID: notifyUID, Title: "Pembayaran dikonfirmasi",
+					Body: "Pembayaran Anda telah dikonfirmasi. Buka portal untuk detail.",
+					URL:  "/penghuni/pembayaran", Tag: notifyTag,
+				}})
 			}
 			return result
 		},
@@ -345,12 +395,14 @@ func declinePaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				return "error: reason wajib (maks 1000 karakter)"
 			}
 			var result string
+			var notifyUID, notifyTag string
 			err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 				var status string
+				var payerID *string
 				if err := tx.QueryRow(ctx, `
-					SELECT status FROM dblessing_payments
+					SELECT status, payer_user_id::text FROM dblessing_payments
 					 WHERE id = $1::uuid AND tenant_id = $2 FOR UPDATE`,
-					p.PaymentID, tenantID).Scan(&status); err != nil {
+					p.PaymentID, tenantID).Scan(&status, &payerID); err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
 						return errStr("klaim pembayaran tidak ditemukan")
 					}
@@ -366,6 +418,15 @@ func declinePaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 					 WHERE id = $1::uuid AND tenant_id = $2`, p.PaymentID, tenantID, reason); err != nil {
 					return err
 				}
+				if payerID != nil && *payerID != "" {
+					notifyUID = *payerID
+					notifyTag = "payment:" + p.PaymentID + ":declined"
+					body := fmt.Sprintf("Klaim pembayaran Anda ditolak: %s. Hubungi pengelola bila ada pertanyaan.", reason)
+					if err := dblshared.InsertNotification(ctx, tx, tenantID, notifyUID, "payment",
+						"Klaim pembayaran ditolak", body, "/penghuni/pembayaran", notifyTag); err != nil {
+						return err
+					}
+				}
 				if err := writeAgentAudit(ctx, tx, tenantID, "payment.decline_agent", "payment", p.PaymentID,
 					map[string]any{"reason": reason}); err != nil {
 					return err
@@ -379,6 +440,13 @@ func declinePaymentClaimTool(pool *pgxpool.Pool) agentstools.Tool {
 				}
 				slog.Error("decline_payment_claim failed", "tenant", tenantID, "err", err)
 				return "error: gagal menolak klaim"
+			}
+			if notifyUID != "" {
+				dblshared.DispatchPush(ctx, pool, tenantID, []dblshared.PushJob{{
+					UserID: notifyUID, Title: "Klaim pembayaran ditolak",
+					Body: "Klaim pembayaran Anda ditolak. Buka portal untuk detail.",
+					URL:  "/penghuni/pembayaran", Tag: notifyTag,
+				}})
 			}
 			return result
 		},

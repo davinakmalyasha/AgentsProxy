@@ -16,6 +16,7 @@ import (
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	"github.com/davinakmalyasha/agents-proxy/internal/safefile"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 
 	clientctx "github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	dblauth "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/auth"
@@ -74,7 +75,7 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 	}()
-	idn := records.RequireIdentity(w, r)
+	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
 		return
 	}
@@ -90,9 +91,10 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 		var invoiceUserID, payerID string
 		d := &receiptData{}
 		var createdAt time.Time
+		var paidAfterSnap *int64
 		err := tx.QueryRow(r.Context(), `
 			SELECT p.id::text, p.invoice_id::text, p.amount_idr, p.method, p.status,
-			       p.confirmed_at, p.created_at, p.reference, i.room_label,
+			       p.confirmed_at, p.created_at, p.reference, p.paid_after_idr, i.room_label,
 			       i.period_start::text, i.period_end::text, i.due_date::text,
 			       i.total_idr, i.user_id::text, COALESCE(p.payer_user_id::text,''),
 			       u.full_name, COALESCE(cu.full_name,'')
@@ -103,7 +105,7 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 			 WHERE p.id = $1::uuid AND p.tenant_id = $2`,
 			id, idn.TenantID()).Scan(
 			&d.PaymentID, &d.InvoiceID, &d.AmountIDR, &d.Method, &status,
-			&confirmedAt, &createdAt, &d.Reference, &d.RoomLabel, &d.PeriodStart, &d.PeriodEnd,
+			&confirmedAt, &createdAt, &d.Reference, &paidAfterSnap, &d.RoomLabel, &d.PeriodStart, &d.PeriodEnd,
 			&d.DueDate, &d.TotalIDR, &invoiceUserID, &payerID, &d.TenantName, &d.ConfirmedBy)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -125,10 +127,14 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 			return fmt.Errorf("confirmed payment %s missing confirmed_at", d.PaymentID)
 		}
 		d.ConfirmedAt = *confirmedAt
-		// Paid-after-THIS-payment: cumulative confirmed sum up to
-		// this payment (row-order tie-break), so re-downloads never
-		// rewrite history when later payments/voids happen.
-		if err := tx.QueryRow(r.Context(), `
+		// Paid-after-THIS-payment: the confirmation-time snapshot
+		// (paid_after_idr, migration 0003) when present; legacy rows
+		// fall back to the cumulative confirmed sum up to this
+		// payment. Either way re-downloads never rewrite history
+		// when later payments happen.
+		if paidAfterSnap != nil {
+			d.PaidAfterIDR = *paidAfterSnap
+		} else if err := tx.QueryRow(r.Context(), `
 			SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
 			 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND status = 'confirmed'
 			   AND (confirmed_at, created_at, id) <= ($3, $4, $5::uuid)`,
