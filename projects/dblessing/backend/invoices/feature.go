@@ -50,6 +50,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 	r.Get("/payment-instructions", h.paymentInstructions)
 	r.Get("/", h.list)
 	r.Get("/{id}", records.WithValidID(h.getOne))
+	r.Get("/{id}/pdf", records.WithValidID(h.invoicePDF))
 	r.Patch("/{id}", records.WithValidID(h.patch))
 }
 
@@ -362,7 +363,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	countArgs := append([]any{}, args...)
 	listSQL := "SELECT " + invoiceCols + " " + invoiceJoin + " WHERE " + where +
-		" ORDER BY i.due_date ASC, i.created_at DESC LIMIT $" + strconv.Itoa(idx) +
+		" ORDER BY i.due_date ASC, i.created_at DESC, i.id DESC LIMIT $" + strconv.Itoa(idx) +
 		" OFFSET $" + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 

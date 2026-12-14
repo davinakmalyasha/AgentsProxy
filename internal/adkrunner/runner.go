@@ -94,6 +94,9 @@ type Runner struct {
 	models  map[string]model.LLM
 	// mcp owns external MCP sessions. Nil in hand-built test runners.
 	mcp *mcpclient.Manager
+	// confirmer stores pending two-step confirmations. Nil disables
+	// the confirmation gate (Redis-less boots/tests).
+	confirmer pendingConfirmer
 	// newToolSet builds the role-filtered set. A field (not a direct
 	// NewToolSetFor call) so tests can substitute stub tools without
 	// touching the global registry.
@@ -176,7 +179,7 @@ func (r *Runner) cachedSet(ctx context.Context, tenantID, toolsRole string) (*ca
 			if !ok {
 				continue
 			}
-			at, err := adaptTool(t, tenantID)
+			at, err := adaptTool(t, tenantID, r.confirmer)
 			if err != nil {
 				// Native tool schemas are proven at boot. A remote MCP
 				// server can publish a schema the ADK cannot parse; skip
@@ -458,7 +461,7 @@ func New(cfg Config) (*Runner, error) {
 	}
 	full := agentstools.AllTools(cfg.Pool)
 	for _, t := range full {
-		if _, err := adaptTool(t, "boot-check"); err != nil {
+		if _, err := adaptTool(t, "boot-check", nil); err != nil {
 			return nil, err
 		}
 	}
@@ -477,12 +480,24 @@ func New(cfg Config) (*Runner, error) {
 		slog.Info("adkrunner: tenant tools live",
 			"tenant", tenant, "tools", len(ts.Names()), "schema_bytes", schemaBytes)
 	}
+	var confirmer pendingConfirmer
+	if cfg.RDB != nil {
+		confirmer = &redisConfirmer{rdb: cfg.RDB}
+	} else {
+		// Fail-visible, not fail-open: in-process store keeps the
+		// two-step gate working on this instance (tokens die on
+		// restart / don't cross instances). Production always has
+		// Redis (boot fatals without it); this covers dev/test paths.
+		slog.Warn("adkrunner: no Redis configured — two-step confirmation using in-process store (single-instance only)")
+		confirmer = newMemoryConfirmer()
+	}
 	return &Runner{
 		cfg:        cfg,
 		model:      m,
 		newModel:   newModel,
 		models:     models,
 		mcp:        mcpclient.NewManager(),
+		confirmer:  confirmer,
 		projects:   cfg.Projects,
 		newToolSet: agentstools.NewToolSetFor,
 		toolSets:   map[string]*cachedTools{},

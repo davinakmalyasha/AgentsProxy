@@ -1042,3 +1042,12 @@ Enable in this order, per environment:
    `select tenant_id, user_ref, last_used_at from push_subscriptions`.
 3. **PDF receipts** need no env: `GET /payments/{id}/receipt` renders
    on demand (confirmed payments only; staff any, penyewa own).
+   Whole-invoice PDFs likewise: `GET /invoices/{id}/pdf` (any status;
+   staff any, penyewa own). Neither is an env-gated surface.
+
+M8 note: staff-chat mutating tools run a two-step confirmation
+(pending-action token in Redis, 5-min TTL, args+tool+turn bound —
+see `internal/adkrunner/confirm.go`). The confirmer needs Redis;
+production always has it (boot fatals without). A Redis-less boot
+falls back to an in-process store with a loud warning (tokens do
+not survive restart or cross instances — dev/test only).

@@ -10,6 +10,7 @@ import "context"
 
 type actorCtxKey struct{}
 type recentCtxKey struct{}
+type confirmCtxKey struct{}
 
 // WithActor attaches the inducing user's identity (session email +
 // role) to the turn context for audit attribution in tools.
@@ -44,4 +45,18 @@ func RecentSessionFromContext(ctx context.Context) bool {
 		return true
 	}
 	return v
+}
+
+// WithConfirmationRequired marks a turn as requiring two-step
+// confirmation for mutating tools (set by the staff chat handler).
+// Unset = not required (direct runner callers, tests, anon chat
+// whose toolset contains no mutating tools anyway).
+func WithConfirmationRequired(ctx context.Context, required bool) context.Context {
+	return context.WithValue(ctx, confirmCtxKey{}, required)
+}
+
+// ConfirmationRequiredFromContext reports the two-step flag.
+func ConfirmationRequiredFromContext(ctx context.Context) bool {
+	v, ok := ctx.Value(confirmCtxKey{}).(bool)
+	return ok && v
 }

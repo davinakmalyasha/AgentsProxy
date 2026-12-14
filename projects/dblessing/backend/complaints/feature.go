@@ -306,7 +306,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	countArgs := append([]any{}, args...)
 	listSQL := "SELECT " + ticketCols + " " + ticketJoin + " WHERE " + where +
-		" ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, t.created_at DESC LIMIT $" + strconv.Itoa(idx) +
+		" ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END, t.created_at DESC, t.id DESC LIMIT $" + strconv.Itoa(idx) +
 		" OFFSET $" + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 

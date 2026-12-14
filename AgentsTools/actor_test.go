@@ -13,6 +13,12 @@ func TestActorAndRecencyContext(t *testing.T) {
 	if !RecentSessionFromContext(ctx) {
 		t.Fatal("unset recency must default true (non-chat callers)")
 	}
+	if ConfirmationRequiredFromContext(ctx) {
+		t.Fatal("unset confirmation must default false (opt-in per chat turn)")
+	}
+	if !ConfirmationRequiredFromContext(WithConfirmationRequired(ctx, true)) {
+		t.Fatal("confirmation flag roundtrip failed")
+	}
 	ctx = WithActor(ctx, "owner@a.test", "owner")
 	ctx = WithRecentSession(ctx, false)
 	email, role, ok := ActorFromContext(ctx)

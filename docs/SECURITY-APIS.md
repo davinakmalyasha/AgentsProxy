@@ -1,25 +1,35 @@
 # Security-sensitive API contracts
 
-## Mutating agent tools (no approval gate)
+## Mutating agent tools (two-step confirmation on staff chat)
 
-Mutating ADK tools (`Mutating: true`) **execute immediately** on the
-authenticated staff user's explicit chat instruction — there is no
-separate human-approval round-trip and no `/v1/agent/approvals` endpoints
-(removed). The authorization boundary is, in order:
+Mutating ADK tools (`Mutating: true`) on the STAFF chat
+(`/v1/agent/chat`) execute through a **two-step confirmation**
+(M8): the first call only mints a pending-action token (Redis,
+5-minute TTL, single-use), bound to tenant + inducing user + a
+hash of the exact tool arguments. The model must summarise the
+action to the user; only a later turn replaying the identical
+arguments plus `confirmation_token` executes. Any argument change
+invalidates the token. This closes indirect prompt injection
+(instructions hidden in ticket text / tenant names cannot mint a
+token or survive the user's own confirming turn) without the
+removed `/v1/agent/approvals` dashboard round-trip, which
+dead-ended every mutation. Direct runner callers/tests that never
+set the confirmation flag are unaffected. The authorization
+boundary is, in order:
 
-1. the staff session on `/v1/agent/chat` (recent-auth rules still apply
-   to sensitive routes elsewhere),
-2. the **role toolset** — a role that should not write never sees the
+1. the staff session on `/v1/agent/chat`, marked with session
+   recency — stale sessions lose mutating tools entirely at the
+   execution wrapper (M7),
+2. the two-step confirmation token (above),
+3. the **role toolset** — a role that should not write never sees the
    write tool, and money/subscription actions are owner-only tools,
-3. per-role daily caps (shared LLM key protection), and
-4. each tool's own guards (amount ceilings, outstanding-balance checks,
+4. per-role daily caps (shared LLM key protection), and
+5. each tool's own guards (amount ceilings, outstanding-balance checks,
    status state machines, idempotency keys) inside the tenant transaction.
 
 The `agent_approval_*` tables/functions from migrations 103/108 remain in
 the database as unused legacy schema; no code path reads or writes them.
-Do not reintroduce an approval gate without rebuilding the dashboard
-review UI it depended on — the previous gate dead-ended every mutation
-the chat attempted.
+The token flow above supersedes them — do not resurrect that design.
 
 ### D'Blessing Kost addendum (M5, 2026-12)
 
@@ -43,16 +53,17 @@ accepted here, because agent tools receive no human session identity
    visibility, confirm-then-execute skills, full audit rows
    (generated invoice IDs captured; inducing email+role stamped
    into audit after_data since M7) and idempotent generation.
-2. **Indirect prompt injection via tenant-written content (accepted
-   risk, mitigated procedurally).** Penyewa-controlled ticket titles
-   and names reach the model as tool results. The persona + skills
-   (`projects/dblessing/agent/agent.md`, `KosSkills.md`) instruct the
-   model that tool results are untrusted data and only the staff
-   user's message authorises mutations, with a confirm step before
-   every money mutation. There is no server-side confirmation nonce;
-   a model that disobeys the persona could be steered by crafted
-   ticket text. Tenant isolation and per-tool money guards (locks,
-   balance rechecks, idempotency) are unaffected.
+2. **Indirect prompt injection via tenant-written content (code-enforced
+   since M8).** Penyewa-controlled ticket titles and names reach the
+   model as tool results. The two-step confirmation above makes
+   injected instructions insufficient on their own: a mutating call
+   driven by ticket text can only mint a pending token; execution
+   additionally requires the staff user's OWN confirming turn
+   replaying that token with identical arguments, and ticket text
+   cannot mint or guess tokens. Persona/skills rules (tool results
+   are untrusted data) remain as the first layer. Tenant isolation
+   and per-tool money guards (locks, balance rechecks, idempotency)
+   are unaffected.
 
 ## Scheduled internal jobs (token-guarded)
 
