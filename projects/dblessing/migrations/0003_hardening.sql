@@ -32,9 +32,10 @@ CREATE INDEX dblessing_payments_tenant_status_created_idx
 
 -- Reminder ledger list orders by created_at; the old
 -- (tenant_id, status, updated_at) index never matched an ORDER BY.
+-- Kept (additive-only law): dropping it needs a phased exception —
+-- it costs one small index until then.
 CREATE INDEX dblessing_reminder_sends_tenant_status_created_idx
   ON dblessing_reminder_sends (tenant_id, status, created_at DESC, id DESC);
-DROP INDEX dblessing_reminder_sends_status_idx;
 
 -- Unpaid-invoice scans shared by the invoices list derived statuses,
 -- the reminder candidate set, and agent list_tenants_due.
