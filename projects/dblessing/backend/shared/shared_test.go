@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 )
 
@@ -51,5 +52,27 @@ func TestRequireIdentity_MustChangePasswordGate(t *testing.T) {
 	rec = httptest.NewRecorder()
 	if idn := RequireIdentity(rec, mkReq("GET", "/v1/p/dblessing/payments/", false)); idn == nil {
 		t.Fatalf("unflagged GET rejected code=%d", rec.Code)
+	}
+}
+
+// Step-up fails closed: no platform auth wired -> 503; no resolved
+// identity -> 401. (Happy/recent/MFA paths are covered end-to-end
+// by feature tests - payments void, users rotation, rooms delete.)
+func TestRequireStepUp_FailsClosed(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/p/dblessing/payments/x/void", nil)
+	if RequireStepUp(nil, rec, req, &clientctx.Identity{UserID: "u1", Role: "owner"}, "") {
+		t.Fatal("nil auth must refuse")
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil auth code=%d want 503", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	if RequireStepUp(&authapi.Auth{}, rec, req, nil, "") {
+		t.Fatal("nil identity must refuse")
+	}
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("nil identity code=%d want 401", rec.Code)
 	}
 }

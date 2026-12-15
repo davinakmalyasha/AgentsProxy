@@ -208,7 +208,16 @@ func (a *Auth) googleLogin(w http.ResponseWriter, r *http.Request) {
 		failShared()
 		return
 	}
-	if claims.JTI != "" && a.RDB != nil {
+	if claims.JTI != "" && a.RDB == nil {
+		// Single-use enforcement needs Redis; without it a replayed
+		// token inside its validity window cannot be detected. Fail
+		// closed rather than degrade replay protection silently
+		// (production always wires Redis; this only bites dev setups
+		// that skip it).
+		failShared()
+		return
+	}
+	if claims.JTI != "" {
 		ttl := time.Duration(claims.ExpiresAt-now) * time.Second
 		if ttl <= 0 || ttl > 2*time.Hour {
 			ttl = time.Hour

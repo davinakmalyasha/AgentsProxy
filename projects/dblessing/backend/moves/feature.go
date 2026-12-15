@@ -7,6 +7,7 @@ package moves
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/davinakmalyasha/agents-proxy/internal/authapi"
 	"github.com/davinakmalyasha/agents-proxy/internal/features"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/clientctx"
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
@@ -25,6 +27,21 @@ import (
 )
 
 const featureName = "moves"
+
+var wib *time.Location
+
+func init() {
+	loc, err := time.LoadLocation("Asia/Jakarta")
+	if err != nil {
+		loc = time.FixedZone("WIB", 7*3600)
+	}
+	wib = loc
+}
+
+func todayWIB() time.Time {
+	now := time.Now().In(wib)
+	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+}
 
 func init() { Register() }
 
@@ -38,7 +55,7 @@ func Register() {
 }
 
 func routes(r chi.Router, deps features.BuilderDeps) {
-	h := &handler{pool: deps.Pool}
+	h := &handler{pool: deps.Pool, auth: deps.Auth}
 	r.Post("/", h.create)
 	r.Get("/", h.list)
 	r.Get("/vacant-units", h.vacantUnits)
@@ -49,6 +66,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 
 type handler struct {
 	pool *pgxpool.Pool
+	auth *authapi.Auth
 }
 
 type moveResp struct {
@@ -146,6 +164,19 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		}
 		if !start.After(leaseStart) {
 			return errValidation("requested_start harus setelah tanggal mulai sewa saat ini")
+		}
+		if start.Before(todayWIB()) {
+			return errValidation("requested_start tidak boleh di masa lalu")
+		}
+		var openExists bool
+		if err := tx.QueryRow(r.Context(), `
+			SELECT EXISTS(SELECT 1 FROM dblessing_moves
+			 WHERE tenant_id = $1 AND from_lease_id = $2::uuid AND status = 'requested')`,
+			idn.TenantID(), leaseID).Scan(&openExists); err != nil {
+			return err
+		}
+		if openExists {
+			return errMoveAlreadyOpen
 		}
 		var roomStatus, typeStatus string
 		var typePrice int64
@@ -283,8 +314,25 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 	if idn == nil {
 		return
 	}
+	// Executing a move signs a new lease at a new rent and moves
+	// the deposit balance: same step-up discipline as lease
+	// creation (recent password/MFA session + code when enrolled).
+	var approveReq struct {
+		MFACode *string `json:"mfa_code"`
+	}
+	if r.ContentLength > 0 && !dblshared.DecodeStrict(w, r, &approveReq) {
+		return
+	}
+	code := ""
+	if approveReq.MFACode != nil {
+		code = *approveReq.MFACode
+	}
+	if !dblshared.RequireStepUp(h.auth, w, r, idn, code) {
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var out moveResp
+	var notifyUID, notifyTitle, notifyTag string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		before, err := scanMove(tx.QueryRow(r.Context(),
 			"SELECT "+moveCols+" "+moveJoin+" WHERE m.id = $1::uuid AND m.tenant_id = $2 FOR UPDATE OF m",
@@ -313,6 +361,9 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 		}
 		if !reqStart.After(fromStart) {
 			return errValidation("tanggal pindah harus setelah sewa saat ini dimulai")
+		}
+		if reqStart.Before(todayWIB()) {
+			return errValidation("tanggal mulai pindah sudah lewat — minta penghuni mengajukan tanggal baru")
 		}
 		var toStatus, typeStatus string
 		var typePrice int64
@@ -414,11 +465,27 @@ func (h *handler) approve(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = after
+		notifyUID = before.UserID
+		notifyTitle = "Permintaan pindah disetujui"
+		notifyTag = "move:" + id + ":executed"
+		if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), notifyUID, "move",
+			notifyTitle,
+			fmt.Sprintf("Pindah ke %s mulai %s sudah disetujui. Sewa baru aktif pada tanggal tersebut.", after.ToLabel, after.RequestedStart),
+			"/penghuni/kamar", notifyTag); err != nil {
+			return err
+		}
 		return dblshared.WriteAudit(r, tx, idn, "move.execute", "move", id, before, after)
 	})
 	if err != nil {
 		writeMoveErr(w, err)
 		return
+	}
+	if notifyUID != "" {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{{
+			UserID: notifyUID, Title: notifyTitle,
+			Body: "Permintaan pindah Anda telah diproses. Buka portal untuk detail.",
+			URL:  "/penghuni/kamar", Tag: notifyTag,
+		}})
 	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
@@ -442,10 +509,13 @@ func (h *handler) reject(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusBadRequest, "reason required (max 1000 chars)")
 		return
 	}
-	out, err := h.decideMove(r, idn.TenantID(), id, idn, "rejected", reason)
+	out, job, err := h.decideMove(r, idn.TenantID(), id, idn, "rejected", reason)
 	if err != nil {
 		writeMoveErr(w, err)
 		return
+	}
+	if job != nil {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{*job})
 	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
@@ -457,6 +527,7 @@ func (h *handler) cancel(w http.ResponseWriter, r *http.Request) {
 	}
 	id := chi.URLParam(r, "id")
 	var out moveResp
+	var notifyUID, notifyTag string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		before, err := scanMove(tx.QueryRow(r.Context(),
 			"SELECT "+moveCols+" "+moveJoin+" WHERE m.id = $1::uuid AND m.tenant_id = $2 FOR UPDATE OF m",
@@ -483,18 +554,36 @@ func (h *handler) cancel(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = after
+		if isStaff && idn.UserID != before.UserID {
+			notifyUID = before.UserID
+			notifyTag = "move:" + id + ":cancelled"
+			if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), notifyUID, "move",
+				"Permintaan pindah dibatalkan",
+				fmt.Sprintf("Permintaan pindah ke %s dibatalkan oleh pengelola.", after.ToLabel),
+				"/penghuni/kamar", notifyTag); err != nil {
+				return err
+			}
+		}
 		return dblshared.WriteAudit(r, tx, idn, "move.cancel", "move", id, before, after)
 	})
 	if err != nil {
 		writeMoveErr(w, err)
 		return
 	}
+	if notifyUID != "" {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{{
+			UserID: notifyUID, Title: "Permintaan pindah dibatalkan",
+			Body: "Permintaan pindah Anda telah diproses. Buka portal untuk detail.",
+			URL:  "/penghuni/kamar", Tag: notifyTag,
+		}})
+	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
 
 // decideMove applies a staff decision (reject) under the move row lock.
-func (h *handler) decideMove(r *http.Request, tenantID, id string, idn *clientctx.Identity, status, reason string) (moveResp, error) {
+func (h *handler) decideMove(r *http.Request, tenantID, id string, idn *clientctx.Identity, status, reason string) (moveResp, *dblshared.PushJob, error) {
 	var out moveResp
+	var job *dblshared.PushJob
 	err := records.WithTenantTx(r.Context(), h.pool, tenantID, func(tx pgx.Tx) error {
 		before, err := scanMove(tx.QueryRow(r.Context(),
 			"SELECT "+moveCols+" "+moveJoin+" WHERE m.id = $1::uuid AND m.tenant_id = $2 FOR UPDATE OF m",
@@ -519,15 +608,29 @@ func (h *handler) decideMove(r *http.Request, tenantID, id string, idn *clientct
 			return err
 		}
 		out = after
+		title := "Permintaan pindah ditolak"
+		tag := "move:" + id + ":rejected"
+		if err := dblshared.InsertNotification(r.Context(), tx, tenantID, before.UserID, "move",
+			title,
+			fmt.Sprintf("Permintaan pindah ke %s ditolak. Alasan: %s", after.ToLabel, reason),
+			"/penghuni/kamar", tag); err != nil {
+			return err
+		}
+		job = &dblshared.PushJob{
+			UserID: before.UserID, Title: title,
+			Body: "Permintaan pindah Anda telah diproses. Buka portal untuk detail.",
+			URL:  "/penghuni/kamar", Tag: tag,
+		}
 		return dblshared.WriteAudit(r, tx, idn, "move.reject", "move", id, before, after)
 	})
-	return out, err
+	return out, job, err
 }
 
 var (
 	errNoActiveLease    = errors.New("no active lease")
 	errRoomNotVacant    = errors.New("room not vacant")
 	errMoveNotRequested = errors.New("move is not in requested status")
+	errMoveAlreadyOpen  = errors.New("move already open for lease")
 )
 
 type validationError struct{ msg string }
@@ -554,6 +657,8 @@ func writeMoveErr(w http.ResponseWriter, err error) {
 		records.WriteJSONError(w, http.StatusConflict, "kamar tujuan tidak kosong")
 	case errors.Is(err, errMoveNotRequested):
 		records.WriteJSONError(w, http.StatusConflict, "permintaan pindah sudah diproses")
+	case errors.Is(err, errMoveAlreadyOpen):
+		records.WriteJSONError(w, http.StatusConflict, "masih ada permintaan pindah yang terbuka untuk sewa ini")
 	case errors.Is(err, pgx.ErrNoRows):
 		records.WriteJSONError(w, http.StatusNotFound, "not found")
 	default:
@@ -581,29 +686,56 @@ func (h *handler) vacantUnits(w http.ResponseWriter, r *http.Request) {
 		BasePriceIDR int64  `json:"base_price_idr"`
 		Floor        int    `json:"floor"`
 	}
+	limit, err := records.ParseLimit(r)
+	if err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		return
+	}
+	offset := 0
+	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
+		offset, err = strconv.Atoi(s)
+		if err != nil || offset < 0 || offset > 1_000_000 {
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+	}
+	where := `r.tenant_id = $1 AND r.status = 'vacant' AND r.deleted_at IS NULL
+	   AND rt.status = 'active' AND rt.deleted_at IS NULL`
 	items := []vacantUnit{}
-	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), `
-		SELECT r.id::text, ('Lt.' || r.floor::text || ' · ' || r.room_number),
-		       rt.name, rt.base_price_idr, r.floor
-		  FROM dblessing_rooms r
-		  JOIN dblessing_room_types rt ON rt.id = r.room_type_id AND rt.tenant_id = r.tenant_id
-		 WHERE r.tenant_id = $1 AND r.status = 'vacant' AND r.deleted_at IS NULL
-		   AND rt.status = 'active' AND rt.deleted_at IS NULL
-		 ORDER BY r.floor, r.room_number`,
-		[]any{idn.TenantID()},
-		func(rows pgx.Rows) error {
-			for rows.Next() {
-				var u vacantUnit
-				if err := rows.Scan(&u.ID, &u.RoomLabel, &u.TypeName, &u.BasePriceIDR, &u.Floor); err != nil {
-					return err
-				}
-				items = append(items, u)
+	var total int
+	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		if err := tx.QueryRow(r.Context(), `
+			SELECT COUNT(*) FROM dblessing_rooms r
+			  JOIN dblessing_room_types rt ON rt.id = r.room_type_id AND rt.tenant_id = r.tenant_id
+			 WHERE `+where, idn.TenantID()).Scan(&total); err != nil {
+			return err
+		}
+		rows, err := tx.Query(r.Context(), `
+			SELECT r.id::text, ('Lt.' || r.floor::text || ' · ' || r.room_number),
+			       rt.name, rt.base_price_idr, r.floor
+			  FROM dblessing_rooms r
+			  JOIN dblessing_room_types rt ON rt.id = r.room_type_id AND rt.tenant_id = r.tenant_id
+			 WHERE `+where+`
+			 ORDER BY r.floor, r.room_number, r.id LIMIT $2 OFFSET $3`,
+			idn.TenantID(), limit, offset)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var u vacantUnit
+			if err := rows.Scan(&u.ID, &u.RoomLabel, &u.TypeName, &u.BasePriceIDR, &u.Floor); err != nil {
+				return err
 			}
-			return rows.Err()
-		})
+			items = append(items, u)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	records.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	records.WriteJSON(w, http.StatusOK, map[string]any{
+		"items": items, "total": total, "limit": limit, "offset": offset,
+	})
 }

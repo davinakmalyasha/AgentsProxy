@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -84,6 +85,7 @@ type ProofStorage interface {
 	Configured() bool
 	Put(ctx context.Context, path, contentType string, data []byte) error
 	Get(ctx context.Context, path string) ([]byte, string, error)
+	Delete(ctx context.Context, path string) error
 }
 
 var errProofNotFound = errors.New("proof not found")
@@ -97,6 +99,9 @@ func (unconfiguredStorage) Put(context.Context, string, string, []byte) error {
 }
 func (unconfiguredStorage) Get(context.Context, string) ([]byte, string, error) {
 	return nil, "", errStorageUnavailable
+}
+func (unconfiguredStorage) Delete(context.Context, string) error {
+	return errStorageUnavailable
 }
 
 type supabaseStorage struct {
@@ -128,6 +133,27 @@ func (s *supabaseStorage) Put(ctx context.Context, path, contentType string, dat
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("storage put status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (s *supabaseStorage) Delete(ctx context.Context, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.url(path), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("apikey", s.key)
+	req.Header.Set("Authorization", "Bearer "+s.key)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil // already gone: cleanup is idempotent
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("storage delete status %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -331,9 +357,14 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 		out.SizeBytes = int64(len(data))
 		out.OriginalFilename = filename
 		out.CreatedAt = createdAt.UTC().Format(time.RFC3339)
-		return nil
+		return dblshared.WriteAudit(r, tx, idn, "payment.proof_upload", "document", out.ID, nil, out)
 	})
 	if err != nil {
+		// The storage object was already written: remove it so a
+		// failed insert never orphans bytes in the private bucket.
+		if derr := store.Delete(r.Context(), storagePath); derr != nil {
+			slog.Warn("proof orphan cleanup failed", "tenant", idn.TenantID(), "path", storagePath, "err", derr)
+		}
 		if msg := validationMsg(err); msg != "" {
 			records.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
@@ -380,7 +411,12 @@ func (h *handler) downloadProof(w http.ResponseWriter, r *http.Request) {
 			return rows.Scan(&path, &contentType, &filename, &ownerID)
 		})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		if errors.Is(err, pgx.ErrNoRows) {
+			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		slog.Error("proof lookup failed", "tenant", idn.TenantID(), "err", err)
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	if idn.Role == dblauth.RolePenyewa && (ownerID == nil || *ownerID != idn.UserID) {
@@ -426,13 +462,14 @@ type paymentResp struct {
 	ConfirmedBy     string  `json:"confirmed_by"`
 	ConfirmedAt     *string `json:"confirmed_at"`
 	DeclinedReason  string  `json:"declined_reason"`
+	VoidReason      string  `json:"void_reason"`
 	CreatedAt       string  `json:"created_at"`
 }
 
 const paymentCols = `p.id::text, p.invoice_id::text, i.room_label, i.period_start::text,
 	COALESCE(p.payer_user_id::text, '') , COALESCE(pu.email,''),
 	p.amount_idr, p.method, p.status, p.proof_document_id::text, p.reference, p.note,
-	p.recorded_by, p.confirmed_by, p.confirmed_at, p.declined_reason, p.created_at`
+	p.recorded_by, p.confirmed_by, p.confirmed_at, p.declined_reason, p.created_at, p.void_reason`
 
 const paymentJoin = `FROM dblessing_payments p
 	JOIN dblessing_invoices i ON i.id = p.invoice_id AND i.tenant_id = p.tenant_id
@@ -446,7 +483,7 @@ func scanPayment(row interface{ Scan(dest ...any) error }) (paymentResp, error) 
 	err := row.Scan(&p.ID, &p.InvoiceID, &p.RoomLabel, &p.PeriodStart, &payerID,
 		&p.PayerEmail, &p.AmountIDR, &p.Method, &p.Status, &p.ProofDocumentID,
 		&p.Reference, &p.Note, &p.RecordedBy, &p.ConfirmedBy, &confirmedAt,
-		&p.DeclinedReason, &createdAt)
+		&p.DeclinedReason, &createdAt, &p.VoidReason)
 	if err != nil {
 		return p, err
 	}
@@ -489,7 +526,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	args := []any{idn.TenantID()}
 	idx := 2
 	if idn.Role == dblauth.RolePenyewa {
-		where += " AND p.payer_user_id = $" + strconv.Itoa(idx) + "::uuid"
+		// Own claims (payer = self) AND staff-recorded payments on
+		// own invoices (payer = nil): cash handed over the desk must
+		// show in the tenant history. The i join is already in
+		// paymentJoin, tenant-scoped by its ON clause.
+		where += " AND (p.payer_user_id = $" + strconv.Itoa(idx) + "::uuid OR i.user_id = $" + strconv.Itoa(idx) + "::uuid)"
 		args = append(args, idn.UserID)
 		idx++
 	}
@@ -573,6 +614,9 @@ func validateRecordReq(req *recordReq) string {
 	}
 	if req.AmountIDR <= 0 {
 		return "amount_idr must be > 0"
+	}
+	if req.AmountIDR > 999_999_999_999_999 {
+		return "amount_idr terlalu besar"
 	}
 	m := strings.TrimSpace(req.Method)
 	if m == "" {

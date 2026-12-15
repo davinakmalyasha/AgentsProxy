@@ -13,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -200,4 +201,17 @@ func marshalOrEmpty(v any) ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	return json.Marshal(v)
+}
+
+// ValidImageURL reports whether s is usable as a stored image URL:
+// site-relative (single leading slash) or absolute https. Anything
+// else (http, protocol-relative, javascript:) is rejected before it
+// can reach a public projection or an <img src>. Empty string is
+// the caller's "no image" case and returns false here.
+func ValidImageURL(s string) bool {
+	if strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//") {
+		return true
+	}
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme == "https" && u.Host != ""
 }

@@ -42,7 +42,9 @@ func TestMutatingToolRunsWithoutApprovalGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := &directToolContext{StrictContextMock: agent.NewStrictContextMock(context.Background())}
+	// Direct-runner caller: seed recency explicitly (the unset
+	// default is now fail-closed false; staff chat sets it per turn).
+	ctx := &directToolContext{StrictContextMock: agent.NewStrictContextMock(agentstools.WithRecentSession(context.Background(), true))}
 	out, err := adapted.(runnableTool).Run(ctx, map[string]any{"q": "hello", "note": "user asked for this"})
 	if err != nil {
 		t.Fatal(err)

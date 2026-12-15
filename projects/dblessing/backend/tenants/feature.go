@@ -390,6 +390,12 @@ func (h *handler) getLease(w http.ResponseWriter, r *http.Request) {
 	if idn == nil {
 		return
 	}
+	// Role gate before any DB read: a 403 must not depend on
+	// whether the lease exists in this tenant (existence oracle).
+	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != "penyewa" {
+		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		return
+	}
 	id := chi.URLParam(r, "id")
 	var out leaseResp
 	err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
@@ -422,10 +428,6 @@ func (h *handler) getLease(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
-	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != "penyewa" {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
-		return
-	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
 
@@ -454,6 +456,22 @@ func (h *handler) patchLease(w http.ResponseWriter, r *http.Request) {
 	if req.DepositRefundIDR != nil && *req.DepositRefundIDR < 0 {
 		records.WriteJSONError(w, http.StatusBadRequest, "deposit_refund_idr must be >= 0")
 		return
+	}
+	// A deposit refund is money OUT the door: it may only ride a
+	// closing patch (status ended/terminated) - anywhere else it
+	// would be silently dropped by the TX below - and only an
+	// owner may execute it (pegawai tier is for recording, like
+	// payment void / invoice generate).
+	if req.DepositRefundIDR != nil && *req.DepositRefundIDR > 0 {
+		closingNow := req.Status != nil && (*req.Status == "ended" || *req.Status == "terminated")
+		if !closingNow {
+			records.WriteJSONError(w, http.StatusBadRequest, "deposit_refund_idr hanya boleh saat menutup sewa (status ended/terminated)")
+			return
+		}
+		if idn.Role != clientctx.RoleOwner {
+			records.WriteJSONError(w, http.StatusForbidden, "pengembalian deposit hanya owner")
+			return
+		}
 	}
 	if req.EndDate != nil && strings.TrimSpace(*req.EndDate) != "" {
 		if _, err := time.Parse("2006-01-02", strings.TrimSpace(*req.EndDate)); err != nil {
@@ -492,11 +510,11 @@ func (h *handler) patchLease(w http.ResponseWriter, r *http.Request) {
 		}
 		closing := req.Status != nil && (*req.Status == "ended" || *req.Status == "terminated")
 		if closing && before.Status != "active" {
-			return errValidation("sewa sudah ditutup")
+			return errConflict("sewa sudah ditutup")
 		}
 		if req.Status != nil {
 			if *req.Status == "active" && before.Status != "active" {
-				return errValidation("sewa yang sudah ditutup tidak bisa diaktifkan lagi")
+				return errConflict("sewa yang sudah ditutup tidak bisa diaktifkan lagi")
 			}
 			add("status", *req.Status)
 		}
@@ -573,6 +591,10 @@ func (h *handler) patchLease(w http.ResponseWriter, r *http.Request) {
 		return dblshared.WriteAudit(r, tx, idn, "lease.update", "lease", id, before, after)
 	})
 	if err != nil {
+		if msg := conflictMsg(err); msg != "" {
+			records.WriteJSONError(w, http.StatusConflict, msg)
+			return
+		}
 		if msg := validationMsg(err); msg != "" {
 			records.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
@@ -632,7 +654,7 @@ func (h *handler) directory(w http.ResponseWriter, r *http.Request) {
 		FROM dblessing_users u
 		LEFT JOIN dblessing_leases l ON l.user_id = u.id AND l.tenant_id = u.tenant_id AND l.status = 'active'
 		LEFT JOIN dblessing_rooms r ON r.id = l.room_id AND r.tenant_id = l.tenant_id
-		WHERE ` + where + ` ORDER BY u.full_name, u.email LIMIT $` + strconv.Itoa(idx) + ` OFFSET $` + strconv.Itoa(idx+1)
+		WHERE ` + where + ` ORDER BY u.full_name, u.email, u.id LIMIT $` + strconv.Itoa(idx) + ` OFFSET $` + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 
 	items := []directoryItem{}
@@ -883,6 +905,20 @@ func validationMsg(err error) string {
 	var ve *validationError
 	if errors.As(err, &ve) {
 		return ve.msg
+	}
+	return ""
+}
+
+// conflictError marks state conflicts (already closed) mapped to
+// 409 rather than 400.
+type conflictError struct{ msg string }
+
+func (e *conflictError) Error() string { return e.msg }
+func errConflict(msg string) error     { return &conflictError{msg: msg} }
+func conflictMsg(err error) string {
+	var ce *conflictError
+	if errors.As(err, &ce) {
+		return ce.msg
 	}
 	return ""
 }

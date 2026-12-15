@@ -10,8 +10,8 @@ func TestActorAndRecencyContext(t *testing.T) {
 	if _, _, ok := ActorFromContext(ctx); ok {
 		t.Fatal("unset actor reported present")
 	}
-	if !RecentSessionFromContext(ctx) {
-		t.Fatal("unset recency must default true (non-chat callers)")
+	if RecentSessionFromContext(ctx) {
+		t.Fatal("unset recency must default FALSE (fail-closed: no session boundary = read-only tools)")
 	}
 	if ConfirmationRequiredFromContext(ctx) {
 		t.Fatal("unset confirmation must default false (opt-in per chat turn)")

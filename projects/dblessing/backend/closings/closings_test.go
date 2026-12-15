@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/testutil"
 )
@@ -62,13 +61,7 @@ func seedCashPayments(t *testing.T, h *harness, schema, tenant string, amountsCa
 	}
 }
 
-func todayWIBDate() string {
-	loc, err := time.LoadLocation("Asia/Jakarta")
-	if err != nil {
-		loc = time.FixedZone("WIB", 7*3600)
-	}
-	return time.Now().In(loc).Format("2006-01-02")
-}
+// todayWIBDate lives in feature.go (shared with the future-date guards).
 
 func TestClosings_CreateComputesExpectedAndDifference(t *testing.T) {
 	h := setup(t)
@@ -106,5 +99,27 @@ func TestClosings_CreateComputesExpectedAndDifference(t *testing.T) {
 	code, m, _ = doReq(t, h.router, "GET", "/closings/", reqOpts{session: h.tokStaffA})
 	if code != http.StatusOK || m["total"] != float64(1) {
 		t.Fatalf("list code=%d total=%v", code, m["total"])
+	}
+}
+
+func TestClosings_ExpectedEndpointAndFutureGuard(t *testing.T) {
+	h := setup(t)
+	seedCashPayments(t, h, h.schemaA, tenantA, []int64{300000, 250000})
+	today := todayWIBDate()
+
+	code, m, raw := doReq(t, h.router, "GET", "/closings/expected?date="+today, reqOpts{session: h.tokStaffA})
+	if code != http.StatusOK || m["expected_cash_idr"] != float64(550000) {
+		t.Fatalf("expected endpoint code=%d body=%s", code, raw)
+	}
+
+	code, _, _ = doReq(t, h.router, "GET", "/closings/expected?date=2999-01-01", reqOpts{session: h.tokStaffA})
+	if code != http.StatusBadRequest {
+		t.Fatalf("future expected code=%d want 400", code)
+	}
+
+	code, _, _ = doReq(t, h.router, "POST", "/closings/", reqOpts{session: h.tokStaffA,
+		body: `{"closing_date":"2999-01-01","counted_cash_idr":0}`})
+	if code != http.StatusBadRequest {
+		t.Fatalf("future closing code=%d want 400", code)
 	}
 }

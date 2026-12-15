@@ -65,6 +65,27 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 				return derr
 			}
 		}
+		if proofID != nil {
+			// Same document discipline as claims: the proof must be
+			// a payment_proof owned by the invoice tenant or by the
+			// recording staff member (uploads against an invoice set
+			// owner = invoice user; desk uploads set owner = staff).
+			var docKind string
+			var docOwner *string
+			err := tx.QueryRow(r.Context(), `
+				SELECT kind, owner_user_id::text FROM dblessing_documents
+				 WHERE id = $1::uuid AND tenant_id = $2 AND deleted_at IS NULL`,
+				*proofID, idn.TenantID()).Scan(&docKind, &docOwner)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errProofNotOwned
+			}
+			if err != nil {
+				return err
+			}
+			if docKind != "payment_proof" || docOwner == nil || (*docOwner != invUser && *docOwner != idn.UserID) {
+				return errProofNotOwned
+			}
+		}
 		if req.AmountIDR > total-paid {
 			return errExceedsRemaining
 		}
@@ -411,12 +432,16 @@ func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
 		if before.Status != "confirmed" {
 			return errPaymentNotConfirmed
 		}
+		// Money math uses the LOCKED payment row (amounts are
+		// immutable today, but mirror approve's discipline so the
+		// invariant does not depend on that accident).
+		amount = before.AmountIDR
 		if paid < amount {
 			return errInconsistentPaid
 		}
 		if _, err := tx.Exec(r.Context(), `
-			UPDATE dblessing_payments SET status = 'voided', updated_at = now()
-			 WHERE id = $1::uuid AND tenant_id = $2`, id, idn.TenantID()); err != nil {
+			UPDATE dblessing_payments SET status = 'voided', void_reason = $3, updated_at = now()
+			 WHERE id = $1::uuid AND tenant_id = $2`, id, idn.TenantID(), reason); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(r.Context(), `

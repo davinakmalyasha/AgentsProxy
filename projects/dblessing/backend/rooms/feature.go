@@ -163,7 +163,7 @@ func (h *handler) listTypes(w http.ResponseWriter, r *http.Request) {
 	}
 	countArgs := append([]any{}, args...)
 	listSQL := "SELECT " + typeCols + " FROM dblessing_room_types WHERE " + where +
-		" ORDER BY sort_order, name LIMIT $" + strconv.Itoa(idx) + " OFFSET $" + strconv.Itoa(idx+1)
+		" ORDER BY sort_order, name, id LIMIT $" + strconv.Itoa(idx) + " OFFSET $" + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 
 	items := []roomTypeResp{}
@@ -243,6 +243,14 @@ func (h *handler) createType(w http.ResponseWriter, r *http.Request) {
 	}
 	if msg := validateTypeFields(req.Name, req.BasePriceIDR, req.Capacity, req.Status); msg != "" {
 		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
+	if req.SizeM2 != nil && *req.SizeM2 < 0 {
+		records.WriteJSONError(w, http.StatusBadRequest, "size_m2 must be >= 0")
+		return
+	}
+	if strings.TrimSpace(req.PhotoURL) != "" && !dblshared.ValidImageURL(strings.TrimSpace(req.PhotoURL)) {
+		records.WriteJSONError(w, http.StatusBadRequest, "photo_url invalid")
 		return
 	}
 	code := ""
@@ -372,8 +380,6 @@ func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
 	if !dblshared.RequireStepUp(h.auth, w, r, idn, code) {
 		return
 	}
-	priceChangedField := req.BasePriceIDR != nil
-	_ = priceChangedField
 	// Default effective date is the DB's CURRENT_DATE (same source as
 	// createType's history row) — mixing Go UTC here made same-day
 	// patches land on different rows depending on server timezone.
@@ -425,9 +431,15 @@ func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
 			add("capacity", *req.Capacity)
 		}
 		if req.SizeM2 != nil {
+			if *req.SizeM2 < 0 {
+				return errValidation("size_m2 must be >= 0")
+			}
 			add("size_m2", *req.SizeM2)
 		}
 		if req.PhotoURL != nil {
+			if strings.TrimSpace(*req.PhotoURL) != "" && !dblshared.ValidImageURL(strings.TrimSpace(*req.PhotoURL)) {
+				return errValidation("photo_url invalid")
+			}
 			add("photo_url", strings.TrimSpace(*req.PhotoURL))
 		}
 		if req.Amenities != nil {
@@ -712,6 +724,10 @@ func (h *handler) createUnit(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusBadRequest, "room_number required")
 		return
 	}
+	if strings.TrimSpace(req.PhotoURL) != "" && !dblshared.ValidImageURL(strings.TrimSpace(req.PhotoURL)) {
+		records.WriteJSONError(w, http.StatusBadRequest, "photo_url invalid")
+		return
+	}
 	var out roomUnitResp
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		var exists bool
@@ -826,7 +842,7 @@ func (h *handler) patchUnit(w http.ResponseWriter, r *http.Request) {
 			if !validUnitStatuses[*req.Status] {
 				return errValidation("invalid status")
 			}
-			if *req.Status == "occupied" {
+			if *req.Status == "occupied" && before.Status != "occupied" {
 				return errValidation("status occupied hanya lewat pembuatan sewa")
 			}
 			if *req.Status != before.Status {
@@ -901,6 +917,9 @@ func (h *handler) patchUnit(w http.ResponseWriter, r *http.Request) {
 			add("status", *req.Status)
 		}
 		if req.PhotoURL != nil {
+			if strings.TrimSpace(*req.PhotoURL) != "" && !dblshared.ValidImageURL(strings.TrimSpace(*req.PhotoURL)) {
+				return errValidation("photo_url invalid")
+			}
 			add("photo_url", strings.TrimSpace(*req.PhotoURL))
 		}
 		if req.Notes != nil {

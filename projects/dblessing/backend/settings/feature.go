@@ -238,6 +238,9 @@ func validatePatch(req *patchReq) string {
 			if len(s) > 1000 {
 				return "gallery_urls entries too long"
 			}
+			if strings.TrimSpace(s) != "" && !validImageURL(strings.TrimSpace(s)) {
+				return "gallery_urls entries must be https or site-relative URLs"
+			}
 		}
 	}
 	if len(req.FAQ) > 0 && string(req.FAQ) != "null" {

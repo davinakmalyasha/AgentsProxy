@@ -15,6 +15,11 @@
 -- Run (migrations must already be applied to the target DB):
 --   PGOPTIONS="-c dblessing.demo_seed=1" psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/seed-dblessing-demo.sql
 --
+-- Prerequisites: the public.clients row for tenant 'dblessing' must
+-- already exist (every dblessing table FKs to it). Run with an ADMIN
+-- (superuser) DSN - like cmd/migrate uses. The script sets
+-- app.tenant_id below so RLS FORCE checks also pass on app_runtime.
+--
 -- The PGOPTIONS gate above is deliberate friction: without it the
 -- script refuses to run.
 
@@ -28,6 +33,7 @@ BEGIN
 END $$;
 
 SET search_path = project_dblessing, public;
+SET app.tenant_id = 'dblessing';
 
 -- Settings ------------------------------------------------------------
 INSERT INTO dblessing_settings
@@ -73,7 +79,7 @@ INSERT INTO dblessing_users
   (tenant_id, email, password_hash, password_login_enabled, role, full_name, phone, is_active, must_change_password)
 VALUES
   ('dblessing', 'demo-owner@dblessing.demo',    '$2a$10$Wsdkz8EiF/RaXXWysk0cNe3CGXOny1m2c6eVB1w0ibPqVaC9chVgi', true, 'owner',   'Demo Owner',    '081200000001', true, false),
-  ('dblessing', 'demo-staff@dblessing.demo',    '$2a$10$D4paS.do3PfRamWm6inM0nOxcG5PY1WEmxygWGlJXvE2ffKNhUl5He', true, 'pegawai', 'Demo Pegawai',  '081200000002', true, false),
+  ('dblessing', 'demo-staff@dblessing.demo',    '$2a$10$vMtJZ9PIG1jinfVz/gz57e9mDte8IaoKaYtCls8ZWnsEBpSALEZPu', true, 'pegawai', 'Demo Pegawai',  '081200000002', true, false),
   ('dblessing', 'demo-penyewa1@dblessing.demo', '$2a$10$C4wbQcgJn/t2H3mwWz1vRu7d7a4SDxUR.nhiz9sNP.4sGN996jPTy', true, 'penyewa', 'Demo Penyewa 1', '081200000011', true, false),
   ('dblessing', 'demo-penyewa2@dblessing.demo', '$2a$10$C4wbQcgJn/t2H3mwWz1vRu7d7a4SDxUR.nhiz9sNP.4sGN996jPTy', true, 'penyewa', 'Demo Penyewa 2', '081200000012', true, false),
   ('dblessing', 'demo-penyewa3@dblessing.demo', '$2a$10$C4wbQcgJn/t2H3mwWz1vRu7d7a4SDxUR.nhiz9sNP.4sGN996jPTy', true, 'penyewa', 'Demo Penyewa 3', '081200000013', true, false)

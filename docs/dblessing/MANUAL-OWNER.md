@@ -12,10 +12,16 @@ dan setiap perubahan penting bisa ditelusuri di riwayat (audit).**
   Kata sandi awal yang dibuat owner bersifat sementara — orang tersebut **wajib
   mengganti** saat pertama masuk (sistem memblokir akses lain sampai diganti).
 - Penghuni bisa dibuat **khusus Google** (tanpa kata sandi) bila emailnya sama
-  dengan akun Google-nya; atau dengan kata sandi awal.
-- **Kode MFA** (dari aplikasi authenticator) diminta untuk aksi sensitif:
-  menyimpan profil kos, membuat tagihan, void pembayaran/tagihan, menjalankan
-  pengingat manual, mengubah harga tipe kamar, dan menutup sewa. Kode berlaku
+  dengan akun Google-nya; atau dengan kata sandi awal. Akun yang dibuat owner
+  **dengan kata sandi tidak bisa ditautkan ke Google otomatis** — penghuni
+  seperti itu masuk memakai kata sandi.
+- **Kode MFA** (dari aplikasi authenticator) diverifikasi untuk aksi sensitif
+  **bila MFA akun Anda aktif**: menyimpan profil kos, membuat akun, membuat
+  tagihan, void pembayaran/tagihan, menjalankan pengingat manual,
+  membuat/mengubah/menghapus tipe kamar dan kamar, membuat & menutup sewa
+  (refund deposit khusus owner), menyetujui pindah kamar, dan pengembalian
+  deposit. Yang **selalu** diminta sistem adalah sesi masuk yang masih baru
+  (maksimal ±15 menit) — bila sudah lama, masuk kembali dulu. Kode berlaku
   ±30 detik — bila ditolak, ambil kode BARU lalu coba lagi (jangan pakai kode lama).
 - Lupa kata sandi? Minta owner me-reset dari Pengaturan. Akun yang di-reset
   wajib mengganti kata sandi saat masuk berikutnya.
@@ -69,8 +75,8 @@ apa pun (setelah aktivasi §7):
 
 - Penghuni bisa mematikan pengingat email untuk dirinya sendiri di
   **Profil → Pengingat email**; sakelar kos di Pengaturan adalah sakelar utama.
-- Butuh mengirim sekarang? Di Pembayaran → **Pengingat otomatis → Jalankan
-  pengingat sekarang**. Aman diulang — sistem tidak pernah mengirim dua kali
+- Butuh mengirim sekarang (**khusus owner**)? Di Pembayaran →
+  **Pengingat otomatis → Jalankan pengingat sekarang**. Aman diulang — sistem tidak pernah mengirim dua kali
   untuk tahap/tagihan yang sama (ledger). Email yang belum terkonfigurasi /
   dimatikan tercatat “dilewati”, tidak pura-pura terkirim — daftarnya terlihat
   di panel yang sama.
@@ -146,11 +152,17 @@ itu, yang terkait **tidak pura-pura jalan** (tercatat jujur di ledger):
    yang sama di frontend (perlu deploy ulang frontend setelah diisi).
    Penghuni/pegawai mengaktifkannya dari ikon lonceng. Di iPhone: pasang
    aplikasi ke Layar Utama dulu (Bagikan → Tambahkan ke Layar Utama).
-4. **Masuk dengan Google**: client ID Google Cloud (langkah 5 menit di
+4. **Bukti transfer (upload klaim penghuni)**: bucket penyimpanan privat
+   `dblessing-proofs` dibuat dulu di Supabase, lalu kunci layanannya diisi
+   teknisi. Tanpa ini penghuni tidak bisa mengunggah bukti transfer dan klaim
+   tidak bisa diajukan — pembayaran tunai/QRIS yang dicatat staff tetap jalan.
+5. **Masuk dengan Google**: client ID Google Cloud (langkah 5 menit di
    Google Cloud Console → OAuth client “Web application”, tambahkan origin
    situs). Tanpa ini, tombol Google memang tidak muncul — masuk pakai
-   kata sandi tetap jalan penuh.
-5. **Data demo untuk latihan**: `ops/seed-dblessing-demo.sql`
+   kata sandi tetap jalan penuh. Masuk Google hanya berlaku untuk akun
+   khusus Google (atau yang sudah tertaut) — akun kata sandi dari owner
+   tidak tertaut otomatis.
+6. **Data demo untuk latihan**: `ops/seed-dblessing-demo.sql`
    (akun demo-owner@ / demo-staff@ / demo-penyewa1..3@dblessing.demo —
    kata sandi tercantum di berkasnya). Jangan jalankan di database produksi.
 
@@ -158,14 +170,17 @@ itu, yang terkait **tidak pura-pura jalan** (tercatat jujur di ledger):
 
 - **“Sesi berakhir / kode MFA ditolak”**: ambil kode MFA baru (±30 detik) lalu
   coba lagi; bila tetap, keluar dan masuk kembali.
-- **Penghuni tidak menerima email pengingat**: periksa panel Pengingat di
-  Pembayaran — statusnya tertulis (terkirim / dilewati / gagal). “Dilewati”
-  berarti email belum terkonfigurasi atau penghuni mematikannya di Profilnya.
+- **Penghuni tidak menerima email pengingat**: periksa panel pengiriman
+  pengingat di Pembayaran (tampak untuk owner) — statusnya tertulis
+  (terkirim / dilewati / gagal). “Dilewati” berarti email belum
+  terkonfigurasi, pengingat kos/penghuni dimatikan, atau belum ada saluran
+  bayar/tautan dashboard yang diatur pengelola.
 - **Push tidak masuk**: periksa ikon lonceng sudah aktif di HP tersebut;
   izin notifikasi browser bisa saja diblokir — panel Notifikasi menjelaskan
   cara mengaktifkan. Notifikasi di portal (inbox) selalu menjadi sumber kebenaran.
-- **Angka di Beranda/daftar terasa kurang**: daftar dibatasi 100 pertama +
-  pencarian — gunakan kotak **Cari** (nama/kamar/email) atau filter status.
-  Angka “Menampilkan X dari Y” menunjukkan total sebenarnya.
+- **Angka di Beranda/daftar terasa kurang**: semua daftar sekarang
+  berpaginasi (tombol Sebelumnya/Berikutnya) — gunakan juga kotak **Cari**
+  (nama/kamar/email) atau filter status. Angka “Menampilkan X dari Y”
+  menunjukkan total sebenarnya.
 - **Tidak bisa mengubah sesuatu**: beberapa hal memang khusus owner
   (harga, void, hapus kamar, pengaturan pembayaran) — hubungi owner.

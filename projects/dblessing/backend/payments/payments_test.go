@@ -34,6 +34,13 @@ func (f *fakeStorage) Put(_ context.Context, path, contentType string, data []by
 	f.types[path] = contentType
 	return nil
 }
+func (f *fakeStorage) Delete(_ context.Context, path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.files, path)
+	delete(f.types, path)
+	return nil
+}
 func (f *fakeStorage) Get(_ context.Context, path string) ([]byte, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -229,7 +236,7 @@ func TestPayments_DeclineVoidAndGuards(t *testing.T) {
 	if code != http.StatusOK || pay["status"] != "declined" || pay["declined_reason"] != "bukti tidak terbaca" {
 		t.Fatalf("decline code=%d body=%s", code, raw)
 	}
-	// Void without a reason is refused (reason is persisted in audit).
+	// Void without a reason is refused (reason required, persisted on the row).
 	code, _, _ = doReq(t, h.router, "POST", "/payments/"+payID+"/void", reqOpts{session: h.tokOwnerA})
 	if code != http.StatusBadRequest {
 		t.Fatalf("void-no-reason code=%d want 400", code)
@@ -237,7 +244,7 @@ func TestPayments_DeclineVoidAndGuards(t *testing.T) {
 	// Void the confirmed cash payment (owner) -> paid decrements.
 	code, pay, raw = doReq(t, h.router, "POST", "/payments/"+payID+"/void", reqOpts{session: h.tokOwnerA,
 		body: `{"reason":"salah catat — dibatalkan owner"}`})
-	if code != http.StatusOK || pay["status"] != "voided" {
+	if code != http.StatusOK || pay["status"] != "voided" || pay["void_reason"] != "salah catat — dibatalkan owner" {
 		t.Fatalf("void code=%d body=%s", code, raw)
 	}
 	if got := invoicePaid(t, h, h.schemaA, invoiceID); got != 0 {
@@ -259,13 +266,21 @@ func TestPayments_DeclineVoidAndGuards(t *testing.T) {
 		t.Fatalf("penyewa list code=%d", code)
 	}
 	items, _ := m["items"].([]any)
+	// The penyewa sees own claims AND staff-recorded payments on
+	// their own invoices (cash at the desk must be visible in the
+	// tenant history), but never payments on anyone else's invoice.
+	foundStaff := false
 	for _, it := range items {
 		row, _ := it.(map[string]any)
-		if row["payer_user_id"] == nil || row["payer_user_id"] == "" {
-			// Staff-recorded cash payment (voided) has no payer; it
-			// must NOT appear in the penyewa list at all.
-			t.Fatalf("penyewa list leaked staff payment: %v", row)
+		if row["invoice_id"] != invoiceID {
+			t.Fatalf("penyewa list leaked foreign-invoice payment: %v", row)
 		}
+		if row["id"] == payID {
+			foundStaff = true
+		}
+	}
+	if !foundStaff {
+		t.Fatalf("penyewa list missing staff-recorded own-invoice payment %s (items=%v)", payID, items)
 	}
 	_ = strings.Contains
 }
