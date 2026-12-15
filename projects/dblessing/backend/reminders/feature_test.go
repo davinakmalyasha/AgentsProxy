@@ -105,6 +105,7 @@ func setup(t *testing.T) *harness {
 	Register()
 	fr := features.BuildProjectRouterForTest("dblessing", features.BuilderDeps{
 		Pool: pool, Cache: cli, Auth: testutil.NewAuth(adminPool, tenantA, tenantB), Mailer: fakeMailerInstance,
+		FrontendURL: "https://contoh.test",
 	}, "property")
 	return &harness{router: fr, pool: pool, admin: adminPool, schemaA: schemaA, schemaB: schemaB, tokOwnerA: tokOwnerA, tokStaffA: tokStaffA, tokTenantA: tokTenantA, tokOwnerB: tokOwnerB}
 }

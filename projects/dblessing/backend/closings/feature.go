@@ -7,6 +7,7 @@
 package closings
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -26,6 +27,34 @@ import (
 
 const featureName = "closings"
 
+var wib *time.Location
+
+func init() {
+	loc, err := time.LoadLocation("Asia/Jakarta")
+	if err != nil {
+		loc = time.FixedZone("WIB", 7*3600)
+	}
+	wib = loc
+}
+
+func todayWIBDate() string {
+	return time.Now().In(wib).Format("2006-01-02")
+}
+
+// expectedCash sums confirmed cash payments for one WIB day. The
+// stored expected on a closing is the snapshot at submission time;
+// a correction (patch) recomputes it, and GET /expected previews
+// the live figure before staff count the drawer.
+func expectedCash(ctx context.Context, tx pgx.Tx, tenantID, date string) (int64, error) {
+	var expected int64
+	err := tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
+		 WHERE tenant_id = $1 AND status = 'confirmed' AND method = 'cash'
+		   AND (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date = $2::date`,
+		tenantID, date).Scan(&expected)
+	return expected, err
+}
+
 func init() { Register() }
 
 // Register registers the closings feature.
@@ -41,6 +70,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 	h := &handler{pool: deps.Pool}
 	r.Post("/", h.create)
 	r.Get("/", h.list)
+	r.Get("/expected", h.expected)
 	r.Patch("/{id}", records.WithValidID(h.patch))
 }
 
@@ -96,18 +126,18 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusBadRequest, "closing_date must be YYYY-MM-DD")
 		return
 	}
+	if date > todayWIBDate() {
+		records.WriteJSONError(w, http.StatusBadRequest, "closing_date tidak boleh di masa depan")
+		return
+	}
 	if req.CountedCashIDR < 0 || len(req.Note) > 2000 {
 		records.WriteJSONError(w, http.StatusBadRequest, "counted_cash_idr/note invalid")
 		return
 	}
 	var out closingResp
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
-		var expected int64
-		if err := tx.QueryRow(r.Context(), `
-			SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
-			 WHERE tenant_id = $1 AND status = 'confirmed' AND method = 'cash'
-			   AND (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date = $2::date`,
-			idn.TenantID(), date).Scan(&expected); err != nil {
+		expected, err := expectedCash(r.Context(), tx, idn.TenantID(), date)
+		if err != nil {
 			return err
 		}
 		c, err := scanClosing(tx.QueryRow(r.Context(), `
@@ -245,12 +275,8 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		if before.SubmittedBy != idn.UserID && idn.Role != clientctx.RoleOwner {
 			return errNotSubmitter
 		}
-		var expected int64
-		if err := tx.QueryRow(r.Context(), `
-			SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
-			 WHERE tenant_id = $1 AND status = 'confirmed' AND method = 'cash'
-			   AND (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date = $2::date`,
-			idn.TenantID(), before.ClosingDate).Scan(&expected); err != nil {
+		expected, err := expectedCash(r.Context(), tx, idn.TenantID(), before.ClosingDate)
+		if err != nil {
 			return err
 		}
 		counted := before.CountedCashIDR
@@ -300,3 +326,35 @@ var (
 	errNoFields     = errors.New("closings: no fields to update")
 	errNotSubmitter = errors.New("not the submitter")
 )
+
+// expected previews the server-side expected-cash figure for a WIB
+// day (staff). The penutupan form shows expected vs counted vs
+// difference in its confirm dialog before anything is saved.
+func (h *handler) expected(w http.ResponseWriter, r *http.Request) {
+	idn := dblshared.RequireStaffSession(w, r)
+	if idn == nil {
+		return
+	}
+	date := strings.TrimSpace(r.URL.Query().Get("date"))
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		records.WriteJSONError(w, http.StatusBadRequest, "closing_date must be YYYY-MM-DD")
+		return
+	}
+	if date > todayWIBDate() {
+		records.WriteJSONError(w, http.StatusBadRequest, "closing_date tidak boleh di masa depan")
+		return
+	}
+	var expected int64
+	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		var err error
+		expected, err = expectedCash(r.Context(), tx, idn.TenantID(), date)
+		return err
+	})
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{
+		"closing_date": date, "expected_cash_idr": expected,
+	})
+}

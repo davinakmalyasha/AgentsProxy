@@ -195,6 +195,7 @@ func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
 		// Reset inside the closure: a deadlock retry re-runs it.
 		generated, skipped = 0, 0
 		generatedIDs = nil
+		leases = nil
 		rows, err := tx.Query(r.Context(), `
 			SELECT l.id::text, l.user_id::text, l.start_date, l.end_date, l.monthly_rent_idr,
 			       ('Lt.' || r.floor::text || ' · ' || r.room_number)
@@ -492,10 +493,10 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 				return errValidation("status hanya bisa diubah ke void")
 			}
 			if before.Status == "void" {
-				return errValidation("invoice sudah void")
+				return errConflict("invoice sudah void")
 			}
 			if before.PaidIDR > 0 {
-				return errValidation("invoice yang sudah dibayar tidak bisa divoid — koreksi lewat void pembayaran")
+				return errConflict("invoice yang sudah dibayar tidak bisa divoid — koreksi lewat void pembayaran")
 			}
 			reason := ""
 			if req.VoidReason != nil {
@@ -512,7 +513,7 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 				return errValidation("due_date must be YYYY-MM-DD")
 			}
 			if before.Status == "void" {
-				return errValidation("invoice void tidak bisa diubah")
+				return errConflict("invoice void tidak bisa diubah")
 			}
 			add("due_date", strings.TrimSpace(*req.DueDate))
 		}
@@ -535,6 +536,10 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		return dblshared.WriteAudit(r, tx, idn, "invoice.update", "invoice", id, before, after)
 	})
 	if err != nil {
+		if msg := conflictMsg(err); msg != "" {
+			records.WriteJSONError(w, http.StatusConflict, msg)
+			return
+		}
 		if msg := validationMsg(err); msg != "" {
 			records.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
@@ -562,6 +567,21 @@ func validationMsg(err error) string {
 	var ve *validationError
 	if errors.As(err, &ve) {
 		return ve.msg
+	}
+	return ""
+}
+
+// conflictError marks state conflicts (already-void, already-paid)
+// mapped to 409 rather than 400: the request was well-formed, the
+// resource state refuses it.
+type conflictError struct{ msg string }
+
+func (e *conflictError) Error() string { return e.msg }
+func errConflict(msg string) error     { return &conflictError{msg: msg} }
+func conflictMsg(err error) string {
+	var ce *conflictError
+	if errors.As(err, &ce) {
+		return ce.msg
 	}
 	return ""
 }

@@ -142,12 +142,47 @@ func TestInvoices_VoidRules(t *testing.T) {
 	}
 	code, _, _ = doReq(t, h.router, "PATCH", "/invoices/"+newID, reqOpts{session: h.tokOwnerA,
 		body: `{"status":"void","void_reason":"coba"}`})
-	if code != http.StatusBadRequest {
-		t.Fatalf("void paid code=%d want 400", code)
+	if code != http.StatusConflict {
+		t.Fatalf("void paid code=%d want 409", code)
 	}
 	// Isolation: B generates nothing (no leases).
 	code, m, _ = generate(t, h, h.tokOwnerB, `{"period_start":"2026-12-01","period_end":"2026-12-31"}`)
 	if code != http.StatusOK || m["generated"] != float64(0) {
 		t.Fatalf("B generate code=%d body=%v want 0", code, m)
+	}
+}
+
+func TestInvoices_PaymentInstructions(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	if _, err := h.admin.Exec(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, qris_image_url, bank_instructions, whatsapp)
+		 VALUES ($1,'https://img.example/qris.png','BCA 123 a.n. Kos','+628120000111')
+		 ON CONFLICT (tenant_id) DO UPDATE SET
+		   qris_image_url=EXCLUDED.qris_image_url,
+		   bank_instructions=EXCLUDED.bank_instructions,
+		   whatsapp=EXCLUDED.whatsapp`,
+		testutil.Table(h.schemaA, "dblessing_settings")), tenantA); err != nil {
+		t.Fatal(err)
+	}
+
+	code, m, raw := doReq(t, h.router, "GET", "/invoices/payment-instructions", reqOpts{session: h.tokTenantA})
+	if code != http.StatusOK || m["qris_image_url"] != "https://img.example/qris.png" ||
+		m["bank_instructions"] != "BCA 123 a.n. Kos" || m["whatsapp"] != "+628120000111" {
+		t.Fatalf("penyewa instructions code=%d body=%s", code, raw)
+	}
+	// Staff tiers are refused: channels are penyewa-facing only.
+	for _, tok := range []string{h.tokStaffA, h.tokOwnerA} {
+		code, _, _ = doReq(t, h.router, "GET", "/invoices/payment-instructions", reqOpts{session: tok})
+		if code != http.StatusForbidden {
+			t.Fatalf("staff instructions code=%d want 403", code)
+		}
+	}
+	// A penyewa in tenant B (no settings row) gets honest empties,
+	// never tenant A's channels.
+	testutil.SeedStaffSession(t, ctx, h.admin, h.schemaB, tenantB, "tenant@b.test", "penyewa", "sess-inv-b-tenant-payinstr")
+	code, m, raw = doReq(t, h.router, "GET", "/invoices/payment-instructions", reqOpts{session: "sess-inv-b-tenant-payinstr"})
+	if code != http.StatusOK || m["qris_image_url"] != "" || m["bank_instructions"] != "" || m["whatsapp"] != "" {
+		t.Fatalf("foreign penyewa instructions code=%d body=%s", code, raw)
 	}
 }

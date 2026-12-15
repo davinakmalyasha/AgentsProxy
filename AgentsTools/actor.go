@@ -36,13 +36,15 @@ func WithRecentSession(ctx context.Context, recent bool) context.Context {
 }
 
 // RecentSessionFromContext reports the recency flag. Unset defaults
-// to true for non-chat callers (tests, internal runners) that never
-// established a session boundary; the staff chat handler always
-// sets it explicitly (fail-closed on lookup error).
+// to FALSE (fail-closed): a caller that never established a session
+// boundary gets read-only tools. The staff chat handler always sets
+// it explicitly (fail-closed on lookup error) and the anon chat
+// path sets it false; direct runner tests that exercise mutating
+// tools seed it true themselves.
 func RecentSessionFromContext(ctx context.Context) bool {
 	v, ok := ctx.Value(recentCtxKey{}).(bool)
 	if !ok {
-		return true
+		return false
 	}
 	return v
 }

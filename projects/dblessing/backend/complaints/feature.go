@@ -9,6 +9,7 @@ package complaints
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -136,6 +137,32 @@ var validStatuses = map[string]bool{
 	"open": true, "assigned": true, "in_progress": true, "resolved": true, "closed": true, "rejected": true,
 }
 
+var statusLabels = map[string]string{
+	"open": "Baru", "assigned": "Ditugaskan", "in_progress": "Diproses",
+	"resolved": "Selesai", "closed": "Ditutup", "rejected": "Ditolak",
+}
+
+// statusTransitions is the staff-driven state machine. Same-status
+// is always allowed (forms resend the current status alongside
+// other fields). Terminal-ish states (resolved/closed/rejected)
+// reopen only to open; a penyewa may additionally close their own
+// resolved ticket (handled by the role gate in patch, not here).
+var statusTransitions = map[string]map[string]bool{
+	"open":        {"assigned": true, "in_progress": true, "resolved": true, "closed": true, "rejected": true},
+	"assigned":    {"open": true, "in_progress": true, "resolved": true, "closed": true, "rejected": true},
+	"in_progress": {"open": true, "assigned": true, "resolved": true, "closed": true, "rejected": true},
+	"resolved":    {"open": true, "closed": true},
+	"closed":      {"open": true},
+	"rejected":    {"open": true},
+}
+
+func snippet140(s string) string {
+	if r := []rune(s); len(r) > 140 {
+		return string(r[:140])
+	}
+	return s
+}
+
 type createReq struct {
 	Type            string `json:"type"`
 	Category        string `json:"category"`
@@ -196,6 +223,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var out ticketResp
+	var notifyStaff []string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		if cameraID != nil {
 			var exists bool
@@ -237,6 +265,37 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = t
+		// Ping every active staff inbox: urgent tickets must not
+		// sit unseen until someone opens the list page.
+		rows, err := tx.Query(r.Context(), `
+			SELECT id::text FROM dblessing_users
+			 WHERE tenant_id = $1 AND role IN ('owner','pegawai') AND is_active ORDER BY id`,
+			idn.TenantID())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var uid string
+			if err := rows.Scan(&uid); err != nil {
+				return err
+			}
+			notifyStaff = append(notifyStaff, uid)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		kindLabel := "Komplain baru"
+		if typ == "maintenance" {
+			kindLabel = "Permintaan perbaikan baru"
+		}
+		for _, uid := range notifyStaff {
+			if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), uid, "ticket",
+				kindLabel+": "+title, snippet140(strings.TrimSpace(req.Body)),
+				"/app/komplain?ticket="+tid, "ticket-created:"+tid); err != nil {
+				return err
+			}
+		}
 		return dblshared.WriteAudit(r, tx, idn, "ticket.create", "ticket", tid, nil, out)
 	})
 	if err != nil {
@@ -246,6 +305,17 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		}
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
+	}
+	if len(notifyStaff) > 0 {
+		jobs := make([]dblshared.PushJob, 0, len(notifyStaff))
+		for _, uid := range notifyStaff {
+			jobs = append(jobs, dblshared.PushJob{
+				UserID: uid, Title: "Tiket baru masuk",
+				Body: "Ada komplain/perbaikan baru. Buka dashboard untuk detail.",
+				URL:  "/app/komplain", Tag: "ticket-created:" + out.ID,
+			})
+		}
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), jobs)
 	}
 	records.WriteJSON(w, http.StatusCreated, out)
 }
@@ -430,6 +500,7 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var out ticketResp
+	var notifyOwnerID, notifyStatus string
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
 		before, err := h.loadTicket(tx, r, idn.TenantID(), id, true)
 		if err != nil {
@@ -453,9 +524,16 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 			if !validStatuses[*req.Status] {
 				return errValidation("invalid status")
 			}
+			if staff && *req.Status != before.Status && !statusTransitions[before.Status][*req.Status] {
+				return errValidation("transisi status tidak diizinkan: " + before.Status + " → " + *req.Status)
+			}
 			add("status", *req.Status)
-			if staff && *req.Status == "resolved" {
-				sets = append(sets, "resolved_at = COALESCE(resolved_at, now())")
+			if staff && *req.Status == "resolved" && before.Status != "resolved" {
+				sets = append(sets, "resolved_at = now()")
+			}
+			if staff && before.Status == "resolved" && *req.Status != "resolved" {
+				// Reopen clears the resolution stamp.
+				sets = append(sets, "resolved_at = NULL")
 			}
 		}
 		if req.Priority != nil {
@@ -509,11 +587,29 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		out = after
+		if staff && req.Status != nil && *req.Status != before.Status {
+			label := statusLabels[*req.Status]
+			if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), before.UserID, "ticket_status",
+				"Status komplain diperbarui: "+label,
+				fmt.Sprintf("%s — status sekarang: %s", before.Title, label),
+				"/penghuni/komplain", "ticket-status:"+id+":"+after.UpdatedAt); err != nil {
+				return err
+			}
+			notifyOwnerID = before.UserID
+			notifyStatus = *req.Status
+		}
 		return dblshared.WriteAudit(r, tx, idn, "ticket.update", "ticket", id, before, after)
 	})
 	if err != nil {
 		writeTicketErr(w, err)
 		return
+	}
+	if notifyOwnerID != "" {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), []dblshared.PushJob{{
+			UserID: notifyOwnerID, Title: "Status komplain diperbarui",
+			Body: "Status komplain Anda berubah. Buka portal untuk detail.",
+			URL:  "/penghuni/komplain", Tag: "ticket-status:" + id + ":" + notifyStatus,
+		}})
 	}
 	records.WriteJSON(w, http.StatusOK, out)
 }
@@ -552,6 +648,9 @@ func (h *handler) reply(w http.ResponseWriter, r *http.Request) {
 		}
 		if !isStaff(idn) && before.UserID != idn.UserID {
 			return pgx.ErrNoRows
+		}
+		if before.Status == "closed" || before.Status == "rejected" {
+			return errValidation("tiket sudah ditutup — balasan tidak bisa ditambahkan")
 		}
 		var replyID string
 		if err := tx.QueryRow(r.Context(), `

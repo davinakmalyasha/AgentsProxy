@@ -58,7 +58,9 @@ func TestAnnouncements_VisibilityRules(t *testing.T) {
 	if code != http.StatusCreated {
 		t.Fatalf("create floor2 code=%d", code)
 	}
-	code, _ = create(`{"title":"Kedaluwarsa","body":"lama","expires_at":"2020-01-01T00:00:00Z"}`)
+	// Already-expired (but otherwise valid: expires after publish)
+	// post: staff still sees it, penyewa does not.
+	code, _ = create(`{"title":"Kedaluwarsa","body":"lama","published_at":"2020-01-01T00:00:00Z","expires_at":"2020-06-01T00:00:00Z"}`)
 	if code != http.StatusCreated {
 		t.Fatalf("create expired code=%d", code)
 	}
@@ -94,5 +96,36 @@ func TestAnnouncements_VisibilityRules(t *testing.T) {
 		body: `{"title":"x","audience":"floor"}`})
 	if code != http.StatusBadRequest {
 		t.Fatalf("floor without number code=%d want 400", code)
+	}
+	// expires_at must be after published_at (was silently invisible).
+	code, _ = create(`{"title":"x","published_at":"2026-01-02T00:00:00Z","expires_at":"2026-01-01T00:00:00Z"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expires before published code=%d want 400", code)
+	}
+	// Staff patch works and is visible; penyewa patch is staff-only.
+	code, m, _ = doReq(t, h.router, "PATCH", "/announcements/"+floor2["id"].(string), reqOpts{
+		session: h.tokStaffA, body: `{"title":"Lt2 revisi"}`})
+	if code != http.StatusOK || m["title"] != "Lt2 revisi" {
+		t.Fatalf("staff patch code=%d body=%v", code, m)
+	}
+	code, _, _ = doReq(t, h.router, "PATCH", "/announcements/"+floor2["id"].(string), reqOpts{
+		session: h.tokTenantA, body: `{"title":"hack"}`})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa patch code=%d want 403", code)
+	}
+	// Patching expiry to before the publish time is refused too.
+	code, _, _ = doReq(t, h.router, "PATCH", "/announcements/"+all["id"].(string), reqOpts{
+		session: h.tokStaffA, body: `{"expires_at":"2020-01-01T00:00:00Z"}`})
+	if code != http.StatusBadRequest {
+		t.Fatalf("patch expires<=published code=%d want 400", code)
+	}
+	// Staff delete soft-deletes; the row leaves even the staff list.
+	code, _, _ = doReq(t, h.router, "DELETE", "/announcements/"+floor1["id"].(string), reqOpts{session: h.tokStaffA})
+	if code != http.StatusOK {
+		t.Fatalf("staff delete code=%d want 200", code)
+	}
+	code, m, _ = doReq(t, h.router, "GET", "/announcements/", reqOpts{session: h.tokStaffA})
+	if code != http.StatusOK || m["total"] != float64(3) {
+		t.Fatalf("staff list after delete total=%v want 3", m["total"])
 	}
 }

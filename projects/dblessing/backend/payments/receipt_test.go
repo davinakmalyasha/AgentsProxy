@@ -182,3 +182,32 @@ func TestReceipt_ForeignPenyewa404Voided409Headers(t *testing.T) {
 		t.Fatalf("cache-control=%q want private, no-store", cc)
 	}
 }
+
+func TestTerbilangID_Table(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want string
+	}{
+		{0, "Nol"},
+		{1, "Satu"},
+		{11, "Sebelas"},
+		{100, "Seratus"},
+		{111, "Seratus Sebelas"},
+		{1000, "Seribu"},
+		{1100, "Seribu Seratus"},
+		{1500, "Seribu Lima Ratus"},
+		{2000, "Dua Ribu"},
+		{100000, "Seratus Ribu"},
+		{1500000, "Satu Juta Lima Ratus Ribu"},
+		{1000000000, "Satu Miliar"},
+		{1500000000000, "Satu Triliun Lima Ratus Miliar"},
+		{1000000000000000, "Satu Quadriliun"},
+		{123456789012345678, "Seratus Dua Puluh Tiga Quadriliun Empat Ratus Lima Puluh Enam Triliun Tujuh Ratus Delapan Puluh Sembilan Miliar Dua Belas Juta Tiga Ratus Empat Puluh Lima Ribu Enam Ratus Tujuh Puluh Delapan"},
+		{-1500, "Minus Seribu Lima Ratus"},
+	}
+	for _, c := range cases {
+		if got := terbilangID(c.in); got != c.want {
+			t.Errorf("terbilangID(%d) = %q want %q", c.in, got, c.want)
+		}
+	}
+}

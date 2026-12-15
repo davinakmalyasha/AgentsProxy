@@ -442,9 +442,10 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
 			return
 		}
-		// Penyewa password rotation is handled inside the tx: it is
-		// allowed ONLY as the must-change-password path with the
-		// current password verified. Anything else is refused there.
+		// Penyewa password rotation is handled inside the tx: with
+		// an existing password it requires the current password
+		// (forced-rotation and voluntary paths alike); a Google-only
+		// penyewa with no password yet takes the initial-set path.
 	}
 	if req.FullName != nil && (strings.TrimSpace(*req.FullName) == "" || len(*req.FullName) > 200) {
 		records.WriteJSONError(w, http.StatusBadRequest, "full_name invalid")
@@ -479,8 +480,31 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on your own account")
 		return
 	}
-	// Step-up: owner always; non-owner only when rotating a password.
-	if isOwner || req.Password != nil {
+	// Step-up: owner always; non-owner when rotating a password -
+	// except the Google-only penyewa initial-set. Such an account
+	// has no password to prove knowledge of, and a Google-direct
+	// session can never satisfy the password/MFA recency window,
+	// so without this narrow skip it could never set a password.
+	// The skip requires: penyewa role, self, password field set,
+	// and a pre-read confirming no password hash exists yet. The
+	// TX below re-checks authoritatively (a hash that appeared in
+	// the meantime still demands the current password), so a lost
+	// race cannot weaken the gate.
+	initialSet := false
+	if !isOwner && idn.Role == dblauth.RolePenyewa && isSelf && req.Password != nil {
+		var hasHash bool
+		err := records.WithTenantRead(r.Context(), h.pool, idn.TenantID(),
+			`SELECT password_hash IS NOT NULL FROM dblessing_users WHERE id = $1::uuid AND tenant_id = $2`,
+			[]any{id, idn.TenantID()},
+			func(rows pgx.Rows) error {
+				if !rows.Next() {
+					return rows.Err()
+				}
+				return rows.Scan(&hasHash)
+			})
+		initialSet = err == nil && !hasHash
+	}
+	if isOwner || (req.Password != nil && !initialSet) {
 		code := ""
 		if req.MFACode != nil {
 			code = *req.MFACode
@@ -519,27 +543,28 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		before = u
 
 		if req.Password != nil && isSelf {
-			// Self-service rotation (any role) must prove knowledge
-			// of the CURRENT password — a stolen session inside the
-			// step-up window must not silently take over the account.
-			// Penyewa may only rotate when flagged must-change (the
-			// forced-rotation path); staff self-rotation always
-			// requires the current password. Owners resetting
-			// SOMEONE ELSE's password skip this (step-up covers it).
-			if idn.Role == dblauth.RolePenyewa && !u.MustChangePassword {
-				return errFieldNotAllowed
-			}
-			if req.CurrentPassword == nil || *req.CurrentPassword == "" {
-				return errCurrentPasswordRequired
-			}
+			// Self-service rotation (any role, penyewa included)
+			// must prove knowledge of the CURRENT password when one
+			// exists - a stolen session inside the step-up window
+			// must not silently take over the account; the portal
+			// "Ubah Sandi" page is the voluntary path, the
+			// must-change flag only forces it. An account with NO
+			// password yet (Google-only penyewa) takes the
+			// initial-set branch: no current password exists to
+			// prove (handler step-up skip + this re-check are the
+			// gate). Owners resetting SOMEONE ELSE's password skip
+			// this entirely (their own step-up covers it).
 			var storedHash *string
 			if err := tx.QueryRow(r.Context(),
 				`SELECT password_hash FROM dblessing_users WHERE id = $1::uuid AND tenant_id = $2`,
 				id, idn.TenantID()).Scan(&storedHash); err != nil {
 				return err
 			}
-			if storedHash == nil || !authapi.VerifyPassword(*storedHash, *req.CurrentPassword) {
-				return errCurrentPasswordRequired
+			if storedHash != nil {
+				if req.CurrentPassword == nil || *req.CurrentPassword == "" ||
+					!authapi.VerifyPassword(*storedHash, *req.CurrentPassword) {
+					return errCurrentPasswordRequired
+				}
 			}
 		}
 

@@ -46,6 +46,8 @@ import (
 
 const featureName = "reminders"
 
+var errRunInProgress = errors.New("reminder run already in progress")
+
 func init() { Register() }
 
 // Register registers the reminders feature.
@@ -168,6 +170,10 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 	}
 	summary, err := h.generate(r, idn)
 	if err != nil {
+		if errors.Is(err, errRunInProgress) {
+			records.WriteJSONError(w, http.StatusConflict, "run pengingat sudah berjalan — coba lagi sebentar")
+			return
+		}
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
@@ -202,6 +208,32 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 	today := todayWIB()
 	var summary runSummary
 
+	// Serialize whole runs per tenant. Phase B emails happen AFTER
+	// the Phase A transaction commits, so a transaction-scoped lock
+	// cannot stop a scheduled tick overlapping a manual/agent run
+	// from queueing the same claimed ledger rows twice. A
+	// session-level try-lock on a dedicated connection is held
+	// across both phases (released by the defers at return); a
+	// concurrent run fails fast with errRunInProgress instead of
+	// double-sending.
+	if h.pool != nil {
+		conn, err := h.pool.Acquire(ctx)
+		if err != nil {
+			return summary, err
+		}
+		defer conn.Release()
+		var locked bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext($1)::bigint)`, "dblessing-reminders:"+tenantID).Scan(&locked); err != nil {
+			return summary, err
+		}
+		if !locked {
+			return summary, errRunInProgress
+		}
+		defer func() {
+			_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext($1)::bigint)`, "dblessing-reminders:"+tenantID)
+		}()
+	}
+
 	// Phase A: load candidates + settings, claim ledger rows, write
 	// inbox notifications — all in one TX per invoice batch run.
 	type pendingEmail struct {
@@ -212,6 +244,9 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 	}
 	var pending []pendingEmail
 	var pushJobs []dblshared.PushJob
+	var lateFeesApplied int
+	var lateFeesTotal int64
+	var stageSeen map[string]bool
 	var kosName, qrisURL, bankText, waNumber string
 	var globalEmailEnabled bool
 
@@ -221,15 +256,23 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 		summary = runSummary{}
 		pending = nil
 		pushJobs = nil
+		lateFeesApplied, lateFeesTotal = 0, 0
+		stageSeen = map[string]bool{}
 		var sName, sQRIS, sBank, sWA string
+		var sFeeEnabled bool
+		var sFeeGrace int
+		var sFeeAmount int64
+		var sFeePercent float64
 		// Absent settings row = schema defaults (reminders enabled),
 		// not disabled. Only an explicit false row turns email off.
 		sEmail := true
 		err := tx.QueryRow(ctx, `
 			SELECT COALESCE(kos_name,''), COALESCE(qris_image_url,''), COALESCE(bank_instructions,''),
-			       COALESCE(whatsapp,''), reminder_email_enabled
+			       COALESCE(whatsapp,''), reminder_email_enabled,
+			       COALESCE(late_fee_enabled,false), COALESCE(late_fee_grace_days,3),
+			       COALESCE(late_fee_amount_idr,0), COALESCE(late_fee_percent::float8,0)
 			  FROM dblessing_settings WHERE tenant_id = $1`, tenantID).
-			Scan(&sName, &sQRIS, &sBank, &sWA, &sEmail)
+			Scan(&sName, &sQRIS, &sBank, &sWA, &sEmail, &sFeeEnabled, &sFeeGrace, &sFeeAmount, &sFeePercent)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -286,7 +329,58 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 			if st == nil {
 				continue
 			}
-			summary.Stages = append(summary.Stages, st.name)
+			// Late fee (settings-driven): once an invoice is past
+			// due+grace with a balance, attach the configured fee
+			// exactly once (fixed amount wins; otherwise percent of
+			// the rent subtotal, half-up). The per-tenant run lock
+			// above serializes runs, so exists-check + insert cannot
+			// double-apply; generation only ever inserts rent items,
+			// so no other writer races this INSERT.
+			if sFeeEnabled && inv.remaining > 0 && daysUntilDue < -sFeeGrace {
+				var fee int64
+				if sFeeAmount > 0 {
+					fee = sFeeAmount
+				} else if sFeePercent > 0 {
+					var rentSubtotal int64
+					if err := tx.QueryRow(ctx, `
+						SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_invoice_items
+						 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND kind = 'rent'`,
+						tenantID, inv.invoiceID).Scan(&rentSubtotal); err != nil {
+						return err
+					}
+					fee = int64(float64(rentSubtotal)*sFeePercent/100 + 0.5)
+				}
+				if fee > 0 {
+					var exists bool
+					if err := tx.QueryRow(ctx, `
+						SELECT EXISTS(SELECT 1 FROM dblessing_invoice_items
+						 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND kind = 'late_fee')`,
+						tenantID, inv.invoiceID).Scan(&exists); err != nil {
+						return err
+					}
+					if !exists {
+						if _, err := tx.Exec(ctx, `
+							INSERT INTO dblessing_invoice_items (tenant_id, invoice_id, kind, label, amount_idr)
+							VALUES ($1,$2::uuid,'late_fee','Denda keterlambatan',$3)`,
+							tenantID, inv.invoiceID, fee); err != nil {
+							return err
+						}
+						if _, err := tx.Exec(ctx, `
+							UPDATE dblessing_invoices SET total_idr = total_idr + $3, updated_at = now()
+							 WHERE id = $1::uuid AND tenant_id = $2`,
+							inv.invoiceID, tenantID, fee); err != nil {
+							return err
+						}
+						inv.remaining += fee
+						lateFeesApplied++
+						lateFeesTotal += fee
+					}
+				}
+			}
+			if !stageSeen[st.name] {
+				stageSeen[st.name] = true
+				summary.Stages = append(summary.Stages, st.name)
+			}
 
 			channels := []string{}
 			if st.email {
@@ -327,6 +421,15 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 						// Crashed between claim and send in an
 						// earlier run: treat as retryable.
 					case status == "failed" && attempts >= 3:
+						// Persist the terminal transition so the ledger
+						// agrees with this summary and later runs skip
+						// without recounting.
+						if _, err := tx.Exec(ctx, `
+							UPDATE dblessing_reminder_sends
+							   SET status = 'dead', updated_at = now()
+							 WHERE id = $1::uuid AND status = 'failed'`, ledgerID); err != nil {
+							return err
+						}
 						summary.Dead++
 						continue
 					case status == "failed" || status == "skipped_not_configured":
@@ -399,7 +502,7 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 			}
 		}
 		return dblshared.WriteAuditActor(ctx, tx, tenantID, actor, "reminder.run", "invoice_batch", today.Format("2006-01-02"),
-			nil, map[string]any{"examined": summary.Examined, "pending_email": len(pending)})
+			nil, map[string]any{"examined": summary.Examined, "pending_email": len(pending), "late_fees_applied": lateFeesApplied, "late_fees_total_idr": lateFeesTotal})
 	})
 	if err != nil {
 		return summary, err
@@ -498,21 +601,53 @@ func inboxCopy(kosName string, inv invoiceCtx, st stageDef, daysUntilDue int, st
 // Returns sent|skipped|failed|dead for summary accounting.
 func (h *handler) deliverEmail(ctx context.Context, tenantID string, ledgerID string, inv invoiceCtx, st stageDef, attempts int, kosName, qrisURL, bankText, waNumber string, globalEnabled bool) string {
 	mark := func(status string, providerID, errText string) {
-		_ = records.WithTenantTx(ctx, h.pool, tenantID, func(tx pgx.Tx) error {
+		if err := records.WithTenantTx(ctx, h.pool, tenantID, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `
 				UPDATE dblessing_reminder_sends
 				   SET status = $2, attempts = attempts + 1, provider_message_id = $3, error = $4,
 				       sent_at = CASE WHEN $2 = 'sent' THEN now() ELSE sent_at END, updated_at = now()
-				 WHERE id = $1::uuid`, ledgerID, status, providerID, truncate(errText, 500))
+				 WHERE id = $1::uuid`, ledgerID, status, providerID, truncate(sanitizeProviderErr(errText), 500))
 			return err
-		})
+		}); err != nil {
+			// A failed ledger flip leaves the row retryable and the
+			// next run re-sends: log loudly instead of swallowing.
+			slog.Error("reminder ledger mark failed", "ledger", ledgerID, "invoice", inv.invoiceID, "status", status, "err", err)
+		}
 	}
-	if !globalEnabled || !inv.userRemindersEnabled || inv.email == "" {
-		mark("skipped_not_configured", "", "")
+	// Skips never burn send attempts: the reason lands in error so
+	// staff can tell global-off / opt-out / no-email / no-mailer /
+	// no-payment-channel apart in the ledger.
+	markSkipped := func(reason string) {
+		if err := records.WithTenantTx(ctx, h.pool, tenantID, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `
+				UPDATE dblessing_reminder_sends
+				   SET status = 'skipped_not_configured', error = $2, updated_at = now()
+				 WHERE id = $1::uuid`, ledgerID, reason)
+			return err
+		}); err != nil {
+			slog.Error("reminder ledger skip-mark failed", "ledger", ledgerID, "err", err)
+		}
+	}
+	if !globalEnabled {
+		markSkipped("global_off")
+		return "skipped"
+	}
+	if !inv.userRemindersEnabled {
+		markSkipped("user_opt_out")
+		return "skipped"
+	}
+	if inv.email == "" {
+		markSkipped("no_email")
 		return "skipped"
 	}
 	if h.mailer == nil || !h.mailer.Configured() {
-		mark("skipped_not_configured", "", "mailer not configured")
+		markSkipped("mailer_not_configured")
+		return "skipped"
+	}
+	if qrisURL == "" && bankText == "" && waNumber == "" && h.frontendURL == "" {
+		// No payment channel and no dashboard link: an amount-only
+		// mail is a dead end. Skip honestly until one is configured.
+		markSkipped("no_payment_channel")
 		return "skipped"
 	}
 	subject, textBody, htmlBody := composeEmail(kosName, inv, st, qrisURL, bankText, waNumber, h.frontendURL)
@@ -533,6 +668,13 @@ func (h *handler) deliverEmail(ctx context.Context, tenantID string, ledgerID st
 	return "sent"
 }
 
+// sanitizeProviderErr flattens provider error text for the
+// staff-visible ledger: single-line, no control characters.
+func sanitizeProviderErr(s string) string {
+	s = strings.NewReplacer("\n", " ", "\r", " ", "\t", " ").Replace(s)
+	return strings.TrimSpace(s)
+}
+
 func truncate(s string, max int) string {
 	if len(s) > max {
 		return s[:max]
@@ -548,6 +690,9 @@ func composeEmail(kosName string, inv invoiceCtx, st stageDef, qrisURL, bankText
 		"h_plus_7":  "Pengingat terakhir tagihan",
 	}
 	subject := subjectPrefix[st.name] + " " + inv.roomLabel + " — " + kosName
+	if strings.HasPrefix(qrisURL, "/") && frontendURL != "" {
+		qrisURL = strings.TrimRight(frontendURL, "/") + qrisURL
+	}
 	cta := ""
 	if frontendURL != "" {
 		cta = strings.TrimRight(frontendURL, "/") + "/penghuni/pembayaran"
@@ -667,7 +812,7 @@ func (h *handler) listSends(w http.ResponseWriter, r *http.Request) {
 		s.attempts, s.provider_message_id, s.error, s.sent_at, s.created_at
 		FROM dblessing_reminder_sends s
 		JOIN dblessing_invoices i ON i.id = s.invoice_id AND i.tenant_id = s.tenant_id
-		WHERE ` + where + ` ORDER BY s.created_at DESC LIMIT $` + strconv.Itoa(idx) +
+		WHERE ` + where + ` ORDER BY s.created_at DESC, s.id DESC LIMIT $` + strconv.Itoa(idx) +
 		" OFFSET $" + strconv.Itoa(idx+1)
 	args = append(args, limit, offset)
 

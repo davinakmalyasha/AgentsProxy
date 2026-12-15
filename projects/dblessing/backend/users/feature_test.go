@@ -428,13 +428,15 @@ func TestUsers_SelfServiceTiers(t *testing.T) {
 	if code != http.StatusForbidden {
 		t.Fatalf("penyewa full_name code=%d want 403", code)
 	}
-	// Penyewa rotating own password via this endpoint: not in tier
-	// (owner-mediated reset only) — 403, and no step-up bypass.
+	// Penyewa rotating own password via this endpoint IS the
+	// voluntary self-service path now - but an existing password
+	// must be proven: without current_password the TX refuses 400
+	// (no silent takeover from a bare session).
 	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+tenantID, reqOpts{
 		session: h.tokTenantA, body: `{"password":"newsecret99"}`,
 	})
-	if code != http.StatusForbidden {
-		t.Fatalf("penyewa password code=%d want 403", code)
+	if code != http.StatusBadRequest {
+		t.Fatalf("penyewa password without current code=%d want 400", code)
 	}
 	_ = ownerID
 }
@@ -581,13 +583,23 @@ func TestUsers_EmailChangeUnlinksGoogleAndRotation(t *testing.T) {
 	if code != http.StatusOK || m["must_change_password"] != false {
 		t.Fatalf("rotation code=%d body=%s", code, raw)
 	}
-	// Second rotation attempt now that must_change is false -> 403.
-	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+rotID, reqOpts{
+	// Voluntary second rotation (must_change already false) is
+	// allowed with the current password proven - the portal
+	// "Ubah Sandi" page depends on this path.
+	code, m, raw = doReq(t, h.router, "PATCH", "/users/"+rotID, reqOpts{
 		session: "sess-rot-tenant",
 		body:    `{"password":"another12345","current_password":"myownsecret9"}`,
 	})
-	if code != http.StatusForbidden {
-		t.Fatalf("second rotation code=%d want 403", code)
+	if code != http.StatusOK || m["must_change_password"] != false {
+		t.Fatalf("voluntary second rotation code=%d body=%s", code, raw)
+	}
+	// ...but a rotation with a WRONG current password still refuses.
+	code, _, _ = doReq(t, h.router, "PATCH", "/users/"+rotID, reqOpts{
+		session: "sess-rot-tenant",
+		body:    `{"password":"another67890","current_password":"salah"}`,
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("rotation wrong-current-again code=%d want 400", code)
 	}
 
 	// Owner email correction clears google_sub (unlink-on-move).

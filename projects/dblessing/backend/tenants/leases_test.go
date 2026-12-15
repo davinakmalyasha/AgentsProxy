@@ -82,8 +82,21 @@ func TestTenants_CreateLeaseLifecycle(t *testing.T) {
 		t.Fatalf("second lease same user code=%d want 409", code)
 	}
 
-	// End the lease with deposit refund.
-	code, m, raw = doReq(t, h.router, "PATCH", "/tenants/leases/"+leaseID, reqOpts{session: h.tokStaffA,
+	// Deposit refund is money out: owner-only. Staff gets 403.
+	code, _, _ = doReq(t, h.router, "PATCH", "/tenants/leases/"+leaseID, reqOpts{session: h.tokStaffA,
+		body: `{"status":"ended","end_date":"2026-12-31","deposit_refund_idr":2000000}`})
+	if code != http.StatusForbidden {
+		t.Fatalf("staff deposit refund code=%d want 403", code)
+	}
+	// A refund without a closing status is refused outright (it
+	// would otherwise be silently dropped), even for the owner.
+	code, _, _ = doReq(t, h.router, "PATCH", "/tenants/leases/"+leaseID, reqOpts{session: h.tokOwnerA,
+		body: `{"deposit_refund_idr":2000000}`})
+	if code != http.StatusBadRequest {
+		t.Fatalf("refund without closing code=%d want 400", code)
+	}
+	// End the lease with deposit refund (owner).
+	code, m, raw = doReq(t, h.router, "PATCH", "/tenants/leases/"+leaseID, reqOpts{session: h.tokOwnerA,
 		body: `{"status":"ended","end_date":"2026-12-31","deposit_refund_idr":2000000}`})
 	if code != http.StatusOK || m["status"] != "ended" {
 		t.Fatalf("end lease code=%d body=%s", code, raw)
@@ -108,8 +121,8 @@ func TestTenants_CreateLeaseLifecycle(t *testing.T) {
 	// Ended lease cannot end again.
 	code, _, _ = doReq(t, h.router, "PATCH", "/tenants/leases/"+leaseID, reqOpts{session: h.tokStaffA,
 		body: `{"status":"ended"}`})
-	if code != http.StatusBadRequest {
-		t.Fatalf("re-end code=%d want 400", code)
+	if code != http.StatusConflict {
+		t.Fatalf("re-end code=%d want 409", code)
 	}
 }
 

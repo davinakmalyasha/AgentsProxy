@@ -158,7 +158,7 @@ func (h *AgentChat) ClientChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	reply, err := h.ADK.RunWithToolsRole(r.Context(), info.ClientID, tenant, vertical, userName, "anon", "client", msg)
+	reply, err := h.ADK.RunWithToolsRole(agentstools.WithRecentSession(r.Context(), false), info.ClientID, tenant, vertical, userName, "anon", "client", msg)
 	if err != nil {
 		if quarantineErr(w, tenant, err) {
 			return

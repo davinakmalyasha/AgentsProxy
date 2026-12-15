@@ -311,6 +311,8 @@ func spellBelow1000Groups(v int64) []string {
 		value int64
 		name  string
 	}{
+		{1_000_000_000_000_000_000, "Quintiliun"},
+		{1_000_000_000_000_000, "Quadriliun"},
 		{1_000_000_000_000, "Triliun"},
 		{1_000_000_000, "Miliar"},
 		{1_000_000, "Juta"},
@@ -334,6 +336,11 @@ func spellBelow1000Groups(v int64) []string {
 }
 
 func spellBelow1000(n int64) []string {
+	if n >= 1000 {
+		// Defensive: group callers pass n < 1000 by construction
+		// (scales step by 1000). Never index idUnits out of range.
+		return spellBelow1000Groups(n)
+	}
 	var out []string
 	if n >= 100 {
 		h := n / 100

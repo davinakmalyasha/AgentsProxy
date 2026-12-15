@@ -165,6 +165,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		}
 		expiresAt = &t
 	}
+	if expiresAt != nil && !expiresAt.After(publishedAt) {
+		records.WriteJSONError(w, http.StatusBadRequest, "expires_at harus setelah published_at")
+		return
+	}
 	pinned := req.Pinned != nil && *req.Pinned
 	var out announcementResp
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
@@ -383,6 +387,25 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 					return errValidation("expires_at must be RFC3339")
 				}
 				add("expires_at", t)
+			}
+		}
+		effExpires := before.ExpiresAt
+		if req.ExpiresAt != nil {
+			if strings.TrimSpace(*req.ExpiresAt) == "" {
+				effExpires = nil
+			} else {
+				effExpires = req.ExpiresAt
+			}
+		}
+		effPublished := before.PublishedAt
+		if req.PublishedAt != nil {
+			effPublished = strings.TrimSpace(*req.PublishedAt)
+		}
+		if effExpires != nil && strings.TrimSpace(*effExpires) != "" {
+			expT, e1 := time.Parse(time.RFC3339, strings.TrimSpace(*effExpires))
+			pubT, e2 := time.Parse(time.RFC3339, effPublished)
+			if e1 == nil && e2 == nil && !expT.After(pubT) {
+				return errValidation("expires_at harus setelah published_at")
 			}
 		}
 		if len(sets) == 1 {

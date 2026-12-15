@@ -358,6 +358,38 @@ func TestLoad_PoolSizesStayPositive(t *testing.T) {
 	}
 }
 
+func TestProjectFrontendURLPrecedenceAndProductionGuard(t *testing.T) {
+	// DBLESSING_FRONTEND_URL wins over FRONTEND_URL.
+	t.Setenv("DBLESSING_FRONTEND_URL", "https://kos.example.id/")
+	t.Setenv("FRONTEND_URL", "https://agency.example.id")
+	if got := projectFrontendURL("production"); got != "https://kos.example.id" {
+		t.Fatalf("dblessing override = %q, want trimmed override", got)
+	}
+	// Fallback to FRONTEND_URL when the override is unset.
+	t.Setenv("DBLESSING_FRONTEND_URL", "")
+	if got := projectFrontendURL("production"); got != "https://agency.example.id" {
+		t.Fatalf("fallback = %q, want FRONTEND_URL", got)
+	}
+	// Production loopback (from either var) is dropped, never sent.
+	t.Setenv("DBLESSING_FRONTEND_URL", "http://localhost:3000")
+	if got := projectFrontendURL("production"); got != "" {
+		t.Fatalf("production localhost override = %q, want empty", got)
+	}
+	t.Setenv("DBLESSING_FRONTEND_URL", "")
+	t.Setenv("FRONTEND_URL", "http://127.0.0.1:3000")
+	if got := projectFrontendURL("production"); got != "" {
+		t.Fatalf("production loopback fallback = %q, want empty", got)
+	}
+	// Development keeps loopback (local stacks) and unset stays empty.
+	if got := projectFrontendURL("development"); got != "http://127.0.0.1:3000" {
+		t.Fatalf("development loopback = %q, want kept", got)
+	}
+	t.Setenv("FRONTEND_URL", "")
+	if got := projectFrontendURL("production"); got != "" {
+		t.Fatalf("unset = %q, want empty (no localhost default)", got)
+	}
+}
+
 func TestFrontendURLProductionIgnoresLocalhost(t *testing.T) {
 	t.Setenv("FRONTEND_URL", "http://localhost:3000")
 	if got := frontendURL("production", "https://dfdagency.vercel.app"); got != "https://dfdagency.vercel.app" {

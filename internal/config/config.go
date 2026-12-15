@@ -177,8 +177,12 @@ type Config struct {
 	// Google OAuth client ID (aud) for agency "Continue with Google".
 	// Empty disables POST /api/v1/auth/google (503).
 	GoogleClientID string
-	// FrontendURL is the public app base for email CTA links
-	// (project reminder emails). Empty omits links, never fakes them.
+	// FrontendURL is the public app base for project-feature email
+	// CTA links (dblessing reminders). Resolved by
+	// projectFrontendURL: DBLESSING_FRONTEND_URL wins, FRONTEND_URL
+	// is the legacy fallback, and a production loopback value is
+	// dropped (empty = omit links, never fake them). It is NOT the
+	// agency frontend - that is AgencyFrontend above.
 	FrontendURL string
 	// D'Blessing Google OAuth client ID (aud), bound to the dblessing
 	// tenant specifically so agency and kos audiences never collapse
@@ -269,7 +273,7 @@ func Load() (*Config, error) {
 		PublicAPIHost:           strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
 		GoogleClientID:          strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
 		DblessingGoogleClientID: strings.TrimSpace(os.Getenv("DBLESSING_GOOGLE_CLIENT_ID")),
-		FrontendURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("FRONTEND_URL")), "/"),
+		FrontendURL:             projectFrontendURL(env),
 		ResendAPIKey:            os.Getenv("RESEND_API_KEY"),
 		EmailFrom:               getenv("EMAIL_FROM", "DFD Agency <hello@dfdagency.com>"),
 		TelegramBotToken:        strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
@@ -791,6 +795,29 @@ func frontendURL(env, def string) string {
 	v := strings.TrimRight(getenv("FRONTEND_URL", def), "/")
 	if strings.EqualFold(env, "production") && strings.Contains(strings.ToLower(v), "localhost") {
 		return def
+	}
+	return v
+}
+
+// projectFrontendURL resolves the public base for project-feature
+// email CTAs. DBLESSING_FRONTEND_URL wins when set (one backend may
+// front several project frontends beside the agency one);
+// FRONTEND_URL remains the fallback for single-frontend deploys.
+// There is NO localhost default: empty simply omits CTA links. In
+// production a loopback value is dropped to empty - a copied
+// localhost env must never reach tenant inboxes.
+func projectFrontendURL(env string) string {
+	v := strings.TrimRight(strings.TrimSpace(os.Getenv("DBLESSING_FRONTEND_URL")), "/")
+	if v == "" {
+		v = strings.TrimRight(strings.TrimSpace(os.Getenv("FRONTEND_URL")), "/")
+	}
+	if strings.EqualFold(env, "production") && v != "" {
+		if u, err := url.Parse(v); err == nil && isLoopbackHost(u.Hostname()) {
+			return ""
+		}
+		if strings.Contains(strings.ToLower(v), "localhost") {
+			return ""
+		}
 	}
 	return v
 }

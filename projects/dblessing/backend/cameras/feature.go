@@ -461,31 +461,53 @@ func (h *handler) listChecks(w http.ResponseWriter, r *http.Request) {
 		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
+	offset := 0
+	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
+		offset, err = strconv.Atoi(s)
+		if err != nil || offset < 0 || offset > 1_000_000 {
+			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+	}
 	items := []checkResp{}
-	err = records.WithTenantRead(r.Context(), h.pool, idn.TenantID(), `
-		SELECT c.id::text, c.camera_id::text, c.status, c.note, c.checked_by, c.created_at
-		  FROM dblessing_camera_checks c
-		  JOIN dblessing_cameras cam ON cam.id = c.camera_id AND cam.tenant_id = c.tenant_id
-		 WHERE c.tenant_id = $1 AND c.camera_id = $2::uuid AND cam.deleted_at IS NULL
-		 ORDER BY c.created_at DESC LIMIT $3`,
-		[]any{idn.TenantID(), id, limit},
-		func(rows pgx.Rows) error {
-			for rows.Next() {
-				var c checkResp
-				var createdAt time.Time
-				if err := rows.Scan(&c.ID, &c.CameraID, &c.Status, &c.Note, &c.CheckedBy, &createdAt); err != nil {
-					return err
-				}
-				c.CreatedAt = createdAt.UTC().Format(time.RFC3339)
-				items = append(items, c)
+	var total int
+	err = records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		if err := tx.QueryRow(r.Context(), `
+			SELECT COUNT(*) FROM dblessing_camera_checks c
+			  JOIN dblessing_cameras cam ON cam.id = c.camera_id AND cam.tenant_id = c.tenant_id
+			 WHERE c.tenant_id = $1 AND c.camera_id = $2::uuid AND cam.deleted_at IS NULL`,
+			idn.TenantID(), id).Scan(&total); err != nil {
+			return err
+		}
+		rows, err := tx.Query(r.Context(), `
+			SELECT c.id::text, c.camera_id::text, c.status, c.note, c.checked_by, c.created_at
+			  FROM dblessing_camera_checks c
+			  JOIN dblessing_cameras cam ON cam.id = c.camera_id AND cam.tenant_id = c.tenant_id
+			 WHERE c.tenant_id = $1 AND c.camera_id = $2::uuid AND cam.deleted_at IS NULL
+			 ORDER BY c.created_at DESC, c.id DESC LIMIT $3 OFFSET $4`,
+			idn.TenantID(), id, limit, offset)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c checkResp
+			var createdAt time.Time
+			if err := rows.Scan(&c.ID, &c.CameraID, &c.Status, &c.Note, &c.CheckedBy, &createdAt); err != nil {
+				return err
 			}
-			return rows.Err()
-		})
+			c.CreatedAt = createdAt.UTC().Format(time.RFC3339)
+			items = append(items, c)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
-	records.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
+	records.WriteJSON(w, http.StatusOK, map[string]any{
+		"items": items, "total": total, "limit": limit, "offset": offset,
+	})
 }
 
 var errNoFields = errors.New("cameras: no fields to update")
