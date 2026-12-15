@@ -48,6 +48,7 @@ func routes(r chi.Router, deps features.BuilderDeps) {
 	h := &handler{pool: deps.Pool, auth: deps.Auth}
 	r.Post("/generate", h.generate)
 	r.Get("/payment-instructions", h.paymentInstructions)
+	r.Get("/summary", h.summary)
 	r.Get("/", h.list)
 	r.Get("/{id}", records.WithValidID(h.getOne))
 	r.Get("/{id}/pdf", records.WithValidID(h.invoicePDF))
@@ -629,4 +630,58 @@ func (h *handler) paymentInstructions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
+}
+
+// summary returns the penyewa's exact outstanding position across
+// ALL open invoices (issued with a balance), plus the nearest due
+// invoice - the tenant portal home must never sum a capped first
+// page and understate what is owed.
+func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
+	idn := dblshared.RequireIdentity(w, r)
+	if idn == nil {
+		return
+	}
+	if idn.Role != "penyewa" {
+		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		return
+	}
+	var outstandingIDR int64
+	var outstandingCount int
+	var nearestRoom, nearestPeriod, nearestDue *string
+	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		if err := tx.QueryRow(r.Context(), `
+			SELECT COUNT(*), COALESCE(SUM(total_idr - paid_idr), 0)
+			  FROM dblessing_invoices
+			 WHERE tenant_id = $1 AND user_id = $2::uuid AND status = 'issued' AND paid_idr < total_idr`,
+			idn.TenantID(), idn.UserID).Scan(&outstandingCount, &outstandingIDR); err != nil {
+			return err
+		}
+		if outstandingCount == 0 {
+			return nil
+		}
+		var room, period, due string
+		if err := tx.QueryRow(r.Context(), `
+			SELECT room_label, period_start::text, due_date::text
+			  FROM dblessing_invoices
+			 WHERE tenant_id = $1 AND user_id = $2::uuid AND status = 'issued' AND paid_idr < total_idr
+			 ORDER BY due_date, id LIMIT 1`,
+			idn.TenantID(), idn.UserID).Scan(&room, &period, &due); err != nil {
+			return err
+		}
+		nearestRoom, nearestPeriod, nearestDue = &room, &period, &due
+		return nil
+	})
+	if err != nil {
+		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		return
+	}
+	var nearest any
+	if nearestRoom != nil {
+		nearest = map[string]any{
+			"room_label": *nearestRoom, "period_start": *nearestPeriod, "due_date": *nearestDue,
+		}
+	}
+	records.WriteJSON(w, http.StatusOK, map[string]any{
+		"outstanding_idr": outstandingIDR, "outstanding_count": outstandingCount, "nearest": nearest,
+	})
 }

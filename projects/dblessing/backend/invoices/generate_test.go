@@ -186,3 +186,51 @@ func TestInvoices_PaymentInstructions(t *testing.T) {
 		t.Fatalf("foreign penyewa instructions code=%d body=%s", code, raw)
 	}
 }
+
+func TestInvoices_SummaryExactTotals(t *testing.T) {
+	h := setup(t)
+	seedLeaseSQL(t, h, h.schemaA, tenantA, "2026-12-01", 1500000)
+	// generate() seeds one Dec-2026 invoice for tenantA's lease.
+	code, m, raw := generate(t, h, h.tokOwnerA, `{"period_start":"2026-12-01","period_end":"2026-12-31"}`)
+	if code != http.StatusOK || m["generated"] != float64(1) {
+		t.Fatalf("generate code=%d body=%s", code, raw)
+	}
+	// A second open invoice further out (seeded directly) so the
+	// summary must aggregate beyond a single row.
+	ctx := context.Background()
+	var leaseID, userID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT lease_id::text, user_id::text FROM %s WHERE tenant_id=$1 LIMIT 1`,
+		testutil.Table(h.schemaA, "dblessing_invoices")), tenantA).Scan(&leaseID, &userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.admin.Exec(ctx, fmt.Sprintf(
+		`INSERT INTO %s (tenant_id, lease_id, user_id, room_label, period_start, period_end, due_date, total_idr, paid_idr, status)
+		 VALUES ($1,$2::uuid,$3::uuid,'Lt.1 · 101','2027-01-01','2027-01-31','2027-01-05',500000,200000,'issued')`,
+		testutil.Table(h.schemaA, "dblessing_invoices")), tenantA, leaseID, userID); err != nil {
+		t.Fatal(err)
+	}
+
+	code, m, raw = doReq(t, h.router, "GET", "/invoices/summary", reqOpts{session: h.tokTenantA})
+	if code != http.StatusOK {
+		t.Fatalf("summary code=%d body=%s", code, raw)
+	}
+	if m["outstanding_count"] != float64(2) {
+		t.Fatalf("outstanding_count=%v want 2 body=%s", m["outstanding_count"], raw)
+	}
+	// Generated December invoice is a full month at the seeded
+	// Rp1.500.000; the direct-seeded January invoice contributes
+	// Rp300.000 remaining. Exact aggregate: 1800000.
+	if m["outstanding_idr"] != float64(1800000) {
+		t.Fatalf("outstanding_idr=%v want 1800000 (1500000 generated + 300000 remaining)", m["outstanding_idr"])
+	}
+	nearest, _ := m["nearest"].(map[string]any)
+	if nearest == nil || nearest["period_start"] != "2026-12-01" {
+		t.Fatalf("nearest=%v want the December invoice (earliest due)", m["nearest"])
+	}
+	// Staff tiers are refused.
+	code, _, _ = doReq(t, h.router, "GET", "/invoices/summary", reqOpts{session: h.tokStaffA})
+	if code != http.StatusForbidden {
+		t.Fatalf("staff summary code=%d want 403", code)
+	}
+}
