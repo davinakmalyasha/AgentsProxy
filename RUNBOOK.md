@@ -1007,7 +1007,23 @@ Reminder emails additionally need a verified Resend sending domain
 (`RESEND_API_KEY` + `EMAIL_FROM`); until configured, the reminder
 generator honestly records `skipped_not_configured` in
 `dblessing_reminder_sends` and sends nothing. Payment-proof uploads
-need `SUPABASE_URL`/`SUPABASE_STORAGE_KEY`/`PROOFS_BUCKET`.
+need `SUPABASE_URL`/`SUPABASE_STORAGE_KEY`/`PROOFS_BUCKET` - and the
+bucket must be PRE-CREATED (private) in that Supabase project:
+claims 503 until it exists, which also blocks the tenant claim flow.
+
+Google sign-in for the kos needs its OWN audience:
+`DBLESSING_GOOGLE_CLIENT_ID` must equal the frontend's
+`NEXT_PUBLIC_GOOGLE_CLIENT_ID`. Empty silently falls back to the
+agency `GOOGLE_CLIENT_ID` audience - do not ship prod that way.
+
+Reminder-email CTA links use `DBLESSING_FRONTEND_URL` (public kos
+frontend origin, no path). It falls back to `FRONTEND_URL` for
+single-frontend deploys; when one backend fronts both the agency
+and the kos, set the dedicated var - one var cannot name two prod
+frontends. Production loopback values are dropped to empty (CTA
+omitted) rather than mailed to tenants. Any backend env change
+needs a backend redeploy/restart to take effect; frontend
+`NEXT_PUBLIC_*` changes need a frontend rebuild.
 
 ### M6 activation (scheduled reminders, push, receipts)
 
@@ -1021,14 +1037,23 @@ Enable in this order, per environment:
    + min length + no placeholders); create Vault secrets
    `scheduled_worker_url` (backend origin, bare HTTPS, no path) and
    `scheduled_worker_token` (same value); apply
-   `ops/schedule-dblessing-reminders.sql`, then smoke-test with
-   `ops/verify-schedule-dblessing-reminders.sql` and one manual curl.
+   `ops/schedule-dblessing-reminders.sql`, then verify (below) and
+   send one manual curl.
    Pre-flight first: exactly one active `clients` row with
    `db_schema='project_dblessing'`, `tenant_id='dblessing'`, features
    containing `reminders`. Health check: a daily `reminder.run` audit
    row with `actor_role='system'` in `dblessing_audit_log` — alert if
    absent >25h (filter system actor or manual runs mask failures).
    Enabling prod scheduling is the kos owner's call.
+   Verify script caveat: `ops/verify-schedule-dblessing-reminders.sql`
+   exercises a STUBBED copy inside a rolled-back transaction - it is
+   a local/scratch rehearsal only (it would fail against a real
+   Supabase DB where the stub tables already exist) and proves
+   nothing about the installed job. Prod checks instead:
+   `SELECT jobname, schedule, active FROM cron.job WHERE jobname LIKE '%dblessing%';`,
+   the installed function (`pg_proc.proname='tick_dblessing_reminders'`),
+   Vault secrets present (`scheduled_worker_url`/`scheduled_worker_token`),
+   one manual curl returning 200, and the latest `net._http_response`.
 2. **Web Push** (tenant + staff phone pings for inbox notifications;
    inbox rows remain the source of truth, push is best-effort):
    one VAPID pair for the platform. Backend `.env`: `VAPID_PUBLIC_KEY`,

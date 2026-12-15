@@ -15,6 +15,11 @@
 -- Run (migrations must already be applied to the target DB):
 --   PGOPTIONS="-c dblessing.demo_seed=1" psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/seed-dblessing-demo.sql
 --
+-- Prerequisites: the public.clients row for tenant 'dblessing' must
+-- already exist (every dblessing table FKs to it). Run with an ADMIN
+-- (superuser) DSN - like cmd/migrate uses. The script sets
+-- app.tenant_id below so RLS FORCE checks also pass on app_runtime.
+--
 -- The PGOPTIONS gate above is deliberate friction: without it the
 -- script refuses to run.
 
@@ -28,6 +33,7 @@ BEGIN
 END $$;
 
 SET search_path = project_dblessing, public;
+SET app.tenant_id = 'dblessing';
 
 -- Settings ------------------------------------------------------------
 INSERT INTO dblessing_settings
