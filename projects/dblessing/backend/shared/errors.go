@@ -191,8 +191,8 @@ var errorCatalog = map[string]errorEntry{
 	"reason required for void":                             {"void_reason_required", "Alasan void wajib diisi."},
 	"receipt only for confirmed payments":                  {"receipt_not_confirmed", "Kwitansi hanya tersedia untuk pembayaran yang sudah dikonfirmasi."},
 	"idempotency key already used for a different payment": {"idempotency_conflict", "Kunci idempotensi sudah dipakai untuk pembayaran lain."},
-	"idempotency_key required":                            {"idempotency_required", "Kunci idempotensi wajib disertakan. Muat ulang halaman lalu coba lagi."},
-	"idempotency_key invalid":                             {"idempotency_invalid", "Kunci idempotensi terlalu panjang (maksimal 128 karakter)."},
+	"idempotency_key required":                             {"idempotency_required", "Kunci idempotensi wajib disertakan. Muat ulang halaman lalu coba lagi."},
+	"idempotency_key invalid":                              {"idempotency_invalid", "Kunci idempotensi terlalu panjang (maksimal 128 karakter)."},
 
 	// ---- moves --------------------------------------------------------
 	"invalid to_room_id":                                                        {"invalid_to_room", "Kamar tujuan tidak valid."},
