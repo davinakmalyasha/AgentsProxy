@@ -51,7 +51,7 @@ jobs:
       - name: Trivy image scan
         # 57a97c7e is the verified safe commit recommended after the
         # March 2026 trivy-action tag compromise; do not replace it with a tag.
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           image-ref: agents-proxy:ci
           format: table
