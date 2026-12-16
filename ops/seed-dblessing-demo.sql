@@ -9,11 +9,13 @@
 --   * owner    demo-owner@dblessing.demo    / demo-owner-123
 --   * pegawai  demo-staff@dblessing.demo    / demo-staff-123
 --   * 3 penyewa demo-penyewa1..3@dblessing.demo / demo-penyewa-123
---     with active leases, collected deposits, one unpaid invoice and
---     one pending QRIS claim waiting for staff approval.
+--     with active leases, collected deposits, one unpaid (issued)
+--     invoice each, and ONE pending QRIS claim on penyewa1's invoice
+--     waiting for staff approval.
 --
--- Run (migrations must already be applied to the target DB):
---   PGOPTIONS="-c dblessing.demo_seed=1" psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/seed-dblessing-demo.sql
+-- Run (migrations must already be applied to the target DB; use an
+-- admin/superuser DSN - the same one migrations use):
+--   PGOPTIONS="-c dblessing.demo_seed=1" psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1 -f ops/seed-dblessing-demo.sql
 --
 -- Prerequisites: the public.clients row for tenant 'dblessing' must
 -- already exist (every dblessing table FKs to it). Run with an ADMIN
@@ -134,11 +136,16 @@ SELECT 'dblessing', i.id, 'rent', 'Sewa ' || i.room_label, i.total_idr
  WHERE i.tenant_id = 'dblessing' AND i.generated_by = 'demo-seed'
    AND NOT EXISTS (SELECT 1 FROM dblessing_invoice_items ii WHERE ii.invoice_id = i.id);
 
--- One pending QRIS claim (penyewa1, half of this month) for staff to approve
+-- One pending QRIS claim (penyewa1's OWN invoice, half of this month)
+-- for staff to approve. The user join must correlate to the invoice's
+-- payer (i.user_id) — otherwise every demo invoice would match
+-- penyewa1 and ON CONFLICT would keep an arbitrary row.
 INSERT INTO dblessing_payments
   (tenant_id, invoice_id, payer_user_id, amount_idr, method, status, recorded_by, idempotency_key)
 SELECT 'dblessing', i.id, i.user_id, i.total_idr / 2, 'qris', 'pending', i.user_id::text, 'demo-seed-claim-1'
   FROM dblessing_invoices i
   JOIN dblessing_users u ON u.email = 'demo-penyewa1@dblessing.demo'
+                        AND u.id = i.user_id
+                        AND u.tenant_id = 'dblessing'
  WHERE i.tenant_id = 'dblessing' AND i.generated_by = 'demo-seed'
 ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> '' DO NOTHING;

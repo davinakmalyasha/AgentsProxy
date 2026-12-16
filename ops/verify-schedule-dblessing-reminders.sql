@@ -1,8 +1,15 @@
 -- Local smoke test for ops/schedule-dblessing-reminders.sql.
 --
--- pg_net/Vault are stubbed inside a transaction. The wrapper body below is
--- kept byte-identical to the ops file so Vault URL validation,
--- worker-token headers, and fail-closed behavior have executable coverage.
+-- LOCAL/SCRATCH REHEARSAL ONLY: pg_net/Vault are stubbed inside a
+-- transaction, so this fails on a real Supabase database where the
+-- net/vault schemas already exist, and it proves nothing about the
+-- installed prod job. For production verification use the copy-paste
+-- SQL in RUNBOOK.md §14 (clients preflight, cron.job, pg_proc, Vault
+-- secret names, manual curl, net._http_response, audit freshness).
+--
+-- The wrapper body below is kept byte-identical to the ops file so
+-- Vault URL validation, worker-token headers, and fail-closed behavior
+-- have executable coverage locally.
 --
 --   psql "$DATABASE_ADMIN_URL" -f ops/verify-schedule-dblessing-reminders.sql
 

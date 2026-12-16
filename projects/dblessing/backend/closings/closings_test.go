@@ -102,6 +102,41 @@ func TestClosings_CreateComputesExpectedAndDifference(t *testing.T) {
 	}
 }
 
+func TestClosings_PatchNonSubmitterAndOwner(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	today := todayWIBDate()
+
+	code, m, raw := doReq(t, h.router, "POST", "/closings/", reqOpts{session: h.tokStaffA,
+		body: fmt.Sprintf(`{"closing_date":%q,"counted_cash_idr":100000}`, today)})
+	if code != http.StatusCreated {
+		t.Fatalf("create closing code=%d body=%s", code, raw)
+	}
+	closingID, _ := m["id"].(string)
+
+	// A second pegawai who did not submit this closing cannot edit it.
+	otherStaffTok := h.tokStaffA + "-other"
+	testutil.SeedStaffSession(t, ctx, h.admin, h.schemaA, tenantA, "staff2@a.test", "pegawai", otherStaffTok)
+	code, m, raw = doReq(t, h.router, "PATCH", "/closings/"+closingID, reqOpts{session: otherStaffTok,
+		body: `{"counted_cash_idr":120000}`})
+	if code != http.StatusForbidden {
+		t.Fatalf("non-submitter pegawai patch code=%d body=%s want 403", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("non-submitter patch missing error code body=%s", raw)
+	}
+
+	// Owner may correct any closing.
+	code, m, raw = doReq(t, h.router, "PATCH", "/closings/"+closingID, reqOpts{session: h.tokOwnerA,
+		body: `{"counted_cash_idr":120000}`})
+	if code != http.StatusOK {
+		t.Fatalf("owner patch code=%d body=%s", code, raw)
+	}
+	if m["counted_cash_idr"] != float64(120000) || m["difference_idr"] != float64(120000) {
+		t.Fatalf("owner patch closing=%v want counted/difference 120000", m)
+	}
+}
+
 func TestClosings_ExpectedEndpointAndFutureGuard(t *testing.T) {
 	h := setup(t)
 	seedCashPayments(t, h, h.schemaA, tenantA, []int64{300000, 250000})

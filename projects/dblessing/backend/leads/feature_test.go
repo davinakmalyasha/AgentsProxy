@@ -221,6 +221,18 @@ func TestLeads_CreateDedupeAndValidation(t *testing.T) {
 	if code != http.StatusUnauthorized {
 		t.Fatalf("anon create code=%d want 401", code)
 	}
+	// A logged-in penyewa cannot inject rows into the lead pipeline;
+	// staff sessions still can (the landing route uses the client token).
+	code, _, raw = doReq(t, h.router, "POST", "/leads/", reqOpts{session: h.tokTenantA,
+		body: `{"name":"Penyewa","whatsapp":"081514160399"}`})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa create code=%d want 403 body=%s", code, raw)
+	}
+	code, _, raw = doReq(t, h.router, "POST", "/leads/", reqOpts{session: h.tokStaffA,
+		body: `{"name":"Staf","whatsapp":"081514160399"}`})
+	if code != http.StatusCreated {
+		t.Fatalf("staff create code=%d body=%s", code, raw)
+	}
 }
 
 func TestLeads_StaffPipelineAndIsolation(t *testing.T) {
@@ -288,5 +300,70 @@ func TestLeads_StaffPipelineAndIsolation(t *testing.T) {
 		body: `{"status":"lost"}`})
 	if code != http.StatusNotFound {
 		t.Fatalf("cross-tenant patch code=%d want 404", code)
+	}
+}
+
+// The dashboard conversion form submits the status select together
+// with converted_user_id. The UPDATE must not assign status twice
+// (PostgreSQL rejects duplicate SET targets) and conversion still wins.
+func TestLeads_ConvertAcceptsStatusFieldToo(t *testing.T) {
+	h := setup(t)
+	createLead := func(name string) string {
+		t.Helper()
+		code, m, raw := doReq(t, h.router, "POST", "/leads/", reqOpts{client: "tok-dblead-a",
+			body: fmt.Sprintf(`{"name":%q,"whatsapp":"0812000222"}`, name)})
+		if code != http.StatusCreated {
+			t.Fatalf("seed lead code=%d body=%s", code, raw)
+		}
+		return m["id"].(string)
+	}
+	ctx := context.Background()
+	var tenantUserID string
+	if err := h.admin.QueryRow(ctx, fmt.Sprintf(
+		`SELECT id::text FROM %s WHERE email='tenant@a.test'`,
+		testutil.Table(h.schemaA, "dblessing_users"))).Scan(&tenantUserID); err != nil {
+		t.Fatal(err)
+	}
+
+	// status=converted + converted_user_id together (the form's exact shape).
+	leadID := createLead("Dewi")
+	code, m, raw := doReq(t, h.router, "PATCH", "/leads/"+leadID, reqOpts{session: h.tokStaffA,
+		body: fmt.Sprintf(`{"status":"converted","converted_user_id":%q}`, tenantUserID)})
+	if code != http.StatusOK || m["status"] != "converted" || m["converted_user_id"] != tenantUserID {
+		t.Fatalf("convert with status code=%d body=%s", code, raw)
+	}
+
+	// A conflicting status in the same request still ends converted.
+	leadID2 := createLead("Eka")
+	code, m, raw = doReq(t, h.router, "PATCH", "/leads/"+leadID2, reqOpts{session: h.tokStaffA,
+		body: fmt.Sprintf(`{"status":"contacted","converted_user_id":%q}`, tenantUserID)})
+	if code != http.StatusOK || m["status"] != "converted" || m["converted_user_id"] != tenantUserID {
+		t.Fatalf("convert overrides status code=%d body=%s", code, raw)
+	}
+}
+
+func TestLeads_GetByPenyewaAndClientForbidden(t *testing.T) {
+	h := setup(t)
+	code, m, raw := doReq(t, h.router, "POST", "/leads/", reqOpts{client: "tok-dblead-a",
+		body: `{"name":"Sari","whatsapp":"0812000111"}`})
+	if code != http.StatusCreated {
+		t.Fatalf("seed lead code=%d body=%s", code, raw)
+	}
+	leadID, _ := m["id"].(string)
+
+	for _, tc := range []struct {
+		name string
+		o    reqOpts
+	}{
+		{"penyewa", reqOpts{session: h.tokTenantA}},
+		{"client", reqOpts{client: "tok-dblead-a"}},
+	} {
+		code, m, raw := doReq(t, h.router, "GET", "/leads/"+leadID, tc.o)
+		if code != http.StatusForbidden {
+			t.Fatalf("%s get lead code=%d body=%s want 403", tc.name, code, raw)
+		}
+		if c, _ := m["code"].(string); c == "" {
+			t.Fatalf("%s get lead missing error code body=%s", tc.name, raw)
+		}
 	}
 }

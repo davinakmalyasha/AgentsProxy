@@ -506,7 +506,10 @@ func main() {
 	// Google sign-in: GOOGLE_CLIENT_ID is the default audience;
 	// DBLESSING_GOOGLE_CLIENT_ID binds the dblessing tenant to its
 	// own audience so agency and kos tokens can never cross planes.
-	// Empty = disabled (password-only), never an error state.
+	// When DBLESSING_GOOGLE_CLIENT_ID is empty, dblessing sign-in
+	// falls back to GOOGLE_CLIENT_ID (never a boot error); if that is
+	// also empty, Google login is simply unavailable (password-only).
+	// See RUNBOOK §14 - do not ship prod relying on the fallback.
 	googleClients := map[string]string{}
 	if cfg.DblessingGoogleClientID != "" {
 		googleClients["dblessing"] = cfg.DblessingGoogleClientID

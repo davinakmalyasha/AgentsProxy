@@ -7,10 +7,10 @@
 // their rent at signing, so price edits never rewrite history.
 // The public pricing feature reads the same mirror.
 //
-// Authorization: reads = staff session or client token (business
-// data; occupied room numbers are operational detail, never public).
-// Type price edits + type/unit deletes = owner session + step-up.
-// Unit create/patch = staff session.
+// Authorization: reads = staff session only (owner/pegawai; occupied
+// room numbers are operational detail, never public and never exposed
+// to client tokens). Type price edits + type/unit deletes = owner
+// session + step-up. Unit create/patch = staff session.
 package rooms
 
 import (
@@ -66,8 +66,8 @@ type handler struct {
 	auth *authapi.Auth
 }
 
-// requireRead admits staff sessions and client tokens (business-data
-// tier). Penyewa/public are refused.
+// requireRead admits staff sessions only (owner/pegawai). Penyewa,
+// client tokens and public identities are refused.
 func requireRead(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
 	idn := dblshared.RequireIdentity(w, r)
 	if idn == nil {
@@ -77,7 +77,7 @@ func requireRead(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
 	case clientctx.RoleOwner, clientctx.RoleStaff:
 		return idn
 	default:
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return nil
 	}
 }
@@ -89,14 +89,14 @@ func requireStaff(w http.ResponseWriter, r *http.Request) *clientctx.Identity {
 func parseLimitOffset(w http.ResponseWriter, r *http.Request) (int, int, bool) {
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return 0, 0, false
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return 0, 0, false
 		}
 	}
@@ -154,7 +154,7 @@ func (h *handler) listTypes(w http.ResponseWriter, r *http.Request) {
 	idx := 2
 	if st := strings.TrimSpace(r.URL.Query().Get("status")); st != "" {
 		if st != "active" && st != "paused" {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 		where += " AND status = $" + strconv.Itoa(idx)
@@ -188,11 +188,11 @@ func (h *handler) listTypes(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -238,19 +238,19 @@ func (h *handler) createType(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.BasePriceIDR == nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "base_price_idr required")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "base_price_idr required")
 		return
 	}
 	if msg := validateTypeFields(req.Name, req.BasePriceIDR, req.Capacity, req.Status); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	if req.SizeM2 != nil && *req.SizeM2 < 0 {
-		records.WriteJSONError(w, http.StatusBadRequest, "size_m2 must be >= 0")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "size_m2 must be >= 0")
 		return
 	}
 	if strings.TrimSpace(req.PhotoURL) != "" && !dblshared.ValidImageURL(strings.TrimSpace(req.PhotoURL)) {
-		records.WriteJSONError(w, http.StatusBadRequest, "photo_url invalid")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "photo_url invalid")
 		return
 	}
 	code := ""
@@ -306,7 +306,7 @@ func (h *handler) createType(w http.ResponseWriter, r *http.Request) {
 		return dblshared.WriteAudit(r, tx, idn, "room_type.create", "room_type", out.ID, nil, out)
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusCreated, out)
@@ -338,10 +338,10 @@ func (h *handler) getType(w http.ResponseWriter, r *http.Request) {
 		})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -386,7 +386,7 @@ func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
 	var effectiveFrom *string
 	if req.EffectiveFrom != nil && strings.TrimSpace(*req.EffectiveFrom) != "" {
 		if _, err := time.Parse("2006-01-02", strings.TrimSpace(*req.EffectiveFrom)); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "effective_from must be YYYY-MM-DD")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "effective_from must be YYYY-MM-DD")
 			return
 		}
 		v := strings.TrimSpace(*req.EffectiveFrom)
@@ -487,16 +487,16 @@ func (h *handler) patchType(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if msg := validationMsg(err); msg != "" {
-			records.WriteJSONError(w, http.StatusBadRequest, msg)
+			dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
 		switch {
 		case errors.Is(err, errNoFields):
-			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
@@ -553,11 +553,11 @@ func (h *handler) deleteType(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errTypeInUse):
-			records.WriteJSONError(w, http.StatusConflict, "tipe kamar masih dipakai unit — tidak bisa dihapus")
+			dblshared.WriteJSONError(w, http.StatusConflict, "tipe kamar masih dipakai unit — tidak bisa dihapus")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
@@ -623,7 +623,7 @@ func (h *handler) listUnits(w http.ResponseWriter, r *http.Request) {
 	idx := 2
 	if s := strings.TrimSpace(r.URL.Query().Get("room_type_id")); s != "" {
 		if _, err := uuid.Parse(s); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
 			return
 		}
 		where += " AND r.room_type_id = $" + strconv.Itoa(idx) + "::uuid"
@@ -633,7 +633,7 @@ func (h *handler) listUnits(w http.ResponseWriter, r *http.Request) {
 	if s := strings.TrimSpace(r.URL.Query().Get("floor")); s != "" {
 		floor, err := strconv.Atoi(s)
 		if err != nil || floor < 1 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid floor")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid floor")
 			return
 		}
 		where += " AND r.floor = $" + strconv.Itoa(idx)
@@ -642,7 +642,7 @@ func (h *handler) listUnits(w http.ResponseWriter, r *http.Request) {
 	}
 	if st := strings.TrimSpace(r.URL.Query().Get("status")); st != "" {
 		if !validUnitStatuses[st] {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 		where += " AND r.status = $" + strconv.Itoa(idx)
@@ -651,7 +651,7 @@ func (h *handler) listUnits(w http.ResponseWriter, r *http.Request) {
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
 		if len(q) > 100 {
-			records.WriteJSONError(w, http.StatusBadRequest, "q too long")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "q too long")
 			return
 		}
 		pat := "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(q) + "%"
@@ -686,11 +686,11 @@ func (h *handler) listUnits(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -712,20 +712,20 @@ func (h *handler) createUnit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := uuid.Parse(strings.TrimSpace(req.RoomTypeID)); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
 		return
 	}
 	if req.Floor == nil || *req.Floor < 1 {
-		records.WriteJSONError(w, http.StatusBadRequest, "floor must be >= 1")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "floor must be >= 1")
 		return
 	}
 	number := strings.TrimSpace(req.RoomNumber)
 	if number == "" || len(number) > 32 {
-		records.WriteJSONError(w, http.StatusBadRequest, "room_number required")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "room_number required")
 		return
 	}
 	if strings.TrimSpace(req.PhotoURL) != "" && !dblshared.ValidImageURL(strings.TrimSpace(req.PhotoURL)) {
-		records.WriteJSONError(w, http.StatusBadRequest, "photo_url invalid")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "photo_url invalid")
 		return
 	}
 	var out roomUnitResp
@@ -765,11 +765,11 @@ func (h *handler) createUnit(w http.ResponseWriter, r *http.Request) {
 		var pgErr *pgconn.PgError
 		switch {
 		case errors.Is(err, errTypeNotFound):
-			records.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
 		case errors.As(err, &pgErr) && pgErr.Code == "23505":
-			records.WriteJSONError(w, http.StatusConflict, "nomor kamar sudah ada di lantai ini")
+			dblshared.WriteJSONError(w, http.StatusConflict, "nomor kamar sudah ada di lantai ini")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
@@ -802,10 +802,10 @@ func (h *handler) getUnit(w http.ResponseWriter, r *http.Request) {
 		})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -945,21 +945,21 @@ func (h *handler) patchUnit(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if msg := validationMsg(err); msg != "" {
-			records.WriteJSONError(w, http.StatusBadRequest, msg)
+			dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
 		var pgErr *pgconn.PgError
 		switch {
 		case errors.Is(err, errTypeNotFound):
-			records.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
 		case errors.Is(err, errNoFields):
-			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		case errors.As(err, &pgErr) && pgErr.Code == "23505":
-			records.WriteJSONError(w, http.StatusConflict, "nomor kamar sudah ada di lantai ini")
+			dblshared.WriteJSONError(w, http.StatusConflict, "nomor kamar sudah ada di lantai ini")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
@@ -1018,11 +1018,11 @@ func (h *handler) deleteUnit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errUnitInUse):
-			records.WriteJSONError(w, http.StatusConflict, "kamar masih ada penghuni aktif — tidak bisa dihapus")
+			dblshared.WriteJSONError(w, http.StatusConflict, "kamar masih ada penghuni aktif — tidak bisa dihapus")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}

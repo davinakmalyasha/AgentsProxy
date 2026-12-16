@@ -46,12 +46,21 @@ func todayWIBDate() string {
 // a correction (patch) recomputes it, and GET /expected previews
 // the live figure before staff count the drawer.
 func expectedCash(ctx context.Context, tx pgx.Tx, tenantID, date string) (int64, error) {
+	// Sargable WIB day range: confirmed_at >= 00:00 WIB and < next
+	// 00:00 WIB, so the partial confirmed-cash index covers the sum.
+	// (The old AT TIME ZONE cast on the column forced a scan.)
+	day, err := time.ParseInLocation("2006-01-02", date, wib)
+	if err != nil {
+		return 0, err
+	}
+	start := day.UTC()
+	end := day.AddDate(0, 0, 1).UTC()
 	var expected int64
-	err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_payments
 		 WHERE tenant_id = $1 AND status = 'confirmed' AND method = 'cash'
-		   AND (confirmed_at AT TIME ZONE 'Asia/Jakarta')::date = $2::date`,
-		tenantID, date).Scan(&expected)
+		   AND confirmed_at >= $2 AND confirmed_at < $3`,
+		tenantID, start, end).Scan(&expected)
 	return expected, err
 }
 
@@ -123,15 +132,15 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 	date := strings.TrimSpace(req.ClosingDate)
 	if _, err := time.Parse("2006-01-02", date); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "closing_date must be YYYY-MM-DD")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "closing_date must be YYYY-MM-DD")
 		return
 	}
 	if date > todayWIBDate() {
-		records.WriteJSONError(w, http.StatusBadRequest, "closing_date tidak boleh di masa depan")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "closing_date tidak boleh di masa depan")
 		return
 	}
 	if req.CountedCashIDR < 0 || len(req.Note) > 2000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "counted_cash_idr/note invalid")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "counted_cash_idr/note invalid")
 		return
 	}
 	var out closingResp
@@ -155,10 +164,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			records.WriteJSONError(w, http.StatusConflict, "closing for this date already exists")
+			dblshared.WriteJSONError(w, http.StatusConflict, "closing for this date already exists")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusCreated, out)
@@ -171,14 +180,14 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -187,7 +196,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	idx := 2
 	if s := strings.TrimSpace(r.URL.Query().Get("from")); s != "" {
 		if _, err := time.Parse("2006-01-02", s); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid from date")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid from date")
 			return
 		}
 		where += " AND closing_date >= $" + strconv.Itoa(idx) + "::date"
@@ -196,7 +205,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if s := strings.TrimSpace(r.URL.Query().Get("to")); s != "" {
 		if _, err := time.Parse("2006-01-02", s); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid to date")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid to date")
 			return
 		}
 		where += " AND closing_date <= $" + strconv.Itoa(idx) + "::date"
@@ -230,11 +239,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -257,11 +266,11 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.CountedCashIDR != nil && *req.CountedCashIDR < 0 {
-		records.WriteJSONError(w, http.StatusBadRequest, "counted_cash_idr must be >= 0")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "counted_cash_idr must be >= 0")
 		return
 	}
 	if req.Note != nil && len(*req.Note) > 2000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "note too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "note too long")
 		return
 	}
 	var out closingResp
@@ -309,13 +318,13 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errNotSubmitter):
-			records.WriteJSONError(w, http.StatusForbidden, "only the submitter or an owner may edit this closing")
+			dblshared.WriteJSONError(w, http.StatusForbidden, "only the submitter or an owner may edit this closing")
 		case errors.Is(err, errNoFields):
-			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
@@ -337,11 +346,11 @@ func (h *handler) expected(w http.ResponseWriter, r *http.Request) {
 	}
 	date := strings.TrimSpace(r.URL.Query().Get("date"))
 	if _, err := time.Parse("2006-01-02", date); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "closing_date must be YYYY-MM-DD")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "closing_date must be YYYY-MM-DD")
 		return
 	}
 	if date > todayWIBDate() {
-		records.WriteJSONError(w, http.StatusBadRequest, "closing_date tidak boleh di masa depan")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "closing_date tidak boleh di masa depan")
 		return
 	}
 	var expected int64
@@ -351,7 +360,7 @@ func (h *handler) expected(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{

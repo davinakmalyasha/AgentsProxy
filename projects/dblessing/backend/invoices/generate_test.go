@@ -234,3 +234,42 @@ func TestInvoices_SummaryExactTotals(t *testing.T) {
 		t.Fatalf("staff summary code=%d want 403", code)
 	}
 }
+
+func TestInvoices_PatchAndForeignReadRoleGates(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	seedLeaseSQL(t, h, h.schemaA, tenantA, "2026-12-01", 1500000)
+	code, m, raw := generate(t, h, h.tokOwnerA, `{"period_start":"2026-12-01","period_end":"2026-12-31"}`)
+	if code != http.StatusOK || m["generated"] != float64(1) {
+		t.Fatalf("generate code=%d body=%s", code, raw)
+	}
+	invID := m["invoice_ids"].([]any)[0].(string)
+
+	// Pegawai and penyewa may not patch invoices (owner+step-up only).
+	for _, tc := range []struct {
+		name string
+		o    reqOpts
+	}{
+		{"pegawai", reqOpts{session: h.tokStaffA, body: `{"due_date":"2026-12-10"}`}},
+		{"penyewa", reqOpts{session: h.tokTenantA, body: `{"due_date":"2026-12-10"}`}},
+	} {
+		code, m, raw := doReq(t, h.router, "PATCH", "/invoices/"+invID, tc.o)
+		if code != http.StatusForbidden {
+			t.Fatalf("%s patch code=%d body=%s want 403", tc.name, code, raw)
+		}
+		if c, _ := m["code"].(string); c == "" {
+			t.Fatalf("%s patch missing error code body=%s", tc.name, raw)
+		}
+	}
+
+	// Another penyewa cannot read tenant@a.test's invoice.
+	otherTok := h.tokTenantA + "-other"
+	testutil.SeedStaffSession(t, ctx, h.admin, h.schemaA, tenantA, "tenant2@a.test", "penyewa", otherTok)
+	code, m, raw = doReq(t, h.router, "GET", "/invoices/"+invID, reqOpts{session: otherTok})
+	if code != http.StatusNotFound {
+		t.Fatalf("foreign penyewa get invoice code=%d body=%s want 404", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("foreign penyewa get missing error code body=%s", raw)
+	}
+}

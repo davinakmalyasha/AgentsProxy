@@ -136,7 +136,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.Body) > 10000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "body too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "body too long")
 		return
 	}
 	audience := strings.TrimSpace(req.Audience)
@@ -144,14 +144,14 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		audience = "all"
 	}
 	if msg := validateAnn(req.Title, audience, req.Floor); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	publishedAt := time.Now().UTC()
 	if strings.TrimSpace(req.PublishedAt) != "" {
 		t, err := time.Parse(time.RFC3339, strings.TrimSpace(req.PublishedAt))
 		if err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "published_at must be RFC3339")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "published_at must be RFC3339")
 			return
 		}
 		publishedAt = t
@@ -160,18 +160,27 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if req.ExpiresAt != nil && strings.TrimSpace(*req.ExpiresAt) != "" {
 		t, err := time.Parse(time.RFC3339, strings.TrimSpace(*req.ExpiresAt))
 		if err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "expires_at must be RFC3339")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "expires_at must be RFC3339")
 			return
 		}
 		expiresAt = &t
 	}
 	if expiresAt != nil && !expiresAt.After(publishedAt) {
-		records.WriteJSONError(w, http.StatusBadRequest, "expires_at harus setelah published_at")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "expires_at harus setelah published_at")
 		return
 	}
 	pinned := req.Pinned != nil && *req.Pinned
+	// A notice that is live the moment it is created notifies the
+	// matching residents: one inbox row per active penyewa (audience
+	// all, or with an active lease on the target floor) plus a
+	// best-effort push after commit. Future-dated (scheduled) notices
+	// simply appear on the board when due and do not queue a ping.
+	now := time.Now()
+	live := !publishedAt.After(now) && (expiresAt == nil || expiresAt.After(now))
 	var out announcementResp
+	var pushJobs []dblshared.PushJob
 	err := records.WithTenantTx(r.Context(), h.pool, idn.TenantID(), func(tx pgx.Tx) error {
+		pushJobs = nil // deadlock retry re-runs the closure
 		var createdAt, updatedAt time.Time
 		var pub time.Time
 		var exp *time.Time
@@ -193,13 +202,73 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		}
 		out.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 		out.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+		if live {
+			// audience=all reaches every active penyewa (leased or not,
+			// matching visibleWhere); floor targeting needs an active
+			// lease on that floor, hence the LEFT JOINs + predicate.
+			rows, err := tx.Query(r.Context(), `
+				SELECT DISTINCT u.id::text
+				  FROM dblessing_users u
+				  LEFT JOIN dblessing_leases l ON l.user_id = u.id AND l.tenant_id = u.tenant_id AND l.status = 'active'
+				  LEFT JOIN dblessing_rooms r ON r.id = l.room_id AND r.tenant_id = l.tenant_id
+				 WHERE u.tenant_id = $1 AND u.role = 'penyewa' AND u.is_active
+				   AND ($2 = 'all' OR r.floor = $3)
+				 ORDER BY 1`, idn.TenantID(), audience, req.Floor)
+			if err != nil {
+				return err
+			}
+			var uids []string
+			for rows.Next() {
+				var uid string
+				if err := rows.Scan(&uid); err != nil {
+					rows.Close()
+					return err
+				}
+				uids = append(uids, uid)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return err
+			}
+			rows.Close()
+			notifTitle := "Pengumuman: " + truncateRunes(out.Title, 120)
+			notifBody := truncateRunes(strings.TrimSpace(out.Body), 240)
+			if notifBody == "" {
+				notifBody = "Buka portal untuk membaca pengumuman."
+			}
+			pushTitle := truncateRunes(out.Title, 80)
+			for _, uid := range uids {
+				dedupe := "announcement:" + out.ID + ":inbox"
+				if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), uid,
+					"announcement", notifTitle, notifBody, "/penghuni/pengumuman", dedupe); err != nil {
+					return err
+				}
+				pushJobs = append(pushJobs, dblshared.PushJob{
+					UserID: uid, Title: pushTitle, Body: notifBody,
+					URL: "/penghuni/pengumuman", Tag: dedupe,
+				})
+			}
+		}
 		return dblshared.WriteAudit(r, tx, idn, "announcement.create", "announcement", out.ID, nil, out)
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
+	if len(pushJobs) > 0 {
+		dblshared.DispatchPush(r.Context(), h.pool, idn.TenantID(), pushJobs)
+	}
 	records.WriteJSON(w, http.StatusCreated, out)
+}
+
+// truncateRunes bounds a string to max runes without splitting a
+// multi-byte character (notification/push payloads stay small).
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
@@ -208,25 +277,35 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !isStaff(idn) && idn.Role != "penyewa" {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	where, args := visibleWhere(idn)
 	idx := len(args) + 1
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
 	where += " AND deleted_at IS NULL"
+	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
+		if len(q) > 200 {
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "q too long")
+			return
+		}
+		pat := "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(q) + "%"
+		where += " AND (title ILIKE $" + strconv.Itoa(idx) + " ESCAPE '\\' OR body ILIKE $" + strconv.Itoa(idx) + " ESCAPE '\\')"
+		args = append(args, pat)
+		idx++
+	}
 	countArgs := append([]any{}, args...)
 	listSQL := "SELECT " + annCols + " FROM dblessing_announcements WHERE " + where +
 		" ORDER BY pinned DESC, published_at DESC, id DESC LIMIT $" + strconv.Itoa(idx) +
@@ -255,11 +334,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -269,7 +348,7 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !isStaff(idn) && idn.Role != "penyewa" {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	id := chi.URLParam(r, "id")
@@ -295,10 +374,10 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 		})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -481,15 +560,15 @@ func validationMsg(err error) string {
 
 func writeAnnErr(w http.ResponseWriter, err error) {
 	if msg := validationMsg(err); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	switch {
 	case errors.Is(err, errNoFields):
-		records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 	case errors.Is(err, pgx.ErrNoRows):
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 	default:
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 	}
 }

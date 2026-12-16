@@ -145,13 +145,13 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Role != nil && strings.ToLower(strings.TrimSpace(*req.Role)) != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusBadRequest,
+		dblshared.WriteJSONError(w, http.StatusBadRequest,
 			"only penyewa accounts can be created here; pegawai goes through /v1/auth/register")
 		return
 	}
 	email, ok := normalizeEmail(req.Email)
 	if !ok {
-		records.WriteJSONError(w, http.StatusBadRequest, "email invalid")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "email invalid")
 		return
 	}
 	// Empty password = Google-only account: created with a NULL hash
@@ -161,20 +161,20 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	googleOnly := req.Password == ""
 	if !googleOnly && !validPassword(req.Password) {
 		if len(req.Password) < 8 {
-			records.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
 		} else {
-			records.WriteJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		}
 		return
 	}
 	fullName := strings.TrimSpace(req.FullName)
 	if fullName == "" || len(fullName) > 200 {
-		records.WriteJSONError(w, http.StatusBadRequest, "full_name required")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "full_name required")
 		return
 	}
 	phone := strings.TrimSpace(req.Phone)
 	if len(phone) > 32 {
-		records.WriteJSONError(w, http.StatusBadRequest, "phone too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "phone too long")
 		return
 	}
 	code := ""
@@ -188,7 +188,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if !googleOnly {
 		h, err := authapi.HashPassword(req.Password)
 		if err != nil {
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 			return
 		}
 		hash = h
@@ -218,10 +218,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			records.WriteJSONError(w, http.StatusConflict, "email already registered")
+			dblshared.WriteJSONError(w, http.StatusConflict, "email already registered")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusCreated, created)
@@ -240,30 +240,30 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	isOwner := idn.Role == clientctx.RoleOwner
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff {
-		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "staff session required")
 		return
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
 	role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
 	if role != "" && role != clientctx.RoleOwner && role != clientctx.RoleStaff && role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid role filter")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid role filter")
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if len(q) > 200 {
-		records.WriteJSONError(w, http.StatusBadRequest, "q too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "q too long")
 		return
 	}
 
@@ -315,11 +315,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -329,7 +329,7 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "staff session required")
 		return
 	}
 	id := chi.URLParam(r, "id")
@@ -337,7 +337,7 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 	// 404 so existence of other accounts is not leaked.
 	if idn.Role != clientctx.RoleOwner {
 		if !sameUUID(id, idn.UserID) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
 	}
@@ -361,10 +361,10 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 		})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -412,14 +412,14 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "staff session required")
 		return
 	}
 	id := chi.URLParam(r, "id")
 	isOwner := idn.Role == clientctx.RoleOwner
 	isSelf := sameUUID(id, idn.UserID)
 	if !isOwner && !isSelf {
-		records.WriteJSONError(w, http.StatusForbidden, "can only modify your own account")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "can only modify your own account")
 		return
 	}
 
@@ -428,18 +428,18 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Role != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "role changes are not supported here")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "role changes are not supported here")
 		return
 	}
 	// Tier allowlists (presence-based: sending a forbidden field at
 	// all is refused, even with its current value).
 	if !isOwner {
 		if req.Email != nil || req.IsActive != nil || req.PasswordLoginEnabled != nil || req.UnlinkGoogle != nil {
-			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
+			dblshared.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
 			return
 		}
 		if idn.Role == dblauth.RolePenyewa && req.FullName != nil {
-			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
+			dblshared.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
 			return
 		}
 		// Penyewa password rotation is handled inside the tx: with
@@ -448,36 +448,36 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		// penyewa with no password yet takes the initial-set path.
 	}
 	if req.FullName != nil && (strings.TrimSpace(*req.FullName) == "" || len(*req.FullName) > 200) {
-		records.WriteJSONError(w, http.StatusBadRequest, "full_name invalid")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "full_name invalid")
 		return
 	}
 	if req.Phone != nil && len(*req.Phone) > 32 {
-		records.WriteJSONError(w, http.StatusBadRequest, "phone too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "phone too long")
 		return
 	}
 	var newEmail string
 	if req.Email != nil {
 		e, ok := normalizeEmail(*req.Email)
 		if !ok {
-			records.WriteJSONError(w, http.StatusBadRequest, "email invalid")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "email invalid")
 			return
 		}
 		newEmail = e
 	}
 	if req.Password != nil && !validPassword(*req.Password) {
 		if len(*req.Password) < 8 {
-			records.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "password must be at least 8 characters")
 		} else {
-			records.WriteJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "password must be at most 72 bytes")
 		}
 		return
 	}
 	if req.IsActive != nil && !*req.IsActive && isSelf {
-		records.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate your own account")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate your own account")
 		return
 	}
 	if req.PasswordLoginEnabled != nil && !*req.PasswordLoginEnabled && isSelf {
-		records.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on your own account")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on your own account")
 		return
 	}
 	// Step-up: owner always; non-owner when rotating a password -
@@ -519,7 +519,7 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		var err error
 		newHash, err = authapi.HashPassword(*req.Password)
 		if err != nil {
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 			return
 		}
 	}
@@ -677,21 +677,21 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		var pgErr *pgconn.PgError
 		switch {
 		case errors.Is(err, errLastOwner):
-			records.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate the last active owner")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "cannot deactivate the last active owner")
 		case errors.Is(err, errLastPasswordOwner):
-			records.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on the last password-capable owner")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "cannot disable password login on the last password-capable owner")
 		case errors.Is(err, errFieldNotAllowed):
-			records.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
+			dblshared.WriteJSONError(w, http.StatusForbidden, "field not allowed for your role")
 		case errors.Is(err, errCurrentPasswordRequired):
-			records.WriteJSONError(w, http.StatusBadRequest, "current password required or invalid")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "current password required or invalid")
 		case errors.Is(err, errNoFields):
-			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		case errors.As(err, &pgErr) && pgErr.Code == "23505":
-			records.WriteJSONError(w, http.StatusConflict, "email already registered")
+			dblshared.WriteJSONError(w, http.StatusConflict, "email already registered")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
@@ -706,7 +706,7 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		}
 		if revokeErr != nil {
 			slog.Error("users: revoke sessions failed", "tenant", idn.TenantID(), "user", id, "err", revokeErr)
-			records.WriteJSONError(w, http.StatusInternalServerError, "updated but session revocation failed; retry the change")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "updated but session revocation failed; retry the change")
 			return
 		}
 	}

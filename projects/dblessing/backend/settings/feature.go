@@ -140,7 +140,7 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 			return nil
 		})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -211,7 +211,7 @@ func validatePatch(req *patchReq) string {
 		{"hero_image_url", req.HeroImageURL}, {"qris_image_url", req.QRISImageURL},
 	} {
 		if u.v != nil && strings.TrimSpace(*u.v) != "" && !validImageURL(strings.TrimSpace(*u.v)) {
-			return u.name + " must be an https URL or site-relative path"
+			return u.name + "_invalid"
 		}
 	}
 	caps := []struct {
@@ -226,7 +226,7 @@ func validatePatch(req *patchReq) string {
 	}
 	for _, c := range caps {
 		if c.v != nil && len(*c.v) > c.max {
-			return c.name + " too long"
+			return c.name + "_too_long"
 		}
 	}
 	if len(req.GalleryURLs) > 0 && string(req.GalleryURLs) != "null" {
@@ -309,12 +309,12 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if msg := validatePatch(&req); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	isOwner := idn.Role == clientctx.RoleOwner
 	if !isOwner && req.paymentFieldsPresent() {
-		records.WriteJSONError(w, http.StatusForbidden, "payment instructions and fee policy are owner only")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "payment instructions and fee policy are owner only")
 		return
 	}
 	// Owner patches always step up; pegawai cosmetic patches skip it
@@ -423,10 +423,10 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, errNoFields) {
-			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)

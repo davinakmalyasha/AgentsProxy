@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
@@ -26,7 +27,7 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if msg := validateRecordReq(&req); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	var proofID *string
@@ -68,21 +69,38 @@ func (h *handler) staffRecord(w http.ResponseWriter, r *http.Request) {
 		if proofID != nil {
 			// Same document discipline as claims: the proof must be
 			// a payment_proof owned by the invoice tenant or by the
-			// recording staff member (uploads against an invoice set
-			// owner = invoice user; desk uploads set owner = staff).
-			var docKind string
+			// recording staff member. Desk uploads with no invoice
+			// are owned by the uploading staff member and may be
+			// attached by ANY active staff/owner of the same tenant
+			// (hand-off between shifts).
+			var docKind, uploadedBy string
 			var docOwner *string
 			err := tx.QueryRow(r.Context(), `
-				SELECT kind, owner_user_id::text FROM dblessing_documents
+				SELECT kind, owner_user_id::text, uploaded_by FROM dblessing_documents
 				 WHERE id = $1::uuid AND tenant_id = $2 AND deleted_at IS NULL`,
-				*proofID, idn.TenantID()).Scan(&docKind, &docOwner)
+				*proofID, idn.TenantID()).Scan(&docKind, &docOwner, &uploadedBy)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return errProofNotOwned
 			}
 			if err != nil {
 				return err
 			}
-			if docKind != "payment_proof" || docOwner == nil || (*docOwner != invUser && *docOwner != idn.UserID) {
+			allowed := docKind == "payment_proof" && docOwner != nil &&
+				(*docOwner == invUser || *docOwner == idn.UserID)
+			if docKind == "payment_proof" && !allowed {
+				if _, perr := uuid.Parse(uploadedBy); perr == nil {
+					var staffUpload bool
+					if qerr := tx.QueryRow(r.Context(), `
+						SELECT EXISTS(SELECT 1 FROM dblessing_users
+						 WHERE id = $1::uuid AND tenant_id = $2
+						   AND role IN ('owner','pegawai') AND is_active)`,
+						uploadedBy, idn.TenantID()).Scan(&staffUpload); qerr != nil {
+						return qerr
+					}
+					allowed = staffUpload
+				}
+			}
+			if !allowed {
 				return errProofNotOwned
 			}
 		}
@@ -141,7 +159,7 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
 		return
 	}
 	var req recordReq
@@ -149,11 +167,11 @@ func (h *handler) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if msg := validateRecordReq(&req); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	if strings.TrimSpace(req.ProofDocumentID) == "" {
-		records.WriteJSONError(w, http.StatusBadRequest, "proof_document_id required for claims")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "proof_document_id required for claims")
 		return
 	}
 	proofID := strings.TrimSpace(req.ProofDocumentID)
@@ -322,7 +340,7 @@ func (h *handler) decline(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" || len(reason) > 1000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "reason required (max 1000 chars)")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "reason required (max 1000 chars)")
 		return
 	}
 	var out paymentResp
@@ -396,7 +414,7 @@ func (h *handler) voidPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
-		records.WriteJSONError(w, http.StatusBadRequest, "reason required for void")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "reason required for void")
 		return
 	}
 	code := ""
@@ -474,28 +492,28 @@ var (
 func writePaymentErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errInvoiceNotFound):
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, pgx.ErrNoRows):
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, errInvoiceVoid):
-		records.WriteJSONError(w, http.StatusConflict, "invoice is void")
+		dblshared.WriteJSONError(w, http.StatusConflict, "invoice is void")
 	case errors.Is(err, errExceedsRemaining):
-		records.WriteJSONError(w, http.StatusBadRequest, "amount exceeds remaining balance")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "amount exceeds remaining balance")
 	case errors.Is(err, errIdempotencyMismatch):
-		records.WriteJSONError(w, http.StatusConflict, "idempotency key already used for a different payment")
+		dblshared.WriteJSONError(w, http.StatusConflict, "idempotency key already used for a different payment")
 	case errors.Is(err, errProofNotOwned):
-		records.WriteJSONError(w, http.StatusBadRequest, "proof_document_id invalid")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "proof_document_id invalid")
 	case errors.Is(err, errPaymentNotPending):
-		records.WriteJSONError(w, http.StatusConflict, "payment is not pending")
+		dblshared.WriteJSONError(w, http.StatusConflict, "payment is not pending")
 	case errors.Is(err, errPaymentNotConfirmed):
-		records.WriteJSONError(w, http.StatusConflict, "payment is not confirmed")
+		dblshared.WriteJSONError(w, http.StatusConflict, "payment is not confirmed")
 	case errors.Is(err, errInconsistentPaid):
-		records.WriteJSONError(w, http.StatusConflict, "invoice paid total is inconsistent")
+		dblshared.WriteJSONError(w, http.StatusConflict, "invoice paid total is inconsistent")
 	default:
 		if msg := validationMsg(err); msg != "" {
-			records.WriteJSONError(w, http.StatusBadRequest, msg)
+			dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 	}
 }

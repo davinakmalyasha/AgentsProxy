@@ -62,18 +62,12 @@ return {0, 1}
 `)
 
 func (c *redisConfirmer) TakeIfMatch(ctx context.Context, key string, match func(stored string) bool) (bool, bool, error) {
-	// The confirmer stores "hash|turn"; matching needs the stored
-	// value, so fetch it via the script's compare by first reading
-	// through a GET-less path is impossible — instead the script
-	// receives the expected value computed by the caller through
-	// matchTransform. We implement match by evaluating it against a
-	// candidate fetched inside the script via a Lua-side callback is
-	// not available; go-redis scripts cannot call Go. So: GET here,
-	// then run the atomic compare-and-delete script with the exact
-	// stored value as ARGV[1] when match(stored) is true. The race
-	// window between GET and EVAL is closed by the script itself:
-	// if another actor consumed/changed the key in between, the
-	// script's compare fails and nothing executes twice.
+	// Lua cannot call Go, so the predicate runs here on a plain GET
+	// and the atomic compare-and-delete script then receives the
+	// exact stored value as ARGV[1]. The GET→EVAL race is closed by
+	// the script itself: if a racing turn consumed or changed the
+	// key in between, the script reports "not found" (res[1]==0) or
+	// "changed" (res[1]==1) and nothing executes twice.
 	v, err := c.rdb.Get(ctx, key).Result()
 	if err == redis.Nil {
 		return false, false, nil
@@ -86,14 +80,23 @@ func (c *redisConfirmer) TakeIfMatch(ctx context.Context, key string, match func
 	}
 	res, err := takeIfMatchScript.Run(ctx, c.rdb, []string{key}, v).Int64Slice()
 	if err != nil {
-		return false, true, err
+		return false, false, err
 	}
-	if len(res) == 2 && res[0] == 1 {
+	if len(res) != 2 {
+		// Unexpected script reply: refuse safely as a mismatch.
+		return false, true, nil
+	}
+	switch {
+	case res[0] == 1:
 		return true, true, nil
+	case res[1] == 0:
+		// Key vanished between GET and EVAL (expired or already
+		// redeemed by a racing turn): not found, not a mismatch —
+		// the user gets the "expired/unknown, mint a new one" copy.
+		return false, false, nil
+	default:
+		return false, true, nil
 	}
-	// Lost a race (entry changed between GET and EVAL): treat as
-	// found-but-not-matched so the caller refuses safely.
-	return false, true, nil
 }
 
 // memoryConfirmer is the in-process store for Redis-less boots and

@@ -70,7 +70,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	idx := 2
 	if s := strings.TrimSpace(r.URL.Query().Get("room_type_id")); s != "" {
 		if _, err := uuid.Parse(s); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
 			return
 		}
 		where += " AND rt.id = $" + strconv.Itoa(idx) + "::uuid"
@@ -81,7 +81,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if s := strings.TrimSpace(r.URL.Query().Get("floor")); s != "" {
 		floor, err := strconv.Atoi(s)
 		if err != nil || floor < 1 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid floor")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid floor")
 			return
 		}
 		roomWhere += " AND r.floor = $" + strconv.Itoa(idx)
@@ -129,7 +129,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			return rows.Err()
 		})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	if idn.IsPublic() {

@@ -38,15 +38,33 @@ func RequireIdentity(w http.ResponseWriter, r *http.Request) *clientctx.Identity
 	if idn == nil {
 		return nil
 	}
-	if idn.MustChangePassword && !isPasswordChangePath(r) {
-		records.WriteJSONError(w, http.StatusForbidden, "password change required")
+	if idn.MustChangePassword && !isSelfPasswordPatch(r, idn) {
+		WriteJSONError(w, http.StatusForbidden, "password change required")
 		return nil
 	}
 	return idn
 }
 
-func isPasswordChangePath(r *http.Request) bool {
-	return r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/users/")
+// isSelfPasswordPatch admits exactly the caller's own
+// PATCH .../users/{own-id} route while forced rotation is pending.
+// Matching only on "/users/" would let a flagged owner account patch
+// OTHER users (owner tier allows it) before ever rotating its own
+// temporary password.
+func isSelfPasswordPatch(r *http.Request, idn *clientctx.Identity) bool {
+	if r.Method != http.MethodPatch || idn == nil || idn.UserID == "" {
+		return false
+	}
+	path := strings.TrimRight(r.URL.Path, "/")
+	const marker = "/users/"
+	i := strings.LastIndex(path, marker)
+	if i < 0 {
+		return false
+	}
+	id := path[i+len(marker):]
+	if id == "" || strings.Contains(id, "/") {
+		return false
+	}
+	return strings.EqualFold(id, idn.UserID)
 }
 
 // RequireStaffSession admits a real owner or pegawai SESSION. Client
@@ -58,7 +76,7 @@ func RequireStaffSession(w http.ResponseWriter, r *http.Request) *clientctx.Iden
 		return nil
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff {
-		records.WriteJSONError(w, http.StatusForbidden, "staff session required")
+		WriteJSONError(w, http.StatusForbidden, "staff session required")
 		return nil
 	}
 	return idn
@@ -73,7 +91,7 @@ func RequireStaffOwner(w http.ResponseWriter, r *http.Request) *clientctx.Identi
 		return nil
 	}
 	if !idn.IsStaffOwner() {
-		records.WriteJSONError(w, http.StatusForbidden, "owner session required")
+		WriteJSONError(w, http.StatusForbidden, "owner session required")
 		return nil
 	}
 	return idn
@@ -86,41 +104,41 @@ func RequireStaffOwner(w http.ResponseWriter, r *http.Request) *clientctx.Identi
 // when platform auth is not wired (nil).
 func RequireStepUp(auth *authapi.Auth, w http.ResponseWriter, r *http.Request, idn *clientctx.Identity, code string) bool {
 	if auth == nil {
-		records.WriteJSONError(w, http.StatusServiceUnavailable, "auth unavailable")
+		WriteJSONError(w, http.StatusServiceUnavailable, "auth unavailable")
 		return false
 	}
 	if idn == nil || idn.UserID == "" {
-		records.WriteJSONError(w, http.StatusUnauthorized, "identity not resolved")
+		WriteJSONError(w, http.StatusUnauthorized, "identity not resolved")
 		return false
 	}
 	tok := strings.TrimSpace(r.Header.Get("X-Session-Token"))
 	recent, err := auth.SessionRecent(r.Context(), tok)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return false
 	}
 	if !recent {
-		records.WriteJSONError(w, http.StatusUnauthorized, "recent authentication required")
+		WriteJSONError(w, http.StatusUnauthorized, "recent authentication required")
 		return false
 	}
 	enabled, err := auth.MFAEnabled(r.Context(), idn.TenantID(), idn.UserID)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return false
 	}
 	if enabled {
 		ok, err := auth.VerifyMFACode(r.Context(), idn.TenantID(), idn.UserID, code)
 		if errors.Is(err, authapi.ErrMFATooManyAttempts) {
-			records.WriteJSONError(w, http.StatusTooManyRequests, "too many MFA attempts; try again later")
+			WriteJSONError(w, http.StatusTooManyRequests, "too many MFA attempts; try again later")
 			return false
 		}
 		if err != nil {
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			WriteJSONError(w, http.StatusInternalServerError, "internal")
 			return false
 		}
 		if !ok {
 			auth.RecordStepUpFailure(r, idn.TenantID(), idn.Email)
-			records.WriteJSONError(w, http.StatusUnauthorized, "MFA code invalid or required")
+			WriteJSONError(w, http.StatusUnauthorized, "MFA code invalid or required")
 			return false
 		}
 	}
@@ -134,11 +152,11 @@ func DecodeStrict(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid json")
+		WriteJSONError(w, http.StatusBadRequest, "invalid json")
 		return false
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid json")
+		WriteJSONError(w, http.StatusBadRequest, "invalid json")
 		return false
 	}
 	return true

@@ -7,6 +7,12 @@
 .env.*.local
 .env.test
 .env.staging
+# Key/certificate material (TLS, DB client certs, encrypted credentials)
+*.pem
+*.key
+*.p12
+*.pfx
+*.age
 
 # Vercel project link state (project/team ids — not a secret, but never needed)
 .vercel/

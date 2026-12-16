@@ -65,6 +65,35 @@ func TestAgentToolRolesMatrix(t *testing.T) {
 			t.Errorf("tool %s role owner: present=false want true", tool)
 		}
 	}
+
+	// The matrix must cover every dblessing-registered tool both ways:
+	// a newly registered tool can't silently skip the role assertions,
+	// and a removed tool can't linger as a phantom matrix entry.
+	// Platform-global tools (empty tenant, e.g. tenant_info) are
+	// appended to every tenant and are not part of this project matrix.
+	projectNames := map[string]bool{}
+	for _, t := range agentstools.AllTools(nil) {
+		if t.Tenant == "dblessing" {
+			projectNames[t.Name] = true
+		}
+	}
+	ownerNames := map[string]bool{}
+	for _, n := range agentstools.NewToolSetFor(nil, "dblessing", "owner").Names() {
+		ownerNames[n] = true
+	}
+	for name := range projectNames {
+		if _, ok := matrix[name]; !ok {
+			t.Errorf("tool %s is registered but missing from the role matrix", name)
+		}
+		if !ownerNames[name] {
+			t.Errorf("tool %s registered for dblessing but not offered to owner", name)
+		}
+	}
+	for name := range matrix {
+		if !projectNames[name] {
+			t.Errorf("role matrix lists %s which is not registered for dblessing", name)
+		}
+	}
 }
 
 func setupToolDB(t *testing.T) (tool agentstools.Tool, admin *pgxpool.Pool, schema, tenant string, pool *pgxpool.Pool) {

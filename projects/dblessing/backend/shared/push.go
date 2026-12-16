@@ -59,7 +59,7 @@ func DispatchPush(ctx context.Context, pool *pgxpool.Pool, tenantID string, jobs
 	err := records.WithTenantTx(ctx, pool, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT id::text, email FROM dblessing_users
-			 WHERE tenant_id = $1 AND is_active AND id::text = ANY($2)`,
+			 WHERE tenant_id = $1 AND is_active AND id = ANY($2::uuid[])`,
 			tenantID, ids)
 		if err != nil {
 			return err

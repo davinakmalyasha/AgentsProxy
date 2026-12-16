@@ -98,7 +98,7 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request) {
 				&out.FacilitiesPublic, &out.FAQ)
 		})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	if idn.IsPublic() {
