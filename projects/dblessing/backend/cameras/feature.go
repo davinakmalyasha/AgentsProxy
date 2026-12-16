@@ -110,11 +110,11 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 	label := strings.TrimSpace(req.Label)
 	if label == "" || len(label) > 200 {
-		records.WriteJSONError(w, http.StatusBadRequest, "label required")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "label required")
 		return
 	}
 	if req.Floor == nil || *req.Floor < 1 {
-		records.WriteJSONError(w, http.StatusBadRequest, "floor must be >= 1")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "floor must be >= 1")
 		return
 	}
 	status := strings.TrimSpace(req.Status)
@@ -122,7 +122,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		status = "unknown"
 	}
 	if !validCameraStatuses[status] {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid status")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status")
 		return
 	}
 	var out cameraResp
@@ -139,7 +139,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return dblshared.WriteAudit(r, tx, idn, "camera.create", "camera", out.ID, nil, out)
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusCreated, out)
@@ -152,14 +152,14 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -168,7 +168,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	idx := 2
 	if st := strings.TrimSpace(r.URL.Query().Get("status")); st != "" {
 		if !validCameraStatuses[st] {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 		where += " AND status = $" + strconv.Itoa(idx)
@@ -178,7 +178,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if s := strings.TrimSpace(r.URL.Query().Get("floor")); s != "" {
 		floor, err := strconv.Atoi(s)
 		if err != nil || floor < 1 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid floor")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid floor")
 			return
 		}
 		where += " AND floor = $" + strconv.Itoa(idx)
@@ -212,11 +212,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -399,11 +399,11 @@ func (h *handler) check(w http.ResponseWriter, r *http.Request) {
 	}
 	status := strings.TrimSpace(req.Status)
 	if status != "online" && status != "offline" && status != "maintenance" {
-		records.WriteJSONError(w, http.StatusBadRequest, "status must be online/offline/maintenance")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "status must be online/offline/maintenance")
 		return
 	}
 	if len(req.Note) > 2000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "note too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "note too long")
 		return
 	}
 	var out checkResp
@@ -458,14 +458,14 @@ func (h *handler) listChecks(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -502,11 +502,11 @@ func (h *handler) listChecks(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -526,15 +526,15 @@ func validationMsg(err error) string {
 
 func writeCameraErr(w http.ResponseWriter, err error) {
 	if msg := validationMsg(err); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	switch {
 	case errors.Is(err, errNoFields):
-		records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 	case errors.Is(err, pgx.ErrNoRows):
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 	default:
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 	}
 }

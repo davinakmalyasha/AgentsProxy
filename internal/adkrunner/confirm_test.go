@@ -157,6 +157,147 @@ func TestRedisConfirmer_Integration(t *testing.T) {
 	}
 }
 
+// Redis confirmer hardening: Store must set the 5-minute TTL, a key
+// that expires is "not found" (not a mismatch), two racing redemptions
+// yield exactly one match, and Redis failures surface as errors so the
+// caller refuses safely.
+func TestRedisConfirmer_TTLExpiryRaceAndErrors(t *testing.T) {
+	url := os.Getenv("TEST_REDIS_URL")
+	if url == "" {
+		t.Skip("TEST_REDIS_URL not set — skipping redis confirmer test")
+	}
+	opt, err := redis.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(opt)
+	defer rdb.Close()
+	c := &redisConfirmer{rdb: rdb}
+	ctx := context.Background()
+
+	// Store sets a bounded TTL (regression guard: a persistent key
+	// would let a leaked token be redeemed forever).
+	key := confirmKey("confirmtest", "owner@a.test", "ttl-check")
+	t.Cleanup(func() { _ = rdb.Del(ctx, key) })
+	if err := c.Store(ctx, key, "hash|turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	ttl, err := rdb.PTTL(ctx, key).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ttl <= 0 || ttl > pendingConfirmTTL {
+		t.Fatalf("PTTL=%v want in (0, %v]", ttl, pendingConfirmTTL)
+	}
+
+	// Real Redis expiry: after the TTL elapses the entry is not found.
+	expKey := confirmKey("confirmtest", "owner@a.test", "short-ttl")
+	t.Cleanup(func() { _ = rdb.Del(ctx, expKey) })
+	if err := rdb.Set(ctx, expKey, "hash|turn-1", 30*time.Millisecond).Err(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	matched, found, err := c.TakeIfMatch(ctx, expKey, func(string) bool { return true })
+	if err != nil || matched || found {
+		t.Fatalf("expired key: matched=%v found=%v err=%v want false/false/nil", matched, found, err)
+	}
+
+	// Racing redemptions of one token: exactly one wins and the key
+	// is deleted (single-use even under concurrency).
+	raceKey := confirmKey("confirmtest", "owner@a.test", "race-token")
+	t.Cleanup(func() { _ = rdb.Del(ctx, raceKey) })
+	if err := c.Store(ctx, raceKey, "hash|turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	const racers = 4
+	results := make(chan bool, racers)
+	for i := 0; i < racers; i++ {
+		go func() {
+			ok, _, _ := c.TakeIfMatch(ctx, raceKey, func(s string) bool { return s == "hash|turn-1" })
+			results <- ok
+		}()
+	}
+	wins := 0
+	for i := 0; i < racers; i++ {
+		if <-results {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("racing redemptions: %d wins, want exactly 1", wins)
+	}
+	if exists, _ := rdb.Exists(ctx, raceKey).Result(); exists != 0 {
+		t.Fatalf("key survived a successful redemption")
+	}
+
+	// Redis down: Store/TakeIfMatch return errors (caller fails closed).
+	bad := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 150 * time.Millisecond, MaxRetries: -1})
+	defer bad.Close()
+	badC := &redisConfirmer{rdb: bad}
+	badKey := confirmKey("confirmtest", "owner@a.test", "bad")
+	if err := badC.Store(ctx, badKey, "hash|turn-1"); err == nil {
+		t.Fatal("Store on unreachable redis returned nil error")
+	}
+	if _, _, err := badC.TakeIfMatch(ctx, badKey, func(string) bool { return true }); err == nil {
+		t.Fatal("TakeIfMatch on unreachable redis returned nil error")
+	}
+}
+
+type failingConfirmer struct{}
+
+func (failingConfirmer) Store(context.Context, string, string) error {
+	return fmt.Errorf("store down")
+}
+func (failingConfirmer) TakeIfMatch(context.Context, string, func(string) bool) (bool, bool, error) {
+	return false, false, fmt.Errorf("store down")
+}
+
+// A broken pending-action store fails closed with the Indonesian
+// refusal copy on both mint and redeem paths.
+func TestCheckConfirmation_StoreErrorsFailClosed(t *testing.T) {
+	confirmer := failingConfirmer{}
+	args := map[string]any{"invoice_id": "inv-1", "amount_idr": float64(1500000)}
+	ctx := turnCtx("owner@a.test", "turn-1")
+	proceed, res := checkConfirmation(ctx, confirmer, "dblessing", "record_rent_payment", args, normOf(t, args))
+	if proceed {
+		t.Fatal("Store failure proceeded")
+	}
+	if !strings.Contains(res, "tidak dapat membuat token") {
+		t.Fatalf("mint failure copy=%q", res)
+	}
+	replay := withToken(map[string]any{"invoice_id": "inv-1", "amount_idr": float64(1500000)}, strings.Repeat("a", 32))
+	proceed, res = checkConfirmation(turnCtx("owner@a.test", "turn-2"), confirmer, "dblessing", "record_rent_payment", replay, normOf(t, replay))
+	if proceed {
+		t.Fatal("TakeIfMatch failure proceeded")
+	}
+	if !strings.Contains(res, "verifikasi konfirmasi gagal") {
+		t.Fatalf("redeem failure copy=%q", res)
+	}
+}
+
+// The in-process store sweeps expired entries once it grows past the
+// opportunistic threshold so dev/single-instance boots don't leak.
+func TestMemoryConfirmer_Sweep(t *testing.T) {
+	c := newMemoryConfirmer()
+	c.mu.Lock()
+	for i := 0; i < 300; i++ {
+		k := fmt.Sprintf("old-%d", i)
+		c.entries[k] = memoryEntry{value: "x", expires: time.Now().Add(-time.Minute)}
+	}
+	c.mu.Unlock()
+	if err := c.Store(context.Background(), "fresh", "hash|turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) != 1 {
+		t.Fatalf("entries=%d want 1 after sweep", len(c.entries))
+	}
+	if _, ok := c.entries["fresh"]; !ok {
+		t.Fatal("fresh entry lost during sweep")
+	}
+}
+
 func TestCheckConfirmation_EmptyInvocationAndExpiry(t *testing.T) {
 	confirmer := newMemoryConfirmer()
 	args := map[string]any{"invoice_id": "inv-1", "amount_idr": float64(1500000)}

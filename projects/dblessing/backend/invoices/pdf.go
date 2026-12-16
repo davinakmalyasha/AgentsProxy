@@ -15,6 +15,7 @@ import (
 
 	"github.com/davinakmalyasha/agents-proxy/internal/features/shared/records"
 	"github.com/davinakmalyasha/agents-proxy/internal/safefile"
+	dblshared "github.com/davinakmalyasha/agents-proxy/projects/dblessing/backend/shared"
 )
 
 // Whole-invoice PDF (M8): the TAGIHAN document, mirroring the payment
@@ -25,7 +26,7 @@ func (h *handler) invoicePDF(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			slog.Error("invoices pdf: render panic", "error", rec)
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 	}()
 	idn := h.requireRead(w, r)
@@ -79,17 +80,17 @@ func (h *handler) invoicePDF(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
 		slog.Error("invoices pdf load failed", "tenant", idn.TenantID(), "error", err)
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	pdfBytes, err := renderInvoicePDF(inv, kosName, kosAddress, kosWhatsapp)
 	if err != nil {
 		slog.Error("invoices pdf render failed", "error", err)
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	w.Header().Set("Content-Type", "application/pdf")

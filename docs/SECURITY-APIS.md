@@ -65,6 +65,43 @@ accepted here, because agent tools receive no human session identity
    and per-tool money guards (locks, balance rechecks, idempotency)
    are unaffected.
 
+### D'Blessing Kost addendum (hardening round, 2026-12)
+
+- **Error envelope.** `projects/dblessing` handlers write errors
+  through `shared.WriteJSONError`, emitting
+  `{"error": "<pesan Indonesia>", "code": "<kode stabil snake_case>"}`
+  (catalog: `projects/dblessing/backend/shared/errors.go`; a
+  completeness test scans every handler + validator literal so an
+  uncatalogued English/internal string cannot reach a tenant). Platform
+  middleware and endpoints that run before/around handlers keep the
+  existing `{"error": "..."}` shape with no `code` (and may be English):
+  `records.WithValidID` ("invalid id"), the identity/auth middleware,
+  and `/v1/auth/*`. Clients must branch on `code` when present (the
+  frontend `ProxyError` exposes it) and fall back to the `error` string.
+  Unknown keys are logged and passed through verbatim
+  (`code: "error"`) rather than swallowed.
+- **Mandatory payment idempotency.** `POST /payments/staff` and
+  `POST /payments/claims` require a client-supplied `idempotency_key`
+  (trimmed, 1–128 chars; length-only, matching the agent
+  `record_rent_payment` tool so previously stored keys stay
+  replayable). Missing → 400 `idempotency_required`, over-long → 400
+  `idempotency_invalid`; a key reused with a different
+  invoice/amount/status → 409 `idempotency_conflict`. Dedupe runs under
+  the invoice row lock BEFORE the remaining-balance guard so a retried
+  full payment returns the original row (200) instead of "exceeds
+  remaining". Proof-upload ownership is validated before storage PUT,
+  and a staff upload with no invoice attaches ownership to the
+  uploading staff member while allowing ANY active staff/owner of the
+  same tenant to attach it to a later record (shift hand-off; a foreign
+  tenant's staff is still refused).
+- **Step-up scope note.** `createUnit` / `patchUnit` require a staff
+  session only; type create/patch/delete and unit delete remain
+  owner + step-up. Leads creation accepts a client token or staff
+  session only (a logged-in penyewa is refused 403).
+- **List responses** carry `has_more` (`offset + len(items) < total`)
+  in addition to `total/limit/offset`; `?limit=0` or negative now
+  answers 400 (`records.ParseLimit` returns `ErrInvalidLimit`).
+
 ## Scheduled internal jobs (token-guarded)
 
 `POST /v1/internal/scheduled/{slug}/{name}` runs project-feature

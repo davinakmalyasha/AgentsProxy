@@ -1007,9 +1007,18 @@ Reminder emails additionally need a verified Resend sending domain
 (`RESEND_API_KEY` + `EMAIL_FROM`); until configured, the reminder
 generator honestly records `skipped_not_configured` in
 `dblessing_reminder_sends` and sends nothing. Payment-proof uploads
-need `SUPABASE_URL`/`SUPABASE_STORAGE_KEY`/`PROOFS_BUCKET` - and the
-bucket must be PRE-CREATED (private) in that Supabase project:
-claims 503 until it exists, which also blocks the tenant claim flow.
+need `SUPABASE_URL`/`SUPABASE_STORAGE_KEY` (bucket name defaults to
+`PROOFS_BUCKET=dblessing-proofs` when unset) - and the bucket must be
+PRE-CREATED and private in that Supabase project. Missing env vars
+make uploads/claims return `503` ("bukti pembayaran belum
+dikonfigurasi"); env set but bucket missing makes the storage PUT fail
+and returns `502` ("storage unavailable"). Both block the tenant claim
+flow. Verify the bucket exists and is private:
+
+```sql
+SELECT id, name, public FROM storage.buckets WHERE name = 'dblessing-proofs';
+-- expect exactly one row with public = false
+```
 
 Google sign-in for the kos needs its OWN audience:
 `DBLESSING_GOOGLE_CLIENT_ID` must equal the frontend's
@@ -1049,11 +1058,40 @@ Enable in this order, per environment:
    exercises a STUBBED copy inside a rolled-back transaction - it is
    a local/scratch rehearsal only (it would fail against a real
    Supabase DB where the stub tables already exist) and proves
-   nothing about the installed job. Prod checks instead:
-   `SELECT jobname, schedule, active FROM cron.job WHERE jobname LIKE '%dblessing%';`,
-   the installed function (`pg_proc.proname='tick_dblessing_reminders'`),
-   Vault secrets present (`scheduled_worker_url`/`scheduled_worker_token`),
-   one manual curl returning 200, and the latest `net._http_response`.
+   nothing about the installed job. Prod checks instead (copy-paste):
+
+   ```sql
+   -- 1. Pre-flight: exactly one active clients row, property vertical,
+   --    project_dblessing schema, 'reminders' enabled.
+   SELECT tenant_id, status, vertical, db_schema, features
+     FROM clients WHERE tenant_id = 'dblessing';
+   -- expect: status='active', vertical='property',
+   --         db_schema='project_dblessing', 'reminders' = ANY(features)
+
+   -- 2. Installed cron job + function + Vault secret names.
+   SELECT jobname, schedule, active FROM cron.job WHERE jobname LIKE '%dblessing%';
+   SELECT proname FROM pg_proc WHERE proname = 'tick_dblessing_reminders';
+   SELECT name FROM vault.secrets
+    WHERE name IN ('scheduled_worker_url', 'scheduled_worker_token');
+   -- expect: one daily job (active), one function, two secret names
+
+   -- 3. Manual trigger (replace origin; token = SCHEDULED_WORKER_TOKEN).
+   --    Empty token env -> 503; wrong token -> 401; success -> 200.
+   -- curl -sS -X POST -H "X-Scheduled-Worker-Token: $SCHEDULED_WORKER_TOKEN" \
+   --   https://<backend-origin>/v1/internal/scheduled/dblessing/reminders
+
+   -- 4. pg_net delivery log (latest first; column set depends on
+   --    pg_net version - inspect with \d net._http_response if needed).
+   SELECT id, status_code, created FROM net._http_response
+    ORDER BY created DESC LIMIT 5;
+
+   -- 5. Freshness alert source: last system reminder run.
+   SELECT created_at, actor_role, after_data
+     FROM project_dblessing.dblessing_audit_log
+    WHERE action = 'reminder.run' AND actor_role = 'system'
+    ORDER BY created_at DESC LIMIT 5;
+   -- alert if the newest row is older than ~25h
+   ```
 2. **Web Push** (tenant + staff phone pings for inbox notifications;
    inbox rows remain the source of truth, push is best-effort):
    one VAPID pair for the platform. Backend `.env`: `VAPID_PUBLIC_KEY`,
@@ -1076,3 +1114,33 @@ see `internal/adkrunner/confirm.go`). The confirmer needs Redis;
 production always has it (boot fatals without). A Redis-less boot
 falls back to an in-process store with a loud warning (tokens do
 not survive restart or cross instances — dev/test only).
+
+### Live E2E harness (pre-activation check)
+
+`DBlessingKost/scripts/e2e-live.mjs` (90 assertions, no npm script —
+invoke directly with `node`) runs against a live backend + production
+frontend build. Fresh-DB recipe:
+
+1. Create a throwaway database and boot the backend against it
+   (`DATABASE_URL`/`DATABASE_ADMIN_URL`/`PLATFORM_DATABASE_URL`/
+   `AUTH_DATABASE_URL`/`AGENCY_DATABASE_URL` + `REDIS_URL`,
+   `ENV=development`, `RUN_MIGRATIONS=true`, `PORT=8080`,
+   `DBLESSING_FRONTEND_URL=http://127.0.0.1:3100`, `LLM_API_KEY`
+   set but `LLM_BASE_URL` pointed at a dead port so agent chat fails
+   fast, `SUPABASE_URL` at a local stub and `SUPABASE_STORAGE_KEY` a
+   long dummy, `SCHEDULED_WORKER_TOKEN` unset). Migrations auto-apply.
+2. Insert the tenant row, then seed demo data:
+   `INSERT INTO clients (name, tenant_id, token_hash, monthly_quota_tokens, status, vertical, features, db_schema) VALUES ('DBlEjessing E2E','dblessing',<sha256 of e2e-client-token>,1000000,'active','property',ARRAY['records','settings','users','pricing','availability','facilities','leads','rooms','tenants','invoices','payments','moves','complaints','announcements','cameras','notifications','closings','reminders'],'project_dblessing') ON CONFLICT (tenant_id) DO UPDATE SET token_hash=EXCLUDED.token_hash, status='active';`
+   followed by `PGOPTIONS="-c dblessing.demo_seed=1" psql "$DATABASE_ADMIN_URL" -v ON_ERROR_STOP=1 -f ops/seed-dblessing-demo.sql`.
+3. Start a tiny storage stub on `:4577` (any server returning
+   `200 {Key}` for PUT and `200 {}` for DELETE covers upload+cleanup)
+   and the frontend: `NEXT_PUBLIC_PROXY_URL=http://127.0.0.1:8080
+   NEXT_PUBLIC_TENANT_ID=dblessing npm run build && npx next start -p 3100`.
+4. `cd DBlessingKost && E2E_API_URL=http://127.0.0.1:8080 E2E_BASE_URL=http://127.0.0.1:3100 E2E_CLIENT_TOKEN=e2e-client-token E2E_OWNER_EMAIL=demo-owner@dblessing.demo E2E_OWNER_PASSWORD=demo-owner-123 node scripts/e2e-live.mjs`
+   (the harness backs off on the server's 60/min rate limit and
+   caches login tokens; a clean run is ~3 minutes).
+
+Pre-activation only: with `SCHEDULED_WORKER_TOKEN` set the scheduled
+checks legitimately see 401 instead of 503, and a configured LLM makes
+the agent-chat probe return something other than the graceful 502.
+Re-run the harness after any change to money paths, reminders, or auth.

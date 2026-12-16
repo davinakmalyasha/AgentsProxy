@@ -128,7 +128,7 @@ func requireTenantOrStaff(w http.ResponseWriter, r *http.Request) *clientctx.Ide
 	if isStaff(idn) || idn.Role == dblauth.RolePenyewa {
 		return idn
 	}
-	records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+	dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 	return nil
 }
 
@@ -179,7 +179,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
 		return
 	}
 	var req createReq
@@ -188,12 +188,12 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 	typ := strings.TrimSpace(req.Type)
 	if typ != "complaint" && typ != "maintenance" {
-		records.WriteJSONError(w, http.StatusBadRequest, "type must be complaint or maintenance")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "type must be complaint or maintenance")
 		return
 	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" || len(title) > 300 || len(req.Body) > 5000 || len(req.Category) > 100 {
-		records.WriteJSONError(w, http.StatusBadRequest, "title/body/category invalid")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "title/body/category invalid")
 		return
 	}
 	priority := strings.TrimSpace(req.Priority)
@@ -201,13 +201,13 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		priority = "normal"
 	}
 	if !validPriorities[priority] {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid priority")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid priority")
 		return
 	}
 	var cameraID, photoID *string
 	if strings.TrimSpace(req.CameraID) != "" {
 		if _, err := uuid.Parse(strings.TrimSpace(req.CameraID)); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid camera_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid camera_id")
 			return
 		}
 		v := strings.TrimSpace(req.CameraID)
@@ -215,7 +215,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.PhotoDocumentID) != "" {
 		if _, err := uuid.Parse(strings.TrimSpace(req.PhotoDocumentID)); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid photo_document_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid photo_document_id")
 			return
 		}
 		v := strings.TrimSpace(req.PhotoDocumentID)
@@ -289,9 +289,17 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		if typ == "maintenance" {
 			kindLabel = "Permintaan perbaikan baru"
 		}
-		for _, uid := range notifyStaff {
-			if err := dblshared.InsertNotification(r.Context(), tx, idn.TenantID(), uid, "ticket",
-				kindLabel+": "+title, snippet140(strings.TrimSpace(req.Body)),
+		if len(notifyStaff) > 0 {
+			// One set-based insert instead of a round trip per staff
+			// row (same rows as the recipient SELECT above).
+			if _, err := tx.Exec(r.Context(), `
+				INSERT INTO dblessing_notifications
+				  (tenant_id, user_id, kind, title, body, link, dedupe_key)
+				SELECT $1, id, 'ticket', $2, $3, $4, $5
+				  FROM dblessing_users
+				 WHERE tenant_id = $1 AND role IN ('owner','pegawai') AND is_active
+				ON CONFLICT (tenant_id, user_id, dedupe_key) WHERE dedupe_key <> '' DO NOTHING`,
+				idn.TenantID(), kindLabel+": "+title, snippet140(strings.TrimSpace(req.Body)),
 				"/app/komplain?ticket="+tid, "ticket-created:"+tid); err != nil {
 				return err
 			}
@@ -300,10 +308,10 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if msg := validationMsg(err); msg != "" {
-			records.WriteJSONError(w, http.StatusBadRequest, msg)
+			dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	if len(notifyStaff) > 0 {
@@ -327,14 +335,14 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -348,7 +356,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if st := strings.TrimSpace(r.URL.Query().Get("status")); st != "" {
 		if !validStatuses[st] {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 		where += " AND t.status = $" + strconv.Itoa(idx)
@@ -357,7 +365,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if tp := strings.TrimSpace(r.URL.Query().Get("type")); tp != "" {
 		if tp != "complaint" && tp != "maintenance" {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid type filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid type filter")
 			return
 		}
 		where += " AND t.type = $" + strconv.Itoa(idx)
@@ -366,7 +374,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
 		if len(q) > 200 {
-			records.WriteJSONError(w, http.StatusBadRequest, "q too long")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "q too long")
 			return
 		}
 		pat := "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(q) + "%"
@@ -402,11 +410,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -463,10 +471,10 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -495,7 +503,7 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		// Penyewa may only confirm-close their own resolved ticket.
 		if req.Priority != nil || req.Category != nil || req.AssignedTo != nil || req.ResolutionNote != nil ||
 			req.Status == nil || *req.Status != "closed" {
-			records.WriteJSONError(w, http.StatusForbidden, "penyewa hanya bisa menutup tiket yang sudah selesai")
+			dblshared.WriteJSONError(w, http.StatusForbidden, "penyewa hanya bisa menutup tiket yang sudah selesai")
 			return
 		}
 	}
@@ -631,12 +639,12 @@ func (h *handler) reply(w http.ResponseWriter, r *http.Request) {
 	}
 	body := strings.TrimSpace(req.Body)
 	if body == "" || len(body) > 5000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "body required (max 5000 chars)")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "body required (max 5000 chars)")
 		return
 	}
 	internal := req.IsInternal != nil && *req.IsInternal
 	if internal && !isStaff(idn) {
-		records.WriteJSONError(w, http.StatusForbidden, "internal notes are staff only")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "internal notes are staff only")
 		return
 	}
 	var out ticketResp
@@ -721,15 +729,15 @@ func validationMsg(err error) string {
 
 func writeTicketErr(w http.ResponseWriter, err error) {
 	if msg := validationMsg(err); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	switch {
 	case errors.Is(err, errNoFields):
-		records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 	case errors.Is(err, pgx.ErrNoRows):
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 	default:
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 	}
 }

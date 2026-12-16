@@ -236,3 +236,57 @@ func TestTenants_MyLeaseEndpoint(t *testing.T) {
 		t.Fatalf("staff mine code=%d want 403", code)
 	}
 }
+
+func TestTenants_NegativeRoleGates(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	roomID := seedTypeAndRoom(t, h, h.schemaA, tenantA, 1, "101", 1500000)
+	penyewaID := userIDByEmail(t, h, h.schemaA, "tenant@a.test")
+
+	// Seed a second penyewa with their own lease in tenant A.
+	otherTok := h.tokTenantA + "-other"
+	testutil.SeedStaffSession(t, ctx, h.admin, h.schemaA, tenantA, "tenant2@a.test", "penyewa", otherTok)
+	otherID := userIDByEmail(t, h, h.schemaA, "tenant2@a.test")
+	code, m, raw := doReq(t, h.router, "POST", "/tenants/leases", reqOpts{session: h.tokStaffA,
+		body: fmt.Sprintf(`{"user_id":%q,"room_id":%q,"start_date":"2026-12-01"}`, otherID, roomID)})
+	if code != http.StatusCreated {
+		t.Fatalf("create other lease code=%d body=%s", code, raw)
+	}
+	otherLeaseID, _ := m["id"].(string)
+
+	// Penyewa cannot list the staff lease registry.
+	code, m, raw = doReq(t, h.router, "GET", "/tenants/leases", reqOpts{session: h.tokTenantA})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa list leases code=%d body=%s want 403", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("penyewa list leases missing error code body=%s", raw)
+	}
+
+	// Another penyewa's lease is invisible (404) to the caller.
+	code, m, raw = doReq(t, h.router, "GET", "/tenants/leases/"+otherLeaseID, reqOpts{session: h.tokTenantA})
+	if code != http.StatusNotFound {
+		t.Fatalf("foreign lease get code=%d body=%s want 404", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("foreign lease get missing error code body=%s", raw)
+	}
+
+	// Directory and profile mutation are staff-only.
+	code, m, raw = doReq(t, h.router, "GET", "/tenants/directory", reqOpts{session: h.tokTenantA})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa directory code=%d body=%s want 403", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("penyewa directory missing error code body=%s", raw)
+	}
+
+	code, m, raw = doReq(t, h.router, "PATCH", "/tenants/profiles/"+penyewaID, reqOpts{session: h.tokTenantA,
+		body: `{"emergency_name":"Sendiri"}`})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa patch profile code=%d body=%s want 403", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("penyewa patch profile missing error code body=%s", raw)
+	}
+}

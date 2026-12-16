@@ -125,7 +125,7 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
 		return
 	}
 	var req createReq
@@ -133,16 +133,16 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := uuid.Parse(strings.TrimSpace(req.ToRoomID)); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid to_room_id")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid to_room_id")
 		return
 	}
 	start, err := time.Parse("2006-01-02", strings.TrimSpace(req.RequestedStart))
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "requested_start must be YYYY-MM-DD")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "requested_start must be YYYY-MM-DD")
 		return
 	}
 	if len(req.Reason) > 2000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "reason too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "reason too long")
 		return
 	}
 
@@ -235,19 +235,19 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -266,7 +266,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			args = append(args, st)
 			idx++
 		default:
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 	}
@@ -298,11 +298,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -506,7 +506,7 @@ func (h *handler) reject(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" || len(reason) > 1000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "reason required (max 1000 chars)")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "reason required (max 1000 chars)")
 		return
 	}
 	out, job, err := h.decideMove(r, idn.TenantID(), id, idn, "rejected", reason)
@@ -647,22 +647,22 @@ func validationMsg(err error) string {
 
 func writeMoveErr(w http.ResponseWriter, err error) {
 	if msg := validationMsg(err); msg != "" {
-		records.WriteJSONError(w, http.StatusBadRequest, msg)
+		dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
 	switch {
 	case errors.Is(err, errNoActiveLease):
-		records.WriteJSONError(w, http.StatusConflict, "tidak ada sewa aktif")
+		dblshared.WriteJSONError(w, http.StatusConflict, "tidak ada sewa aktif")
 	case errors.Is(err, errRoomNotVacant):
-		records.WriteJSONError(w, http.StatusConflict, "kamar tujuan tidak kosong")
+		dblshared.WriteJSONError(w, http.StatusConflict, "kamar tujuan tidak kosong")
 	case errors.Is(err, errMoveNotRequested):
-		records.WriteJSONError(w, http.StatusConflict, "permintaan pindah sudah diproses")
+		dblshared.WriteJSONError(w, http.StatusConflict, "permintaan pindah sudah diproses")
 	case errors.Is(err, errMoveAlreadyOpen):
-		records.WriteJSONError(w, http.StatusConflict, "masih ada permintaan pindah yang terbuka untuk sewa ini")
+		dblshared.WriteJSONError(w, http.StatusConflict, "masih ada permintaan pindah yang terbuka untuk sewa ini")
 	case errors.Is(err, pgx.ErrNoRows):
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 	default:
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 	}
 }
 
@@ -676,7 +676,7 @@ func (h *handler) vacantUnits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
 		return
 	}
 	type vacantUnit struct {
@@ -688,14 +688,14 @@ func (h *handler) vacantUnits(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -732,10 +732,10 @@ func (h *handler) vacantUnits(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }

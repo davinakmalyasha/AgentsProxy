@@ -67,3 +67,32 @@ func TestCameras_CRUDAndChecks(t *testing.T) {
 	}
 	_ = fmt.Sprintf
 }
+
+func TestCameras_StaffOnlyRoleGates(t *testing.T) {
+	h := setup(t)
+	code, m, raw := doReq(t, h.router, "POST", "/cameras/", reqOpts{session: h.tokStaffA,
+		body: `{"label":"Lobby Lt.1","floor":1,"position":"dekat pintu","vendor":"Hikvision"}`})
+	if code != http.StatusCreated {
+		t.Fatalf("create camera code=%d body=%s", code, raw)
+	}
+	camID, _ := m["id"].(string)
+
+	cases := []struct {
+		name, method, path, body string
+	}{
+		{"create", "POST", "/cameras/", `{"label":"Palsu","floor":1}`},
+		{"patch", "PATCH", "/cameras/" + camID, `{"label":"Palsu"}`},
+		{"delete", "DELETE", "/cameras/" + camID, ""},
+		{"check", "POST", "/cameras/" + camID + "/checks", `{"status":"online"}`},
+		{"list checks", "GET", "/cameras/" + camID + "/checks", ""},
+	}
+	for _, tc := range cases {
+		code, m, raw := doReq(t, h.router, tc.method, tc.path, reqOpts{session: h.tokTenantA, body: tc.body})
+		if code != http.StatusForbidden {
+			t.Fatalf("penyewa %s camera code=%d body=%s want 403", tc.name, code, raw)
+		}
+		if c, _ := m["code"].(string); c == "" {
+			t.Fatalf("penyewa %s camera missing error code body=%s", tc.name, raw)
+		}
+	}
+}

@@ -18,9 +18,10 @@ dan setiap perubahan penting bisa ditelusuri di riwayat (audit).**
 - **Kode MFA** (dari aplikasi authenticator) diverifikasi untuk aksi sensitif
   **bila MFA akun Anda aktif**: menyimpan profil kos, membuat akun, membuat
   tagihan, void pembayaran/tagihan, menjalankan pengingat manual,
-  membuat/mengubah/menghapus tipe kamar dan kamar, membuat & menutup sewa
-  (refund deposit khusus owner), menyetujui pindah kamar, dan pengembalian
-  deposit. Yang **selalu** diminta sistem adalah sesi masuk yang masih baru
+  membuat/mengubah/menghapus tipe kamar, menghapus kamar, membuat & menutup
+  sewa (refund deposit khusus owner), menyetujui pindah kamar, dan
+  pengembalian deposit. (Menambah kamar baru dan mengganti status kamar
+  cukup dengan sesi staff biasa.) Yang **selalu** diminta sistem adalah sesi masuk yang masih baru
   (maksimal ±15 menit) — bila sudah lama, masuk kembali dulu. Kode berlaku
   ±30 detik — bila ditolak, ambil kode BARU lalu coba lagi (jangan pakai kode lama).
 - Lupa kata sandi? Minta owner me-reset dari Pengaturan. Akun yang di-reset
@@ -56,7 +57,10 @@ Pagi hari, buka **Beranda** — di sana langsung terlihat:
    tujuannya — periksa sebelum menekan. penugasan, prioritas, dan penutupan
    tiket ada di kartu tiket yang sama.
 5. **Pengumuman**: tulis pengumuman, pilih audiens (semua / lantai tertentu).
-   Muncul di portal penghuni dan berbunyi notifikasi.
+   Muncul di portal penghuni. Pengumuman yang langsung terbit (bukan
+   terjadwal) juga mengirim notifikasi ke penghuni yang sesuai audiens
+   (inbox + push bila aktif); pengumuman terjadwal muncul di portal saat
+   waktunya tiba tanpa notifikasi terpisah.
 6. **Penutupan harian** (Penutupan): cocokkan kas tunai hari itu. Selisih
    tercatat sebagai kekurangan/kelebihan — dipakai untuk laporan, bukan hukuman.
 
@@ -113,8 +117,10 @@ apa pun (setelah aktivasi §7):
   berubah. Mengubah tipe/lantai/nomor kamar yang sedang ada penghuninya
   ditolak sistem. Menghapus kamar hanya owner (+MFA).
 - **Penghuni**: buat sewa dari Penghuni → Buat sewa (pilih penghuni tanpa sewa
-  aktif + kamar kosong). Harga/deposit kosong = mengikuti harga tipe.
-  Pembuatan dan penutupan sewa meminta kode MFA bila aktif.
+  aktif + kamar kosong). Harga kosong = mengikuti harga tipe; deposit
+  kosong = Rp0 (isi sendiri bila ada deposit — jumlah deposit yang tercatat
+  itulah batas maksimal refund saat tutup sewa). Pembuatan dan penutupan
+  sewa meminta kode MFA bila aktif.
 - **Pindah kamar**: penghuni mengajukan dari portalnya; staff menyetujui di
   menu Pindah — sewa lama ditutup sehari sebelum tanggal pindah, deposit
   terbawa, harga mengikuti tipe tujuan. Selisih harga ditampilkan sebelum

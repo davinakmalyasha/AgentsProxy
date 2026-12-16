@@ -307,3 +307,24 @@ func TestReminders_ConcurrentRunRefused(t *testing.T) {
 		t.Fatalf("first run err=%v want nil", err)
 	}
 }
+
+func TestReminders_PenyewaRoleGates(t *testing.T) {
+	fakeMailerInstance = &fakeMailer{}
+	h := setup(t)
+
+	code, m, raw := doReq(t, h.router, "GET", "/reminders/", reqOpts{session: h.tokTenantA})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa list reminders code=%d body=%s want 403", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("penyewa list reminders missing error code body=%s", raw)
+	}
+
+	code, m, raw = doReq(t, h.router, "POST", "/reminders/run", reqOpts{session: h.tokTenantA, body: `{}`})
+	if code != http.StatusForbidden {
+		t.Fatalf("penyewa run reminders code=%d body=%s want 403", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("penyewa run reminders missing error code body=%s", raw)
+	}
+}

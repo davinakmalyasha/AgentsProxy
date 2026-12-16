@@ -291,9 +291,12 @@ func TestRooms_UnitsLifecycle(t *testing.T) {
 		t.Fatalf("unknown type code=%d want 400", code)
 	}
 	// Penyewa cannot read units.
-	code, _, _ = doReq(t, h.router, "GET", "/rooms/units", reqOpts{session: h.tokTenantA})
+	code, m, raw = doReq(t, h.router, "GET", "/rooms/units", reqOpts{session: h.tokTenantA})
 	if code != http.StatusForbidden {
 		t.Fatalf("penyewa units code=%d want 403", code)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("penyewa units missing error code body=%s", raw)
 	}
 	// vacant -> maintenance ok; maintenance -> occupied rejected.
 	code, _, raw = doReq(t, h.router, "PATCH", "/rooms/units/"+unitID, reqOpts{session: h.tokStaffA,
@@ -331,4 +334,33 @@ func TestRooms_UnitsLifecycle(t *testing.T) {
 	if code != http.StatusOK || m["total"] != float64(0) {
 		t.Fatalf("B units code=%d total=%v want 0", code, m["total"])
 	}
+}
+
+func TestRooms_NegativeRoleGates(t *testing.T) {
+	h := setup(t)
+	typ := createTypeViaAPI(t, h, h.tokOwnerA, "Tipe A", 1800000)
+	typeID, _ := typ["id"].(string)
+
+	checkForbidden := func(name, method, path string, o reqOpts) {
+		t.Helper()
+		code, m, raw := doReq(t, h.router, method, path, o)
+		if code != http.StatusForbidden {
+			t.Fatalf("%s code=%d body=%s want 403", name, code, raw)
+		}
+		if c, _ := m["code"].(string); c == "" {
+			t.Fatalf("%s missing error code body=%s", name, raw)
+		}
+	}
+
+	// Type mutations are owner+step-up only.
+	checkForbidden("pegawai patch type", "PATCH", "/rooms/types/"+typeID,
+		reqOpts{session: h.tokStaffA, body: `{"base_price_idr":1900000}`})
+	checkForbidden("pegawai delete type", "DELETE", "/rooms/types/"+typeID,
+		reqOpts{session: h.tokStaffA})
+
+	// Reads are staff-session only: penyewa and client tokens are refused.
+	checkForbidden("penyewa list types", "GET", "/rooms/types",
+		reqOpts{session: h.tokTenantA})
+	checkForbidden("client list types", "GET", "/rooms/types",
+		reqOpts{client: "tok-dbroom-a"})
 }

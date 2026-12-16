@@ -72,7 +72,7 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			slog.Error("payments receipt: render panic", "error", rec)
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 	}()
 	idn := dblshared.RequireIdentity(w, r)
@@ -80,7 +80,7 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	id := chi.URLParam(r, "id")
@@ -180,19 +180,19 @@ func (h *handler) receipt(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errReceiptNotConfirmed):
-			records.WriteJSONError(w, http.StatusConflict, "receipt only for confirmed payments")
+			dblshared.WriteJSONError(w, http.StatusConflict, "receipt only for confirmed payments")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		default:
 			slog.Error("payments receipt load failed", "tenant", idn.TenantID(), "error", err)
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
 	pdfBytes, err := renderReceipt(data)
 	if err != nil {
 		slog.Error("payments receipt render failed", "error", err)
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	w.Header().Set("Content-Type", "application/pdf")

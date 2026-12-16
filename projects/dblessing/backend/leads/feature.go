@@ -139,10 +139,14 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	if idn == nil {
 		return
 	}
+	// Client token (landing server route) or staff session only. A
+	// logged-in penyewa must not be able to inject rows into the lead
+	// pipeline: the public form already posts through the frontend
+	// route with the tenant's client token.
 	switch idn.Role {
-	case clientctx.RoleOwner, clientctx.RoleStaff, clientctx.RoleClient, dblauth.RolePenyewa:
+	case clientctx.RoleOwner, clientctx.RoleStaff, clientctx.RoleClient:
 	default:
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	var req createReq
@@ -152,29 +156,29 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(req.Name)
 	wa, ok := canonicalWhatsApp(req.WhatsApp)
 	if name == "" || len(name) > 200 || !ok {
-		records.WriteJSONError(w, http.StatusBadRequest, "name and valid whatsapp required")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "name and valid whatsapp required")
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	if email != "" {
 		addr, err := mail.ParseAddress(email)
 		if err != nil || addr.Address != email || len(email) > 254 {
-			records.WriteJSONError(w, http.StatusBadRequest, "email invalid")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "email invalid")
 			return
 		}
 	}
 	if req.FloorPref != nil && *req.FloorPref < 1 {
-		records.WriteJSONError(w, http.StatusBadRequest, "floor_pref must be >= 1")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "floor_pref must be >= 1")
 		return
 	}
 	if req.BudgetIDR != nil && *req.BudgetIDR < 0 {
-		records.WriteJSONError(w, http.StatusBadRequest, "budget_idr must be >= 0")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "budget_idr must be >= 0")
 		return
 	}
 	var moveIn *string
 	if strings.TrimSpace(req.MoveInDate) != "" {
 		if _, err := time.Parse("2006-01-02", strings.TrimSpace(req.MoveInDate)); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "move_in_date must be YYYY-MM-DD")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "move_in_date must be YYYY-MM-DD")
 			return
 		}
 		v := strings.TrimSpace(req.MoveInDate)
@@ -188,14 +192,14 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		{req.UTMCampaign, 200}, {req.Notes, 2000}, {req.DedupeKey, 128},
 	} {
 		if len(f.v) > f.max {
-			records.WriteJSONError(w, http.StatusBadRequest, "field too long")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "field too long")
 			return
 		}
 	}
 	var roomTypeID *string
 	if strings.TrimSpace(req.RoomTypeID) != "" {
 		if _, err := uuid.Parse(strings.TrimSpace(req.RoomTypeID)); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid room_type_id")
 			return
 		}
 		v := strings.TrimSpace(req.RoomTypeID)
@@ -250,15 +254,15 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, errRoomTypeNotFound) {
-			records.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
 			return
 		}
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
-			records.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, statusCode, out)
@@ -277,14 +281,14 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -293,7 +297,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	idx := 2
 	if st := strings.TrimSpace(r.URL.Query().Get("status")); st != "" {
 		if !validLeadStatuses[st] {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 		where += " AND status = $" + strconv.Itoa(idx)
@@ -302,7 +306,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
 		if len(q) > 200 {
-			records.WriteJSONError(w, http.StatusBadRequest, "q too long")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "q too long")
 			return
 		}
 		pat := "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(q) + "%"
@@ -338,11 +342,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -372,10 +376,10 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 		})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -399,11 +403,11 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Status != nil && !validLeadStatuses[*req.Status] {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid status")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status")
 		return
 	}
 	if req.Notes != nil && len(*req.Notes) > 2000 {
-		records.WriteJSONError(w, http.StatusBadRequest, "notes too long")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "notes too long")
 		return
 	}
 	var out leadResp
@@ -450,7 +454,12 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 			args = append(args, v)
 			idx++
 		}
-		if req.Status != nil {
+		converting := req.ConvertedUserID != nil && strings.TrimSpace(*req.ConvertedUserID) != ""
+		// A conversion always ends at status='converted'; adding the
+		// client's status column too would assign it twice and
+		// PostgreSQL rejects duplicate SET targets (clients such as
+		// the dashboard form legitimately send both).
+		if req.Status != nil && !converting {
 			add("status", *req.Status)
 		}
 		if req.Notes != nil {
@@ -493,15 +502,15 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errRoomTypeNotFound):
-			records.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "room_type_id not found")
 		case errors.Is(err, errConvertedNotPenyewa):
-			records.WriteJSONError(w, http.StatusBadRequest, "converted_user_id must be a penyewa of this kos")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "converted_user_id must be a penyewa of this kos")
 		case errors.Is(err, errNoFields):
-			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}

@@ -239,42 +239,42 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	store := storage()
 	if !store.Configured() {
-		records.WriteJSONError(w, http.StatusServiceUnavailable, "bukti pembayaran belum dikonfigurasi")
+		dblshared.WriteJSONError(w, http.StatusServiceUnavailable, "bukti pembayaran belum dikonfigurasi")
 		return
 	}
 	if err := r.ParseMultipartForm(maxProofBytes + (1 << 20)); err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid multipart form")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid multipart form")
 		return
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "file field required")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "file field required")
 		return
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxProofBytes+1))
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	if len(data) == 0 {
-		records.WriteJSONError(w, http.StatusBadRequest, "file empty")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "file empty")
 		return
 	}
 	if int64(len(data)) > maxProofBytes {
-		records.WriteJSONError(w, http.StatusRequestEntityTooLarge, "file too large (max 5MB)")
+		dblshared.WriteJSONError(w, http.StatusRequestEntityTooLarge, "file too large (max 5MB)")
 		return
 	}
 	sniffLen := min(len(data), 512)
 	contentType := http.DetectContentType(data[:sniffLen])
 	ext, ok := proofExtByType[contentType]
 	if !ok {
-		records.WriteJSONError(w, http.StatusBadRequest, "tipe file tidak didukung (jpg/png/webp/pdf)")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "tipe file tidak didukung (jpg/png/webp/pdf)")
 		return
 	}
 	invoiceID := strings.TrimSpace(r.FormValue("invoice_id"))
@@ -284,7 +284,7 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 	var ownerUserID, leaseID *string
 	if invoiceID != "" {
 		if _, err := uuid.Parse(invoiceID); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid invoice_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid invoice_id")
 			return
 		}
 		var invUser, invLease string
@@ -301,19 +301,25 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 				return rows.Scan(&invUser, &invLease)
 			})
 		if err != nil {
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 			return
 		}
 		if !found {
-			records.WriteJSONError(w, http.StatusNotFound, "invoice not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "invoice not found")
 			return
 		}
 		if idn.Role == dblauth.RolePenyewa && invUser != idn.UserID {
-			records.WriteJSONError(w, http.StatusNotFound, "invoice not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "invoice not found")
 			return
 		}
 		ownerUserID, leaseID = &invUser, &invLease
-	} else if idn.Role == dblauth.RolePenyewa {
+	} else {
+		// No invoice attached: the uploader owns the document. For a
+		// penyewa that is themselves; for staff it is the staff member
+		// so a desk photo can still be attached to a later payment
+		// (without this, a staff upload with no invoice_id was
+		// permanently unusable because ownership checks require a
+		// non-null owner).
 		ownerUserID = &idn.UserID
 	}
 	filename := "proof" + ext
@@ -331,7 +337,7 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 	}
 	storagePath := fmt.Sprintf("%s/%s/%s%s", idn.TenantID(), idn.UserID, uuid.NewString(), ext)
 	if err := store.Put(r.Context(), storagePath, contentType, data); err != nil {
-		records.WriteJSONError(w, http.StatusBadGateway, "storage unavailable")
+		dblshared.WriteJSONError(w, http.StatusBadGateway, "storage unavailable")
 		return
 	}
 	bucket := ""
@@ -366,14 +372,14 @@ func (h *handler) uploadProof(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("proof orphan cleanup failed", "tenant", idn.TenantID(), "path", storagePath, "err", derr)
 		}
 		if msg := validationMsg(err); msg != "" {
-			records.WriteJSONError(w, http.StatusBadRequest, msg)
+			dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
 		if errors.Is(err, errInvoiceNotFound) {
-			records.WriteJSONError(w, http.StatusNotFound, "invoice not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "invoice not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusCreated, out)
@@ -385,12 +391,12 @@ func (h *handler) downloadProof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	store := storage()
 	if !store.Configured() {
-		records.WriteJSONError(w, http.StatusServiceUnavailable, "bukti pembayaran belum dikonfigurasi")
+		dblshared.WriteJSONError(w, http.StatusServiceUnavailable, "bukti pembayaran belum dikonfigurasi")
 		return
 	}
 	id := chi.URLParam(r, "id")
@@ -412,24 +418,24 @@ func (h *handler) downloadProof(w http.ResponseWriter, r *http.Request) {
 		})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
 		slog.Error("proof lookup failed", "tenant", idn.TenantID(), "err", err)
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	if idn.Role == dblauth.RolePenyewa && (ownerID == nil || *ownerID != idn.UserID) {
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
 	data, ct, err := store.Get(r.Context(), path)
 	if errors.Is(err, errProofNotFound) {
-		records.WriteJSONError(w, http.StatusNotFound, "not found")
+		dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		return
 	}
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadGateway, "storage unavailable")
+		dblshared.WriteJSONError(w, http.StatusBadGateway, "storage unavailable")
 		return
 	}
 	if ct == "" {
@@ -506,19 +512,19 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != clientctx.RoleOwner && idn.Role != clientctx.RoleStaff && idn.Role != dblauth.RolePenyewa {
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -536,7 +542,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if s := strings.TrimSpace(r.URL.Query().Get("invoice_id")); s != "" {
 		if _, err := uuid.Parse(s); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid invoice_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid invoice_id")
 			return
 		}
 		where += " AND p.invoice_id = $" + strconv.Itoa(idx) + "::uuid"
@@ -550,17 +556,40 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			args = append(args, st)
 			idx++
 		default:
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 	}
 	if mth := strings.TrimSpace(r.URL.Query().Get("method")); mth != "" {
 		if !validMethods[mth] {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid method filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid method filter")
 			return
 		}
 		where += " AND p.method = $" + strconv.Itoa(idx)
 		args = append(args, mth)
+		idx++
+	}
+	// Created-at range in inclusive WIB days (YYYY-MM-DD): from >=
+	// 00:00 WIB that day, to < 00:00 WIB the following day. Used by the
+	// staff Excel export and period reports.
+	if s := strings.TrimSpace(r.URL.Query().Get("from")); s != "" {
+		d, perr := time.ParseInLocation("2006-01-02", s, wibLoc)
+		if perr != nil {
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid from date")
+			return
+		}
+		where += " AND p.created_at >= $" + strconv.Itoa(idx)
+		args = append(args, d.UTC())
+		idx++
+	}
+	if s := strings.TrimSpace(r.URL.Query().Get("to")); s != "" {
+		d, perr := time.ParseInLocation("2006-01-02", s, wibLoc)
+		if perr != nil {
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid to date")
+			return
+		}
+		where += " AND p.created_at < $" + strconv.Itoa(idx)
+		args = append(args, d.AddDate(0, 0, 1).UTC())
 		idx++
 	}
 	countArgs := append([]any{}, args...)
@@ -590,11 +619,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -626,7 +655,21 @@ func validateRecordReq(req *recordReq) string {
 		return "invalid method"
 	}
 	req.Method = m
-	if len(req.Reference) > 500 || len(req.Note) > 2000 || len(req.IdempotencyKey) > 128 {
+	// Every money write must carry a client-supplied idempotency key:
+	// a retried submit (double tap, network retry, back+resubmit) can
+	// then only ever resolve to the original payment, never a second
+	// one. This matches the agent tool, which has always required it.
+	// Length-only rule, matching the agent record_rent_payment tool: any
+	// previously stored key must stay replayable (dedupe resolves it).
+	key := strings.TrimSpace(req.IdempotencyKey)
+	if key == "" {
+		return "idempotency_key required"
+	}
+	if len(key) > 128 {
+		return "idempotency_key invalid"
+	}
+	req.IdempotencyKey = key
+	if len(req.Reference) > 500 || len(req.Note) > 2000 {
 		return "field too long"
 	}
 	if strings.TrimSpace(req.ProofDocumentID) != "" {

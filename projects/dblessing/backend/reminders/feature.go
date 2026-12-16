@@ -171,10 +171,10 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 	summary, err := h.generate(r, idn)
 	if err != nil {
 		if errors.Is(err, errRunInProgress) {
-			records.WriteJSONError(w, http.StatusConflict, "run pengingat sudah berjalan — coba lagi sebentar")
+			dblshared.WriteJSONError(w, http.StatusConflict, "run pengingat sudah berjalan — coba lagi sebentar")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, summary)
@@ -318,6 +318,75 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 			return err
 		}
 
+		// Batch-load state the per-invoice loop would otherwise fetch
+		// one query at a time (N+1): invoice items for the late-fee
+		// computation and existing reminder ledger rows for the
+		// rerun fast path. The per-tenant advisory lock serializes
+		// runs, so both snapshots stay valid for this TX.
+		var candIDs []string
+		for _, inv := range invoices {
+			candIDs = append(candIDs, inv.invoiceID)
+		}
+		type itemState struct {
+			rent   int64
+			hasFee bool
+		}
+		itemStates := map[string]itemState{}
+		type ledgerState struct {
+			id       string
+			status   string
+			attempts int
+		}
+		existingLedger := map[string]ledgerState{}
+		if len(candIDs) > 0 {
+			itemRows, err := tx.Query(ctx, `
+				SELECT invoice_id::text,
+				       COALESCE(SUM(amount_idr) FILTER (WHERE kind = 'rent'), 0)::bigint,
+				       BOOL_OR(kind = 'late_fee')
+				  FROM dblessing_invoice_items
+				 WHERE tenant_id = $1 AND invoice_id = ANY($2::uuid[])
+				 GROUP BY invoice_id`, tenantID, candIDs)
+			if err != nil {
+				return err
+			}
+			for itemRows.Next() {
+				var id string
+				var st itemState
+				if err := itemRows.Scan(&id, &st.rent, &st.hasFee); err != nil {
+					itemRows.Close()
+					return err
+				}
+				itemStates[id] = st
+			}
+			if err := itemRows.Err(); err != nil {
+				itemRows.Close()
+				return err
+			}
+			itemRows.Close()
+
+			ledgerRows, err := tx.Query(ctx, `
+				SELECT id::text, invoice_id::text, stage, channel, status, attempts
+				  FROM dblessing_reminder_sends
+				 WHERE tenant_id = $1 AND invoice_id = ANY($2::uuid[])`, tenantID, candIDs)
+			if err != nil {
+				return err
+			}
+			for ledgerRows.Next() {
+				var id, invID, stage, channel, status string
+				var attempts int
+				if err := ledgerRows.Scan(&id, &invID, &stage, &channel, &status, &attempts); err != nil {
+					ledgerRows.Close()
+					return err
+				}
+				existingLedger[invID+"|"+stage+"|"+channel] = ledgerState{id: id, status: status, attempts: attempts}
+			}
+			if err := ledgerRows.Err(); err != nil {
+				ledgerRows.Close()
+				return err
+			}
+			ledgerRows.Close()
+		}
+
 		for _, inv := range invoices {
 			summary.Examined++
 			due, err := time.Parse("2006-01-02", inv.dueDate)
@@ -337,38 +406,36 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 			// double-apply; generation only ever inserts rent items,
 			// so no other writer races this INSERT.
 			if sFeeEnabled && inv.remaining > 0 && daysUntilDue < -sFeeGrace {
-				var fee int64
-				if sFeeAmount > 0 {
-					fee = sFeeAmount
-				} else if sFeePercent > 0 {
-					var rentSubtotal int64
-					if err := tx.QueryRow(ctx, `
-						SELECT COALESCE(SUM(amount_idr),0) FROM dblessing_invoice_items
-						 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND kind = 'rent'`,
-						tenantID, inv.invoiceID).Scan(&rentSubtotal); err != nil {
-						return err
+				its := itemStates[inv.invoiceID] // zero value: invoice has no items yet
+				if !its.hasFee {
+					var fee int64
+					if sFeeAmount > 0 {
+						fee = sFeeAmount
+					} else if sFeePercent > 0 {
+						fee = int64(float64(its.rent)*sFeePercent/100 + 0.5)
 					}
-					fee = int64(float64(rentSubtotal)*sFeePercent/100 + 0.5)
-				}
-				if fee > 0 {
-					var exists bool
-					if err := tx.QueryRow(ctx, `
-						SELECT EXISTS(SELECT 1 FROM dblessing_invoice_items
-						 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND kind = 'late_fee')`,
-						tenantID, inv.invoiceID).Scan(&exists); err != nil {
-						return err
-					}
-					if !exists {
+					if fee > 0 {
 						if _, err := tx.Exec(ctx, `
 							INSERT INTO dblessing_invoice_items (tenant_id, invoice_id, kind, label, amount_idr)
 							VALUES ($1,$2::uuid,'late_fee','Denda keterlambatan',$3)`,
 							tenantID, inv.invoiceID, fee); err != nil {
 							return err
 						}
-						if _, err := tx.Exec(ctx, `
+						var newTotal int64
+						if err := tx.QueryRow(ctx, `
 							UPDATE dblessing_invoices SET total_idr = total_idr + $3, updated_at = now()
-							 WHERE id = $1::uuid AND tenant_id = $2`,
-							inv.invoiceID, tenantID, fee); err != nil {
+							 WHERE id = $1::uuid AND tenant_id = $2
+							 RETURNING total_idr`,
+							inv.invoiceID, tenantID, fee).Scan(&newTotal); err != nil {
+							return err
+						}
+						// Per-invoice before/after audit so the late fee
+						// is as traceable as every other money mutation
+						// (the batch reminder.run row still carries the
+						// aggregate counts).
+						if err := dblshared.WriteAuditActor(ctx, tx, tenantID, actor, "invoice.late_fee", "invoice", inv.invoiceID,
+							map[string]any{"total_idr": newTotal - fee},
+							map[string]any{"total_idr": newTotal, "fee_idr": fee, "stage": st.name}); err != nil {
 							return err
 						}
 						inv.remaining += fee
@@ -390,27 +457,35 @@ func (h *handler) generateForTenant(ctx context.Context, tenantID string, actor 
 				channels = append(channels, "inbox")
 			}
 			for _, ch := range channels {
-				// Claim (or fetch existing retryable) ledger row.
+				// Claim (or reuse prefetched existing) ledger row.
 				var ledgerID, status string
 				var attempts int
-				err := tx.QueryRow(ctx, `
-					INSERT INTO dblessing_reminder_sends (tenant_id, invoice_id, stage, channel)
-					VALUES ($1,$2::uuid,$3,$4)
-					ON CONFLICT (tenant_id, invoice_id, stage, channel) DO NOTHING
-					RETURNING id::text`, tenantID, inv.invoiceID, st.name, ch).
-					Scan(&ledgerID)
-				fresh := err == nil
-				if errors.Is(err, pgx.ErrNoRows) {
-					// Existing row: fetch its state.
-					err = tx.QueryRow(ctx, `
-						SELECT id::text, status, attempts FROM dblessing_reminder_sends
-						 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND stage = $3 AND channel = $4`,
-						tenantID, inv.invoiceID, st.name, ch).Scan(&ledgerID, &status, &attempts)
-					if err != nil {
+				fresh := false
+				ledgerKey := inv.invoiceID + "|" + st.name + "|" + ch
+				if ex, ok := existingLedger[ledgerKey]; ok {
+					ledgerID, status, attempts = ex.id, ex.status, ex.attempts
+				} else {
+					err := tx.QueryRow(ctx, `
+						INSERT INTO dblessing_reminder_sends (tenant_id, invoice_id, stage, channel)
+						VALUES ($1,$2::uuid,$3,$4)
+						ON CONFLICT (tenant_id, invoice_id, stage, channel) DO NOTHING
+						RETURNING id::text`, tenantID, inv.invoiceID, st.name, ch).
+						Scan(&ledgerID)
+					if err == nil {
+						fresh = true
+					} else if errors.Is(err, pgx.ErrNoRows) {
+						// Race fallback (row appeared after the prefetch):
+						// fetch its state.
+						err = tx.QueryRow(ctx, `
+							SELECT id::text, status, attempts FROM dblessing_reminder_sends
+							 WHERE tenant_id = $1 AND invoice_id = $2::uuid AND stage = $3 AND channel = $4`,
+							tenantID, inv.invoiceID, st.name, ch).Scan(&ledgerID, &status, &attempts)
+						if err != nil {
+							return err
+						}
+					} else {
 						return err
 					}
-				} else if err != nil {
-					return err
 				}
 				if !fresh {
 					switch {
@@ -782,14 +857,14 @@ func (h *handler) listSends(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -803,7 +878,7 @@ func (h *handler) listSends(w http.ResponseWriter, r *http.Request) {
 			args = append(args, st)
 			idx++
 		default:
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 	}
@@ -848,10 +923,10 @@ func (h *handler) listSends(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }

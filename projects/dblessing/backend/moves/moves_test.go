@@ -199,3 +199,45 @@ func TestMoves_VacantUnitsForPenyewa(t *testing.T) {
 		t.Fatalf("staff vacant units code=%d want 403", code)
 	}
 }
+
+func TestMoves_NegativeRoleGates(t *testing.T) {
+	h := setup(t)
+	ctx := context.Background()
+	_, _, room201, _ := seedMoveWorld(t, h)
+
+	code, m, raw := doReq(t, h.router, "POST", "/moves/", reqOpts{session: h.tokTenantA,
+		body: fmt.Sprintf(`{"to_room_id":%q,"requested_start":"2027-01-01","reason":"pindah"}`, room201)})
+	if code != http.StatusCreated {
+		t.Fatalf("request move code=%d body=%s", code, raw)
+	}
+	moveID, _ := m["id"].(string)
+
+	// Staff-only decisions refuse a penyewa session.
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"penyewa approve", "/moves/" + moveID + "/approve", ""},
+		{"penyewa reject", "/moves/" + moveID + "/reject", `{"reason":"tidak setuju"}`},
+	} {
+		code, m, raw := doReq(t, h.router, "POST", tc.path, reqOpts{session: h.tokTenantA, body: tc.body})
+		if code != http.StatusForbidden {
+			t.Fatalf("%s code=%d body=%s want 403", tc.name, code, raw)
+		}
+		if c, _ := m["code"].(string); c == "" {
+			t.Fatalf("%s missing error code body=%s", tc.name, raw)
+		}
+	}
+
+	// A foreign penyewa cannot cancel someone else's move.
+	foreignTok := h.tokTenantA + "-foreign"
+	testutil.SeedStaffSession(t, ctx, h.admin, h.schemaA, tenantA, "tenant2@a.test", "penyewa", foreignTok)
+	code, m, raw = doReq(t, h.router, "POST", "/moves/"+moveID+"/cancel", reqOpts{session: foreignTok})
+	if code != http.StatusNotFound {
+		t.Fatalf("foreign penyewa cancel code=%d body=%s want 404", code, raw)
+	}
+	if c, _ := m["code"].(string); c == "" {
+		t.Fatalf("foreign penyewa cancel missing error code body=%s", raw)
+	}
+}

@@ -48,6 +48,25 @@ func TestRequireIdentity_MustChangePasswordGate(t *testing.T) {
 		t.Fatalf("flagged GET users code=%d want 403", rec.Code)
 	}
 
+	// Flagged + PATCH another user's row is NOT the rotation path: an
+	// owner-tier flagged account could otherwise administer other
+	// accounts before rotating its own temporary password.
+	rec = httptest.NewRecorder()
+	if idn := RequireIdentity(rec, mkReq("PATCH", "/v1/p/dblessing/users/someone-else", true)); idn != nil {
+		t.Fatalf("flagged PATCH other user returned identity")
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("flagged PATCH other user code=%d want 403", rec.Code)
+	}
+	// Flagged + self id with a trailing segment is not the plain self patch.
+	rec = httptest.NewRecorder()
+	if idn := RequireIdentity(rec, mkReq("PATCH", "/v1/p/dblessing/users/u1/extra", true)); idn != nil {
+		t.Fatalf("flagged PATCH nested path returned identity")
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("flagged PATCH nested code=%d want 403", rec.Code)
+	}
+
 	// Unflagged → admitted everywhere.
 	rec = httptest.NewRecorder()
 	if idn := RequireIdentity(rec, mkReq("GET", "/v1/p/dblessing/payments/", false)); idn == nil {

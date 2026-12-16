@@ -128,7 +128,7 @@ func (h *handler) requireRead(w http.ResponseWriter, r *http.Request) *clientctx
 	case clientctx.RoleOwner, clientctx.RoleStaff, "penyewa":
 		return idn
 	default:
-		records.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "forbidden for this role")
 		return nil
 	}
 }
@@ -153,18 +153,18 @@ func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
 	}
 	periodStart, err := time.Parse("2006-01-02", strings.TrimSpace(req.PeriodStart))
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "period_start must be YYYY-MM-DD")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "period_start must be YYYY-MM-DD")
 		return
 	}
 	periodEnd, err := time.Parse("2006-01-02", strings.TrimSpace(req.PeriodEnd))
 	if err != nil || periodEnd.Before(periodStart) {
-		records.WriteJSONError(w, http.StatusBadRequest, "period_end must be YYYY-MM-DD on/after period_start")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "period_end must be YYYY-MM-DD on/after period_start")
 		return
 	}
 	offset := 0
 	if req.DueDateOffsetDays != nil {
 		if *req.DueDateOffsetDays < 0 || *req.DueDateOffsetDays > 28 {
-			records.WriteJSONError(w, http.StatusBadRequest, "due_date_offset_days must be 0..28")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "due_date_offset_days must be 0..28")
 			return
 		}
 		offset = *req.DueDateOffsetDays
@@ -179,7 +179,7 @@ func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
 	// period length, so an absurd range yields nonsense amounts.
 	// Mirrors the agent tool cap (maxGeneratePeriodDays).
 	if periodDays > 62 {
-		records.WriteJSONError(w, http.StatusBadRequest, "period too long (max 62 days)")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "period too long (max 62 days)")
 		return
 	}
 
@@ -274,7 +274,7 @@ func (h *handler) generate(w http.ResponseWriter, r *http.Request) {
 			nil, map[string]any{"generated": generated, "skipped": skipped, "ids": generatedIDs})
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
@@ -296,14 +296,14 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, err := records.ParseLimit(r)
 	if err != nil {
-		records.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
+		dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid limit")
 		return
 	}
 	offset := 0
 	if s := strings.TrimSpace(r.URL.Query().Get("offset")); s != "" {
 		offset, err = strconv.Atoi(s)
 		if err != nil || offset < 0 || offset > 1_000_000 {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid offset")
 			return
 		}
 	}
@@ -318,7 +318,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if s := strings.TrimSpace(r.URL.Query().Get("user_id")); s != "" && idn.Role != "penyewa" {
 		if _, err := uuid.Parse(s); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid user_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid user_id")
 			return
 		}
 		where += " AND i.user_id = $" + strconv.Itoa(idx) + "::uuid"
@@ -327,7 +327,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	if s := strings.TrimSpace(r.URL.Query().Get("lease_id")); s != "" && idn.Role != "penyewa" {
 		if _, err := uuid.Parse(s); err != nil {
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid lease_id")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid lease_id")
 			return
 		}
 		where += " AND i.lease_id = $" + strconv.Itoa(idx) + "::uuid"
@@ -349,13 +349,13 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		case "overdue":
 			where += " AND i.status = 'issued' AND i.paid_idr < i.total_idr AND i.due_date < CURRENT_DATE"
 		default:
-			records.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "invalid status filter")
 			return
 		}
 	}
 	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" && idn.Role != "penyewa" {
 		if len(q) > 200 {
-			records.WriteJSONError(w, http.StatusBadRequest, "q too long")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "q too long")
 			return
 		}
 		pat := "%" + strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(q) + "%"
@@ -391,11 +391,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return rows.Err()
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, map[string]any{
-		"items": items, "total": total, "limit": limit, "offset": offset,
+		"items": items, "total": total, "limit": limit, "offset": offset, "has_more": offset+len(items) < total,
 	})
 }
 
@@ -441,10 +441,10 @@ func (h *handler) getOne(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 			return
 		}
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -538,20 +538,20 @@ func (h *handler) patch(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if msg := conflictMsg(err); msg != "" {
-			records.WriteJSONError(w, http.StatusConflict, msg)
+			dblshared.WriteJSONError(w, http.StatusConflict, msg)
 			return
 		}
 		if msg := validationMsg(err); msg != "" {
-			records.WriteJSONError(w, http.StatusBadRequest, msg)
+			dblshared.WriteJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
 		switch {
 		case errors.Is(err, errNoFields):
-			records.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
+			dblshared.WriteJSONError(w, http.StatusBadRequest, "no fields to update")
 		case errors.Is(err, pgx.ErrNoRows):
-			records.WriteJSONError(w, http.StatusNotFound, "not found")
+			dblshared.WriteJSONError(w, http.StatusNotFound, "not found")
 		default:
-			records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+			dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		}
 		return
 	}
@@ -597,7 +597,7 @@ func (h *handler) paymentInstructions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != "penyewa" {
-		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
 		return
 	}
 	out := map[string]any{
@@ -626,7 +626,7 @@ func (h *handler) paymentInstructions(w http.ResponseWriter, r *http.Request) {
 			return nil
 		})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	records.WriteJSON(w, http.StatusOK, out)
@@ -642,7 +642,7 @@ func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idn.Role != "penyewa" {
-		records.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
+		dblshared.WriteJSONError(w, http.StatusForbidden, "penyewa session required")
 		return
 	}
 	var outstandingIDR int64
@@ -672,7 +672,7 @@ func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	var nearest any

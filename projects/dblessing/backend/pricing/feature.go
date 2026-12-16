@@ -5,8 +5,9 @@
 // mints public identities for GET collections literally named
 // availability|facilities|pricing, and the gate additionally
 // requires PublicRead + entitlement. GET-only by construction —
-// there is no write surface here at all (room-type CRUD is a staff
-// feature in a later milestone).
+// there is no write surface here at all; room-type CRUD lives in the
+// staff-only rooms feature and this one only projects the public
+// catalog.
 package pricing
 
 import (
@@ -88,7 +89,7 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 			return rows.Err()
 		})
 	if err != nil {
-		records.WriteJSONError(w, http.StatusInternalServerError, "internal")
+		dblshared.WriteJSONError(w, http.StatusInternalServerError, "internal")
 		return
 	}
 	if idn.IsPublic() {

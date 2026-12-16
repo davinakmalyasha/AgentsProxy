@@ -139,6 +139,8 @@ jobs:
         run: |
           out=$(gofmt -l .)
           if [[ -n $out ]]; then
+            echo "gofmt diff:"
+            gofmt -d $out | head -120
             echo "::error::Unformatted files: $out. Run 'go fmt ./...' and commit."
             exit 1
           fi
